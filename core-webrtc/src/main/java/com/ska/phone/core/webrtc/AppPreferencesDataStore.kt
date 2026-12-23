@@ -26,14 +26,17 @@ enum class ThemeMode {
     DARK
 }
 
+const val DEFAULT_SIGNALING_REST_URL = "https://phone-uy82.onrender.com/"
+const val DEFAULT_SIGNALING_WS_URL = "wss://phone-uy82.onrender.com/ws/"
+
 data class AppPreferencesState(
     val virtualNumber: String = "",
     val deviceId: String = "",
     val defaultCallMode: PreferredCallMode = PreferredCallMode.SIM,
     val defaultCallSimId: Int = -1,
     val defaultSmsSimId: Int = -1,
-    val signalingRestUrl: String = "http://10.0.2.2:8000/",
-    val signalingWsUrl: String = "ws://10.0.2.2:8000/ws/",
+    val signalingRestUrl: String = DEFAULT_SIGNALING_REST_URL,
+    val signalingWsUrl: String = DEFAULT_SIGNALING_WS_URL,
     val useDynamicColor: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val voicemailNumber: String = "",
@@ -75,8 +78,12 @@ class AppPreferencesDataStore @Inject constructor(
             }.getOrDefault(PreferredCallMode.SIM),
             defaultCallSimId = prefs[Keys.DEFAULT_CALL_SIM_ID] ?: -1,
             defaultSmsSimId = prefs[Keys.DEFAULT_SMS_SIM_ID] ?: -1,
-            signalingRestUrl = prefs[Keys.SIGNALING_REST_URL].orEmpty().ifBlank { "http://10.0.2.2:8000/" },
-            signalingWsUrl = prefs[Keys.SIGNALING_WS_URL].orEmpty().ifBlank { "ws://10.0.2.2:8000/ws/" },
+            signalingRestUrl = prefs[Keys.SIGNALING_REST_URL].orEmpty().trim().let {
+                if (it.isBlank() || it == "/") DEFAULT_SIGNALING_REST_URL else it
+            },
+            signalingWsUrl = prefs[Keys.SIGNALING_WS_URL].orEmpty().trim().let {
+                if (it.isBlank() || it == "/") DEFAULT_SIGNALING_WS_URL else it
+            },
             useDynamicColor = prefs[Keys.USE_DYNAMIC_COLOR] ?: true,
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
@@ -134,8 +141,12 @@ class AppPreferencesDataStore @Inject constructor(
     }
 
     suspend fun setSignalingUrls(restUrl: String, wsUrl: String) {
-        val normalizedRest = restUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
-        val normalizedWs = wsUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
+        val normalizedRest = restUrl.trim().let {
+            if (it.isBlank()) DEFAULT_SIGNALING_REST_URL else if (it.endsWith("/")) it else "$it/"
+        }
+        val normalizedWs = wsUrl.trim().let {
+            if (it.isBlank()) DEFAULT_SIGNALING_WS_URL else if (it.endsWith("/")) it else "$it/"
+        }
         context.phoneDataStore.edit { prefs ->
             prefs[Keys.SIGNALING_REST_URL] = normalizedRest
             prefs[Keys.SIGNALING_WS_URL] = normalizedWs
