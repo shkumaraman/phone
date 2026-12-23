@@ -1,7 +1,11 @@
 package com.example
 
+import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -20,9 +24,14 @@ class MainActivity : ComponentActivity() {
     private var dialNumberState by mutableStateOf<String?>(null)
     private var smsAddressState by mutableStateOf<String?>(null)
     private var smsVoipState by mutableStateOf(false)
+    private var isInPipMode by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         enableEdgeToEdge()
         consumeIntent(intent)
 
@@ -43,10 +52,30 @@ class MainActivity : ComponentActivity() {
                     callViewModel = callViewModel,
                     initialDialNumber = dialNumberState,
                     initialSmsAddress = smsAddressState,
-                    initialSmsPreferVoip = smsVoipState
+                    initialSmsPreferVoip = smsVoipState,
+                    isInPipMode = isInPipMode,
+                    onEnterPip = ::enterVideoPip
                 )
             }
         }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+    }
+
+    private fun enterVideoPip(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(9, 16))
+                .build()
+            return runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
+        }
+        return false
     }
 
     override fun onNewIntent(intent: Intent) {

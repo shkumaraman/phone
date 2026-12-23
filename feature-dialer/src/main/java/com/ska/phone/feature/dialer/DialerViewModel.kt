@@ -77,6 +77,7 @@ data class DialerUiState(
     val simSlots: List<SimSlotInfo> = emptyList(),
     val selectedSimId: Int? = null,
     val virtualNumber: String = "",
+    val deviceId: String = "",
     val signalingStatus: SignalingConnectionStatus = SignalingConnectionStatus.DISCONNECTED,
     val recentsFilter: RecentsFilter = RecentsFilter.ALL,
     val callLog: List<CallLogEntry> = emptyList(),
@@ -217,6 +218,7 @@ class DialerViewModel @Inject constructor(
                         ?: state.simSlots.firstOrNull()?.subscriptionId
                     state.copy(
                         virtualNumber = prefs.virtualNumber,
+                        deviceId = prefs.deviceId,
                         signalingStatus = status,
                         selectedSimId = resolvedSim,
                         callLog = mergedCalls,

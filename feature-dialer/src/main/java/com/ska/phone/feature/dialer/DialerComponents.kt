@@ -285,8 +285,10 @@ fun HelpFeedbackSheet(
     } else {
         "Not provisioned"
     }
+    val formattedDeviceId = state.deviceId.ifBlank { "Not provisioned" }
     val diagnosticsText = remember(
         formattedVirtual,
+        formattedDeviceId,
         signalingLabel,
         state.isDefaultDialer,
         state.isDefaultSms,
@@ -297,6 +299,7 @@ fun HelpFeedbackSheet(
         buildString {
             appendLine("Phone App v$APP_VERSION_NAME")
             appendLine("Virtual number: $formattedVirtual")
+            appendLine("Device ID: $formattedDeviceId")
             appendLine("Signaling status: $signalingLabel")
             appendLine("Active SIM slots: ${state.simSlots.size}")
             appendLine("Default Phone role: ${if (state.isDefaultDialer) "Active" else "Not set"}")
@@ -361,6 +364,7 @@ fun HelpFeedbackSheet(
                         color = MaterialTheme.colorScheme.primary
                     )
                     DiagnosticRow("Virtual number", formattedVirtual)
+                    DiagnosticRow("Device ID", formattedDeviceId)
                     DiagnosticRow("VoIP & SMSIP status", signalingLabel)
                     DiagnosticRow("Active SIMs", state.simSlots.size.toString())
                     DiagnosticRow("Default Phone", if (state.isDefaultDialer) "Active" else "Not set")

@@ -34,8 +34,27 @@ Or use **New → Blueprint** on Render to deploy automatically using `server/ren
 
 > **Note:** On Render's free tier the local SQLite filesystem is ephemeral across restarts/redeploys. Attach a persistent disk (pointed to by `DB_PATH`) if you want registrations and queued messages to survive redeploys.
 
+## Call-Status Audio Assets (`server/assets/`)
+
+Upload your `.mp3` audio files directly to [`server/assets/`](https://github.com/shkumaraman/phone/tree/main/server/assets) using these **exact filenames** (no env vars needed — they are hardcoded in `server/app.py`):
+
+| Sound Key | Exact Filename | When It Plays |
+|---|---|---|
+| `ringing` | `ringing.mp3` | Outgoing VoIP ringback tone (looped) |
+| `incoming_ring` | `incoming_ring.mp3` | Incoming VoIP ringtone (looped) |
+| `busy` | `busy.mp3` | Peer rejected call or is busy |
+| `not_connecting` | `not_connecting.mp3` | Connection, network, or timeout failure |
+| `switched_off` | `switched_off.mp3` | Peer is offline / unreachable |
+| `not_registered` | `not_registered.mp3` | Peer number is unregistered or inactive |
+| `call_ended` | `call_ended.mp3` | Short call disconnect tone |
+
+Audio API endpoints:
+- `GET /api/v1/audio` — returns all 7 cues with `filename`, `available` (`true`/`false`), and `url`
+- `GET /api/v1/audio/{sound_key}` — streams the `.mp3` file (returns `404` gracefully until uploaded; the Android app silently skips missing files)
+
 ## Connect the Android App
 
 Open the app → **Settings → Signaling server** and enter:
 - **REST URL:** `https://<your-service>.onrender.com/`
 - **WebSocket URL:** `wss://<your-service>.onrender.com/ws/`
+

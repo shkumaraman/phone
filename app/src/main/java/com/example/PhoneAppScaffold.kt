@@ -131,7 +131,9 @@ fun PhoneAppScaffold(
     callViewModel: CallOrchestratorViewModel,
     initialDialNumber: String? = null,
     initialSmsAddress: String? = null,
-    initialSmsPreferVoip: Boolean = false
+    initialSmsPreferVoip: Boolean = false,
+    isInPipMode: Boolean = false,
+    onEnterPip: () -> Boolean = { false }
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -543,7 +545,8 @@ fun PhoneAppScaffold(
                                 onOpenSettings = {
                                     settingsViewModel.refreshSystemState()
                                     navController.navigate(RouteSettings)
-                                }
+                                },
+                                onVoiceUnavailable = toastMessage
                             )
                         }
 
@@ -744,7 +747,7 @@ fun PhoneAppScaffold(
     }
 
     AnimatedVisibility(
-        visible = hasActiveCall && isCallMinimized,
+        visible = hasActiveCall && isCallMinimized && !isInPipMode,
         enter = fadeIn(),
         exit = fadeOut()
     ) {
@@ -787,7 +790,7 @@ fun PhoneAppScaffold(
     }
 
     AnimatedVisibility(
-        visible = hasActiveCall && !isCallMinimized,
+        visible = hasActiveCall && (!isCallMinimized || isInPipMode),
         enter = fadeIn(),
         exit = fadeOut()
     ) {
@@ -825,7 +828,10 @@ fun PhoneAppScaffold(
             onToggleCamera = callViewModel::toggleCamera,
             onSwitchCamera = callViewModel::switchCamera,
             onSwap = callViewModel::swapCalls,
-            onDtmfDigit = callViewModel::sendDtmf
+            onDtmfDigit = callViewModel::sendDtmf,
+            isInPipMode = isInPipMode,
+            onEnterPip = onEnterPip,
+            onMinimize = { isCallMinimized = true }
         )
     }
 }

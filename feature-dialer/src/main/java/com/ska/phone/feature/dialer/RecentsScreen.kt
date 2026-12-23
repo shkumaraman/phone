@@ -61,6 +61,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
@@ -743,32 +744,40 @@ private fun RecentCallCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 56.dp, top = 8.dp)
+                            .padding(start = 56.dp, top = 2.dp)
                     ) {
-                        Surface(
-                            onClick = { onOpenFeedback(if (promptIsSpam) "SPAM" else "BUSINESS") },
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = RoundedCornerShape(50),
+                        Box(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .heightIn(min = 48.dp)
-                                .testTag("recent_feedback_prompt_${entry.id}")
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onOpenFeedback(if (promptIsSpam) "SPAM" else "BUSINESS") }
+                                .testTag("recent_feedback_prompt_${entry.id}"),
+                            contentAlignment = Alignment.CenterStart
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.height(32.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Feedback,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = if (promptIsSpam) "Is this spam?" else "Was this a business?",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Feedback,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = if (promptIsSpam) "Is this spam?" else "Was this a business?",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }

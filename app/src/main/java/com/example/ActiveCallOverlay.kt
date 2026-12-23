@@ -1,5 +1,6 @@
 package com.example
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -19,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -174,7 +176,10 @@ fun ActiveCallOverlay(
     onToggleCamera: () -> Unit,
     onSwitchCamera: () -> Unit,
     onSwap: () -> Unit,
-    onDtmfDigit: (Char) -> Unit
+    onDtmfDigit: (Char) -> Unit,
+    isInPipMode: Boolean = false,
+    onEnterPip: () -> Boolean = { false },
+    onMinimize: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var showDtmfSheet by remember { mutableStateOf(false) }
@@ -207,6 +212,59 @@ fun ActiveCallOverlay(
     val displayName = callState.remoteName.ifBlank { callState.remoteNumber }.ifBlank { "Unknown" }
     val showSubNumber = callState.remoteNumber.isNotBlank() && callState.remoteNumber != displayName
 
+    BackHandler(enabled = !isInPipMode) {
+        when {
+            showDtmfSheet -> showDtmfSheet = false
+            showQuickReplySheet -> showQuickReplySheet = false
+            showMoreMenu -> showMoreMenu = false
+            isVoip && !isIncoming && (callState.isVideoCall || callState.isCameraEnabled || showRemoteVideo) -> {
+                if (!onEnterPip()) {
+                    onMinimize()
+                }
+            }
+            else -> onMinimize()
+        }
+    }
+
+    if (isInPipMode) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .testTag("active_call_pip_view"),
+            contentAlignment = Alignment.Center
+        ) {
+            when {
+                showRemoteVideo -> {
+                    WebRtcVideoSurface(
+                        track = remoteVideoTrack,
+                        eglBaseContext = eglBaseContext,
+                        mirror = false,
+                        isOverlay = false,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                showLocalPip -> {
+                    WebRtcVideoSurface(
+                        track = localVideoTrack,
+                        eglBaseContext = eglBaseContext,
+                        mirror = callState.isFrontCamera,
+                        isOverlay = false,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                else -> {
+                    ScallopedCallerAvatar(
+                        name = displayName,
+                        photoBitmap = remotePhotoBitmap,
+                        size = 88.dp
+                    )
+                }
+            }
+        }
+        return
+    }
+
     val pulseTransition = rememberInfiniteTransition(label = "call_pulse")
     val pulseScale by pulseTransition.animateFloat(
         initialValue = 1f,
@@ -220,11 +278,17 @@ fun ActiveCallOverlay(
 
     val topTextColor = if (showRemoteVideo) Color.White else MaterialTheme.colorScheme.onSurface
     val subTextColor = if (showRemoteVideo) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
+    val rootInteractionSource = remember { MutableInteractionSource() }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(if (showRemoteVideo) Color.Black else MaterialTheme.colorScheme.surface)
+            .clickable(
+                interactionSource = rootInteractionSource,
+                indication = null,
+                onClick = {}
+            )
             .testTag("active_call_overlay")
     ) {
         val density = LocalDensity.current

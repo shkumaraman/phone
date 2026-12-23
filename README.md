@@ -133,7 +133,23 @@ A complete Python signaling & SMSIP relay server lives in [`./server`](./server)
 - `GET /api/v1/messages/pending?number=...` — fetches & clears queued offline SMSIP messages
 - `POST /api/v1/messages/send` — rejects `unregistered` (`404`) / `inactive` (`410`); delivers live over WebSocket or queues + triggers FCM push for registered offline peers
 - `GET /api/v1/ice-servers` — returns STUN/TURN configuration from environment variables
+- `GET /api/v1/audio` — lists hardcoded call-status audio cues and upload availability
+- `GET /api/v1/audio/{sound_key}` — streams audio file from `server/assets/` (returns `404` until uploaded)
 - `WS /ws/{virtual_number}` — relays `offer`, `answer`, `ice_candidate`, `hangup`, `busy`, `chat_message`, `delivery_ack`, and `delivery_error`
+
+### Call-Status Audio Assets (`server/assets/`)
+
+Place your audio files in [`server/assets/`](https://github.com/shkumaraman/phone/tree/main/server/assets) using these exact names:
+
+| Sound Key | Exact Filename | When It Plays |
+|---|---|---|
+| `ringing` | `ringing.mp3` | Outgoing VoIP ringback tone (looped) |
+| `incoming_ring` | `incoming_ring.mp3` | Incoming VoIP ringtone (looped) |
+| `busy` | `busy.mp3` | Peer rejected call or is busy |
+| `not_connecting` | `not_connecting.mp3` | Connection, network, or timeout failure |
+| `switched_off` | `switched_off.mp3` | Peer is offline / unreachable |
+| `not_registered` | `not_registered.mp3` | Peer number is unregistered or inactive |
+| `call_ended` | `call_ended.mp3` | Short call disconnect tone |
 
 ### Quick Render Setup
 1. On [Render](https://render.com), select **New → Web Service** and connect this repository.

@@ -68,7 +68,8 @@ class WebRtcCoordinator @Inject constructor(
     private val localDataRepository: LocalDataRepository,
     private val signalingRepository: SignalingRepository,
     private val webRtcEngine: WebRtcCallEngine,
-    private val networkMonitor: NetworkMonitor
+    private val networkMonitor: NetworkMonitor,
+    private val callAudioCuePlayer: CallAudioCuePlayer
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -269,8 +270,21 @@ class WebRtcCoordinator @Inject constructor(
         return connectionStatus.value == SignalingConnectionStatus.CONNECTED
     }
 
+    private fun playAudioCue(cueKey: String, loop: Boolean = false, asRingtone: Boolean = false) {
+        scope.launch {
+            val prefs = preferencesDataStore.ensureProvisioned()
+            callAudioCuePlayer.playCue(
+                restBaseUrl = prefs.signalingRestUrl,
+                cueKey = cueKey,
+                loop = loop,
+                asRingtone = asRingtone
+            )
+        }
+    }
+
     fun startOutgoingCall(peerNumber: String, peerName: String = "", withVideo: Boolean = false): Boolean {
         if (!networkMonitor.checkCurrentlyOnline() || !isSignalingOnline()) {
+            playAudioCue("not_connecting")
             return false
         }
         val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
@@ -284,8 +298,26 @@ class WebRtcCoordinator @Inject constructor(
             isSpeaker = withVideo,
             statusNote = if (withVideo) "Starting Video Call..." else "Connecting VoIP Call..."
         )
+        playAudioCue("ringing", loop = true)
         scope.launch {
             val prefs = preferencesDataStore.ensureProvisioned()
+            val availability = checkPeerAvailability(normalizedPeer)
+            when (availability) {
+                PeerAvailability.UNREGISTERED, PeerAvailability.INACTIVE -> {
+                    _callState.update { it.copy(statusNote = "Number not registered") }
+                    playAudioCue("not_registered")
+                    return@launch
+                }
+                PeerAvailability.OFFLINE -> {
+                    _callState.update { it.copy(statusNote = "User is offline") }
+                    playAudioCue("switched_off")
+                    return@launch
+                }
+                else -> Unit
+            }
+            if (_callState.value.phase != VoipCallPhase.DIALING) {
+                return@launch
+            }
             refreshIceServers(prefs.signalingRestUrl)
             webRtcEngine.createOffer(withVideo)
         }
@@ -293,6 +325,7 @@ class WebRtcCoordinator @Inject constructor(
     }
 
     fun answerIncomingCall() {
+        callAudioCuePlayer.stop()
         val offerSdp = pendingRemoteOfferSdp
         val isVideo = pendingRemoteOfferVideo
         if (offerSdp != null) {
@@ -318,6 +351,8 @@ class WebRtcCoordinator @Inject constructor(
     fun endOrDeclineCall() {
         val current = _callState.value
         if (current.phase == VoipCallPhase.IDLE) return
+        val shouldPlayEnded = current.phase != VoipCallPhase.RINGING_INCOMING
+        callAudioCuePlayer.stop()
         val duration = if (current.startedAtMillis > 0L) {
             ((System.currentTimeMillis() - current.startedAtMillis) / 1000L).coerceAtLeast(0L)
         } else {
@@ -350,6 +385,9 @@ class WebRtcCoordinator @Inject constructor(
         pendingRemoteOfferVideo = false
         webRtcEngine.closeSession()
         _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
+        if (shouldPlayEnded) {
+            playAudioCue("call_ended")
+        }
     }
 
     fun toggleMute() {
@@ -550,8 +588,10 @@ class WebRtcCoordinator @Inject constructor(
                             isCameraEnabled = envelope.video,
                             statusNote = if (envelope.video) "Incoming Video Call" else "Incoming VoIP Call"
                         )
+                        playAudioCue("incoming_ring", loop = true, asRingtone = true)
                     }
                     "answer" -> {
+                        callAudioCuePlayer.stop()
                         envelope.sdp?.let { webRtcEngine.handleRemoteAnswer(it) }
                     }
                     "ice_candidate" -> {
@@ -559,11 +599,25 @@ class WebRtcCoordinator @Inject constructor(
                             webRtcEngine.addIceCandidate(it, envelope.sdpMid, envelope.sdpMLineIndex ?: 0)
                         }
                     }
-                    "hangup", "busy" -> {
+                    "hangup" -> {
+                        val wasInCall = _callState.value.phase != VoipCallPhase.IDLE
+                        callAudioCuePlayer.stop()
                         pendingRemoteOfferSdp = null
                         pendingRemoteOfferVideo = false
                         webRtcEngine.closeSession()
                         _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
+                        if (wasInCall) {
+                            playAudioCue("call_ended")
+                        }
+                    }
+                    "busy" -> {
+                        callAudioCuePlayer.stop()
+                        pendingRemoteOfferSdp = null
+                        pendingRemoteOfferVideo = false
+                        webRtcEngine.closeSession()
+                        _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
+                        _errorEvents.tryEmit("Line busy")
+                        playAudioCue("busy")
                     }
                     "chat_message" -> {
                         val body = envelope.body.orEmpty()
@@ -659,6 +713,7 @@ class WebRtcCoordinator @Inject constructor(
                         )
                     }
                     WebRtcEngineEvent.Connected -> {
+                        callAudioCuePlayer.stop()
                         _callState.update {
                             it.copy(
                                 phase = VoipCallPhase.ACTIVE,
@@ -690,6 +745,7 @@ class WebRtcCoordinator @Inject constructor(
                     is WebRtcEngineEvent.Error -> {
                         _errorEvents.tryEmit(event.message)
                         _callState.update { it.copy(statusNote = event.message) }
+                        playAudioCue("not_connecting")
                     }
                 }
             }

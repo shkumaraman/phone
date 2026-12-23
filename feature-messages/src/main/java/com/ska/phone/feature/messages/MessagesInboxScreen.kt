@@ -1,6 +1,11 @@
 package com.ska.phone.feature.messages
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
 import android.text.format.DateUtils
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -75,9 +81,22 @@ fun MessagesInboxScreen(
     onDeleteThread: (UnifiedThreadItem) -> Unit,
     onRequestPermissions: () -> Unit,
     onOpenSettings: () -> Unit,
+    onVoiceUnavailable: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var deleteConfirmTarget by remember { mutableStateOf<UnifiedThreadItem?>(null) }
+
+    val voiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spoken = matches?.firstOrNull()?.trim().orEmpty()
+            if (spoken.isNotEmpty()) {
+                onSearchChange(spoken)
+            }
+        }
+    }
 
     val filtered = remember(state.threads, state.searchQuery) {
         val query = state.searchQuery.trim()
@@ -120,9 +139,37 @@ fun MessagesInboxScreen(
                         placeholder = { Text("Search messages") },
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                         trailingIcon = {
-                            if (state.searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { onSearchChange("") }) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (state.searchQuery.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { onSearchChange("") },
+                                        modifier = Modifier.testTag("messages_search_clear_button")
+                                    ) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                            putExtra(
+                                                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                                            )
+                                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Search messages")
+                                        }
+                                        try {
+                                            voiceLauncher.launch(intent)
+                                        } catch (_: Exception) {
+                                            onVoiceUnavailable("Voice search is not available on this device")
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("messages_voice_search_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Mic,
+                                        contentDescription = "Voice search",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
                         },

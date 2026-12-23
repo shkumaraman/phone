@@ -89,20 +89,51 @@ class CallOrchestratorViewModel @Inject constructor(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UnifiedCallState())
 
     init {
+        CallSessionBridge.voipAnswerHandler = {
+            webRtcCoordinator.answerIncomingCall()
+        }
+        CallSessionBridge.voipDeclineHandler = {
+            webRtcCoordinator.endOrDeclineCall()
+        }
         viewModelScope.launch {
             preferencesDataStore.ensureProvisioned()
         }
         viewModelScope.launch {
             webRtcCoordinator.callState.collect { voip ->
-                if (voip.phase != VoipCallPhase.IDLE && voip.phase != VoipCallPhase.ENDED) {
-                    CallForegroundService.start(
-                        context = context,
-                        title = voip.peerName.ifBlank { voip.peerNumber }.ifBlank { if (voip.isVideoCall) "Video Call" else "VoIP Call" },
-                        subtitle = if (voip.isVideoCall) "Video Call" else "VoIP Call",
-                        isVideo = voip.isVideoCall
-                    )
-                } else if (CallSessionBridge.callState.value.phase == CallPhase.IDLE) {
-                    CallForegroundService.stop(context)
+                val title = voip.peerName.ifBlank { voip.peerNumber }.ifBlank {
+                    if (voip.isVideoCall) "Video Call" else "VoIP Call"
+                }
+                when (voip.phase) {
+                    VoipCallPhase.RINGING_INCOMING -> {
+                        CallForegroundService.startIncoming(
+                            context = context,
+                            title = title,
+                            subtitle = if (voip.isVideoCall) "Incoming Video Call" else "Incoming VoIP Call",
+                            isVideo = voip.isVideoCall,
+                            isVoip = true,
+                            launchScreen = true
+                        )
+                    }
+                    VoipCallPhase.DIALING, VoipCallPhase.CONNECTING, VoipCallPhase.ACTIVE, VoipCallPhase.HOLD -> {
+                        val statusLabel = when (voip.phase) {
+                            VoipCallPhase.DIALING -> "Calling..."
+                            VoipCallPhase.CONNECTING -> "Connecting..."
+                            VoipCallPhase.HOLD -> "On hold"
+                            else -> if (voip.isVideoCall) "Video call" else "On call"
+                        }
+                        CallForegroundService.start(
+                            context = context,
+                            title = title,
+                            subtitle = statusLabel,
+                            isVideo = voip.isVideoCall,
+                            isVoip = true
+                        )
+                    }
+                    VoipCallPhase.IDLE, VoipCallPhase.ENDED -> {
+                        if (CallSessionBridge.callState.value.phase == CallPhase.IDLE) {
+                            CallForegroundService.stop(context)
+                        }
+                    }
                 }
             }
         }
@@ -111,6 +142,12 @@ class CallOrchestratorViewModel @Inject constructor(
                 _messageFeedback.value = errorMsg
             }
         }
+    }
+
+    override fun onCleared() {
+        CallSessionBridge.voipAnswerHandler = null
+        CallSessionBridge.voipDeclineHandler = null
+        super.onCleared()
     }
 
     fun getEglBaseContext(): EglBase.Context? = webRtcCoordinator.getEglBaseContext()

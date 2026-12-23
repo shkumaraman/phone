@@ -110,9 +110,12 @@ class TelecomCallManager @Inject constructor(
         return try {
             val telecomManager = context.getSystemService(TelecomManager::class.java)
             val extras = Bundle()
+            var slotLabel: String? = null
             if (subscriptionId != null && subscriptionId >= 0 && telecomManager != null) {
                 val slots = simManager.getActiveSimSlots()
-                val slotIndex = slots.firstOrNull { it.subscriptionId == subscriptionId }?.slotIndex
+                val slot = slots.firstOrNull { it.subscriptionId == subscriptionId }
+                val slotIndex = slot?.slotIndex
+                slotLabel = slot?.shortLabel
                 val handle = telecomManager.callCapablePhoneAccounts.firstOrNull { accountHandle ->
                     accountHandle.id.contains(subscriptionId.toString()) ||
                         (slotIndex != null && accountHandle.id == slotIndex.toString())
@@ -122,6 +125,7 @@ class TelecomCallManager @Inject constructor(
                 }
             }
             if (telecomManager != null) {
+                CallSessionBridge.prepareOutgoingCall(trimmed, slotLabel)
                 telecomManager.placeCall(uri, extras)
             } else {
                 val callIntent = Intent(Intent.ACTION_CALL, uri).apply {
@@ -131,6 +135,7 @@ class TelecomCallManager @Inject constructor(
             }
             Result.success(Unit)
         } catch (e: Exception) {
+            CallSessionBridge.clearPreparedCall()
             Result.failure(e)
         }
     }

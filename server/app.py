@@ -1,5 +1,6 @@
 import asyncio
 import json
+import mimetypes
 import os
 import re
 import sqlite3
@@ -10,6 +11,7 @@ from typing import Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 try:
@@ -21,6 +23,16 @@ except ImportError:
     messaging = None
 
 DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "signaling.db"))
+ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+CALL_AUDIO_FILES: Dict[str, str] = {
+    "ringing": "ringing.mp3",
+    "incoming_ring": "incoming_ring.mp3",
+    "busy": "busy.mp3",
+    "not_connecting": "not_connecting.mp3",
+    "switched_off": "switched_off.mp3",
+    "not_registered": "not_registered.mp3",
+    "call_ended": "call_ended.mp3",
+}
 APP_VERSION = "1.1.0"
 MAX_PENDING_PER_USER = 200
 MAX_MEDIA_BASE64_CHARS = 900_000
@@ -565,6 +577,34 @@ async def health():
         "inactive_numbers": inactive_count,
         "retention_days": INACTIVE_RETENTION_DAYS,
     }
+
+
+@app.get("/api/v1/audio")
+async def list_call_audio():
+    items = []
+    for sound_key, filename in CALL_AUDIO_FILES.items():
+        file_path = os.path.join(ASSETS_DIR, filename)
+        items.append(
+            {
+                "key": sound_key,
+                "filename": filename,
+                "available": os.path.isfile(file_path),
+                "url": f"/api/v1/audio/{sound_key}",
+            }
+        )
+    return {"assets_dir": "server/assets", "sounds": items}
+
+
+@app.get("/api/v1/audio/{sound_key}")
+async def get_call_audio(sound_key: str):
+    filename = CALL_AUDIO_FILES.get(sound_key.strip().lower())
+    if not filename:
+        raise HTTPException(status_code=404, detail="Unknown audio cue key")
+    file_path = os.path.join(ASSETS_DIR, filename)
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail=f"Audio asset not uploaded: {filename}")
+    media_type = mimetypes.guess_type(file_path)[0] or "audio/mpeg"
+    return FileResponse(path=file_path, media_type=media_type, filename=filename)
 
 
 @app.post("/api/v1/numbers/register")
