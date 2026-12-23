@@ -37,11 +37,13 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.WifiCalling3
+import com.ska.phone.core.telecom.shouldUsePersonAvatar
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -533,6 +535,7 @@ fun AvatarCircle(
         }
     }
 
+    val usePersonIcon = remember(name) { shouldUsePersonAvatar(name) }
     val palette = listOf(
         Color(0xFF006B5E) to Color(0xFF9EF2E4),
         Color(0xFF2B5EA7) to Color(0xFFD3E3FD),
@@ -542,8 +545,12 @@ fun AvatarCircle(
         Color(0xFF7B5800) to Color(0xFFFFDF9B)
     )
     val index = abs(name.hashCode()) % palette.size
-    val (fg, bg) = palette[index]
-    val initial = name.trim().firstOrNull()?.uppercase() ?: "#"
+    val (fg, bg) = if (usePersonIcon) {
+        MaterialTheme.colorScheme.onSurfaceVariant to MaterialTheme.colorScheme.surfaceContainerHighest
+    } else {
+        palette[index]
+    }
+    val initial = name.trim().firstOrNull()?.uppercase() ?: ""
 
     Box(
         modifier = modifier
@@ -559,6 +566,13 @@ fun AvatarCircle(
                 contentDescription = name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.matchParentSize()
+            )
+        } else if (usePersonIcon) {
+            Icon(
+                imageVector = Icons.Filled.Person,
+                contentDescription = name.ifBlank { "Contact" },
+                tint = fg,
+                modifier = Modifier.size(size * 0.54f)
             )
         } else {
             Text(

@@ -30,7 +30,9 @@ import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
+import com.ska.phone.core.telecom.shouldUsePersonAvatar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -453,6 +455,7 @@ internal fun RecipientAvatar(
         }
     }
 
+    val usePersonIcon = remember(name) { shouldUsePersonAvatar(name) }
     val palette = listOf(
         Color(0xFF006B5E) to Color(0xFF9EF2E4),
         Color(0xFF2B5EA7) to Color(0xFFD3E3FD),
@@ -461,8 +464,12 @@ internal fun RecipientAvatar(
         Color(0xFF8E24AA) to Color(0xFFF3D5FA),
         Color(0xFF7B5800) to Color(0xFFFFDF9B)
     )
-    val (fg, bg) = palette[abs(name.hashCode()) % palette.size]
-    val initial = name.trim().firstOrNull()?.uppercase() ?: "#"
+    val (fg, bg) = if (usePersonIcon) {
+        MaterialTheme.colorScheme.onSurfaceVariant to MaterialTheme.colorScheme.surfaceContainerHighest
+    } else {
+        palette[abs(name.hashCode()) % palette.size]
+    }
+    val initial = name.trim().firstOrNull()?.uppercase() ?: ""
 
     Box(
         modifier = Modifier
@@ -478,6 +485,13 @@ internal fun RecipientAvatar(
                 contentDescription = name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.matchParentSize()
+            )
+        } else if (usePersonIcon) {
+            Icon(
+                imageVector = Icons.Filled.Person,
+                contentDescription = name.ifBlank { "Contact" },
+                tint = fg,
+                modifier = Modifier.size(size * 0.54f)
             )
         } else {
             Text(

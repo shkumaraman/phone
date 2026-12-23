@@ -363,14 +363,19 @@ class CallOrchestratorViewModel @Inject constructor(
     private suspend fun evaluateAutoRecordRule(call: UnifiedCallState) {
         if (callRecordingManager.recordingState.value.isRecording) return
         val prefs = preferencesDataStore.preferencesFlow.first()
-        val matchSelected = prefs.alwaysRecordNumbers.any { phoneNumbersMatch(it, call.remoteNumber) }
-        val shouldRecordUnknown = if (prefs.alwaysRecordUnknown) {
+        val shouldRecordAll = prefs.alwaysRecordAll
+        val matchSelected = if (!shouldRecordAll) {
+            prefs.alwaysRecordNumbers.any { phoneNumbersMatch(it, call.remoteNumber) }
+        } else {
+            false
+        }
+        val shouldRecordUnknown = if (!shouldRecordAll && !matchSelected && prefs.alwaysRecordUnknown) {
             val contacts = runCatching { contactsRepository.getDeviceContacts() }.getOrDefault(emptyList())
             contacts.findByPhoneNumber(call.remoteNumber) == null
         } else {
             false
         }
-        if (!matchSelected && !shouldRecordUnknown) return
+        if (!shouldRecordAll && !matchSelected && !shouldRecordUnknown) return
         val res = if (call.channel == CallChannel.VOIP) {
             callRecordingManager.startVoipRecording(call.remoteNumber, call.remoteName)
         } else {

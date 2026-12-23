@@ -125,7 +125,10 @@ class TelecomCallManager @Inject constructor(
                 }
             }
             if (telecomManager != null) {
-                CallSessionBridge.prepareOutgoingCall(trimmed, slotLabel)
+                val isDefaultDialer = telecomManager.defaultDialerPackage == context.packageName
+                if (isDefaultDialer) {
+                    CallSessionBridge.prepareOutgoingCall(trimmed, slotLabel)
+                }
                 telecomManager.placeCall(uri, extras)
             } else {
                 val callIntent = Intent(Intent.ACTION_CALL, uri).apply {

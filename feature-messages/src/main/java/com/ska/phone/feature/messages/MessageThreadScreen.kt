@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -123,6 +124,7 @@ fun MessageThreadScreen(
     onRescheduleMessage: (String, Long) -> Unit = { _, _ -> },
     onDeleteScheduled: (String) -> Unit = {},
     onCopyMessage: (String) -> Unit = {},
+    onOpenContact: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -219,27 +221,40 @@ fun MessageThreadScreen(
                 IconButton(onClick = onBack, modifier = Modifier.testTag("thread_back_button")) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
-                RecipientAvatar(
-                    name = state.activePeerName.ifBlank { state.activePeerAddress },
-                    photoUri = state.activePeerPhotoUri,
-                    size = 38.dp
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = state.activePeerName.ifBlank { state.activePeerAddress },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(
+                            enabled = state.activePeerAddress.isNotBlank(),
+                            onClick = onOpenContact
+                        )
+                        .padding(horizontal = 4.dp, vertical = 6.dp)
+                        .testTag("thread_header_contact_info"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RecipientAvatar(
+                        name = state.activePeerName.ifBlank { state.activePeerAddress },
+                        photoUri = state.activePeerPhotoUri,
+                        size = 38.dp
                     )
-                    Text(
-                        text = state.activePeerAddress,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = state.activePeerName.ifBlank { state.activePeerAddress },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = state.activePeerAddress,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 if (state.isCallableThread) {
                     if (!state.isReadOnlyThread) {

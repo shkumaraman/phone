@@ -214,3 +214,7 @@ fun List<DeviceContact>.findByPhoneNumber(number: String): DeviceContact? {
     return matches.firstOrNull { !it.photoUri.isNullOrBlank() } ?: matches.firstOrNull()
 }
 
+fun shouldUsePersonAvatar(name: String): Boolean {
+    val firstChar = name.trim().firstOrNull() ?: return true
+    return firstChar == '+' || firstChar.isDigit() || !firstChar.isLetter()
+}

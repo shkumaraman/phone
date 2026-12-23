@@ -450,6 +450,11 @@ fun PhoneAppScaffold(
                                     selectedContact = target
                                     navController.navigate(RouteContactDetail)
                                 },
+                                onOpenFavoriteContact = { contact ->
+                                    selectedContact = contact
+                                    navController.navigate(RouteContactDetail)
+                                },
+                                onToggleFavorite = dialerViewModel::toggleFavorite,
                                 onSaveNote = dialerViewModel::saveCallNote,
                                 onSaveCallerFeedback = dialerViewModel::saveCallerFeedback,
                                 onClearCallerFeedback = dialerViewModel::clearCallerFeedback,
@@ -678,7 +683,31 @@ fun PhoneAppScaffold(
                                 onCancelScheduled = messagesViewModel::cancelScheduledMessage,
                                 onRescheduleMessage = messagesViewModel::rescheduleMessage,
                                 onDeleteScheduled = messagesViewModel::deleteScheduledMessage,
-                                onCopyMessage = toastMessage
+                                onCopyMessage = toastMessage,
+                                onOpenContact = {
+                                    val addr = messagesState.activePeerAddress.trim()
+                                    if (addr.isNotEmpty()) {
+                                        val saved = dialerState.contacts.findByPhoneNumber(addr)
+                                        val target = saved ?: DeviceContact(
+                                            id = "unsaved:${normalizePhoneNumber(addr)}",
+                                            rawContactId = null,
+                                            firstName = "",
+                                            lastName = "",
+                                            displayName = messagesState.activePeerName.ifBlank { addr },
+                                            numbers = listOf(
+                                                LabeledPhoneNumber(
+                                                    number = addr,
+                                                    label = "Mobile"
+                                                )
+                                            ),
+                                            photoUri = messagesState.activePeerPhotoUri,
+                                            isFavorite = dialerState.favoriteNumbers.any { phoneNumbersMatch(it, addr) },
+                                            isSaved = false
+                                        )
+                                        selectedContact = target
+                                        navController.navigate(RouteContactDetail)
+                                    }
+                                }
                             )
                         }
 
@@ -771,6 +800,7 @@ fun PhoneAppScaffold(
                                 state = settingsState,
                                 playbackState = settingsRecordingPlayback,
                                 onSetAutoDeleteDays = settingsViewModel::setCallRecordingAutoDeleteDays,
+                                onSetAlwaysRecordAll = settingsViewModel::setAlwaysRecordAll,
                                 onSetAlwaysRecordUnknown = settingsViewModel::setAlwaysRecordUnknown,
                                 onAddAlwaysRecordNumber = settingsViewModel::addAlwaysRecordNumber,
                                 onRemoveAlwaysRecordNumber = settingsViewModel::removeAlwaysRecordNumber,

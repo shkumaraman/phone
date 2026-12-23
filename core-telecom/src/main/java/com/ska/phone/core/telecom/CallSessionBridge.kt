@@ -1,6 +1,8 @@
 package com.ska.phone.core.telecom
 
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.telecom.Call
 import android.telecom.CallAudioState
 import android.telecom.InCallService
@@ -19,6 +21,8 @@ object CallSessionBridge {
     private var secondaryCall: Call? = null
     private var preparedOutgoingNumber: String = ""
     private var preparedSimLabel: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var preparedClearRunnable: Runnable? = null
 
     @Volatile
     var voipAnswerHandler: (() -> Unit)? = null
@@ -46,9 +50,15 @@ object CallSessionBridge {
         }
     }
 
+    private fun cancelPreparedTimeout() {
+        preparedClearRunnable?.let { mainHandler.removeCallbacks(it) }
+        preparedClearRunnable = null
+    }
+
     fun prepareOutgoingCall(number: String, simSlotLabel: String?) {
         val cleaned = number.trim()
         if (cleaned.isEmpty()) return
+        cancelPreparedTimeout()
         preparedOutgoingNumber = cleaned
         preparedSimLabel = simSlotLabel
         _callState.update {
@@ -62,9 +72,17 @@ object CallSessionBridge {
                 startedAtMillis = 0L
             )
         }
+        val runnable = Runnable {
+            if (activeCall == null && preparedOutgoingNumber == cleaned) {
+                clearPreparedCall()
+            }
+        }
+        preparedClearRunnable = runnable
+        mainHandler.postDelayed(runnable, 6_000L)
     }
 
     fun clearPreparedCall() {
+        cancelPreparedTimeout()
         preparedOutgoingNumber = ""
         preparedSimLabel = null
         if (activeCall == null) {
@@ -72,12 +90,21 @@ object CallSessionBridge {
         }
     }
 
+    private fun isTerminalState(state: Int): Boolean {
+        return state == Call.STATE_DISCONNECTED || state == Call.STATE_DISCONNECTING
+    }
+
     fun onCallAdded(call: Call) {
+        if (isTerminalState(currentCallState(call))) {
+            return
+        }
+        cancelPreparedTimeout()
         call.registerCallback(callCallback)
-        if (activeCall == null) {
+        val existingActive = activeCall
+        if (existingActive == null || isTerminalState(currentCallState(existingActive))) {
             activeCall = call
-        } else if (activeCall !== call) {
-            secondaryCall = activeCall
+        } else if (existingActive !== call) {
+            secondaryCall = existingActive
             activeCall = call
         }
         syncFromCalls(call)
@@ -86,13 +113,15 @@ object CallSessionBridge {
     fun onCallRemoved(call: Call) {
         runCatching { call.unregisterCallback(callCallback) }
         if (activeCall === call) {
-            activeCall = secondaryCall
+            val candidate = secondaryCall
             secondaryCall = null
+            activeCall = candidate?.takeUnless { isTerminalState(currentCallState(it)) }
         } else if (secondaryCall === call) {
             secondaryCall = null
         }
         val remaining = activeCall
         if (remaining == null) {
+            cancelPreparedTimeout()
             preparedOutgoingNumber = ""
             preparedSimLabel = null
             _callState.value = UnifiedCallState(phase = CallPhase.IDLE)

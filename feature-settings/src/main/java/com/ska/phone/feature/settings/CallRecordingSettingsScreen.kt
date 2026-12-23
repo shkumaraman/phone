@@ -75,6 +75,7 @@ fun CallRecordingSettingsScreen(
     state: SettingsUiState,
     playbackState: CallRecordingPlaybackState,
     onSetAutoDeleteDays: (Int) -> Unit,
+    onSetAlwaysRecordAll: (Boolean) -> Unit = {},
     onSetAlwaysRecordUnknown: (Boolean) -> Unit,
     onAddAlwaysRecordNumber: (String) -> Unit,
     onRemoveAlwaysRecordNumber: (String) -> Unit,
@@ -171,11 +172,43 @@ fun CallRecordingSettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
+                                text = "Auto-record all calls",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = "Automatically record all incoming and outgoing SIM and VoIP calls",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = state.preferences.alwaysRecordAll,
+                            onCheckedChange = onSetAlwaysRecordAll,
+                            modifier = Modifier.testTag("always_record_all_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
                                 text = "Numbers not in your contacts",
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
-                                text = "Automatically start recording unknown callers when answered",
+                                text = if (state.preferences.alwaysRecordAll) {
+                                    "Covered automatically while Auto-record all calls is on"
+                                } else {
+                                    "Automatically start recording unknown callers when answered"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -184,6 +217,7 @@ fun CallRecordingSettingsScreen(
                         Switch(
                             checked = state.preferences.alwaysRecordUnknown,
                             onCheckedChange = onSetAlwaysRecordUnknown,
+                            enabled = !state.preferences.alwaysRecordAll,
                             modifier = Modifier.testTag("always_record_unknown_switch")
                         )
                     }

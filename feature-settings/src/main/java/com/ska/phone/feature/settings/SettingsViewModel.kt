@@ -275,6 +275,21 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun setAlwaysRecordAll(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesDataStore.setAlwaysRecordAll(enabled)
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (enabled) {
+                        "Auto call recording turned on"
+                    } else {
+                        "Auto call recording turned off"
+                    }
+                )
+            }
+        }
+    }
+
     fun setAlwaysRecordUnknown(enabled: Boolean) {
         viewModelScope.launch {
             preferencesDataStore.setAlwaysRecordUnknown(enabled)

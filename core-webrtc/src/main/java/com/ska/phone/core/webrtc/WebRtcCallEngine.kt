@@ -84,6 +84,15 @@ class StreamWebRtcCallEngine @Inject constructor(
     private val audioManager: AudioManager?
         get() = context.getSystemService(AudioManager::class.java)
 
+    private val sessionLock = Any()
+    private val sessionGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val isClosing = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var sessionActive: Boolean = false
+    private val sessionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "WebRtcSessionExec").apply { isDaemon = true }
+    }
+
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
     private var audioDeviceModule: JavaAudioDeviceModule? = null
@@ -92,6 +101,7 @@ class StreamWebRtcCallEngine @Inject constructor(
     private var audioTrack: AudioTrack? = null
     private var remoteAudioTrack: AudioTrack? = null
     private val remoteAudioSink = AudioTrackSink { audioData, bitsPerSample, sampleRate, channels, _, _ ->
+        if (!sessionActive || isClosing.get()) return@AudioTrackSink
         callRecordingManager.pushRemotePcm(audioData, bitsPerSample, sampleRate, channels)
     }
     private var videoSource: VideoSource? = null
@@ -105,10 +115,12 @@ class StreamWebRtcCallEngine @Inject constructor(
     )
 
     override fun getEglBaseContext(): EglBase.Context? {
-        if (eglBase == null) {
-            eglBase = runCatching { EglBase.create() }.getOrNull()
+        synchronized(sessionLock) {
+            if (eglBase == null) {
+                eglBase = runCatching { EglBase.create() }.getOrNull()
+            }
+            return eglBase?.eglBaseContext
         }
-        return eglBase?.eglBaseContext
     }
 
     override fun setIceServers(servers: List<PeerConnection.IceServer>) {
@@ -141,6 +153,7 @@ class StreamWebRtcCallEngine @Inject constructor(
             )
             val adm = JavaAudioDeviceModule.builder(context)
                 .setSamplesReadyCallback { samples ->
+                    if (!sessionActive || isClosing.get()) return@setSamplesReadyCallback
                     callRecordingManager.pushLocalPcm(
                         pcm16Le = samples.data,
                         sampleRate = samples.sampleRate,
@@ -161,7 +174,7 @@ class StreamWebRtcCallEngine @Inject constructor(
         }
     }
 
-    private fun ensurePeerConnection(withVideo: Boolean): PeerConnection? {
+    private fun ensurePeerConnection(withVideo: Boolean, observerGen: Long): PeerConnection? {
         currentWithVideo = withVideo
         peerConnection?.let {
             if (withVideo && videoTrack == null && hasCameraPermission()) {
@@ -184,21 +197,28 @@ class StreamWebRtcCallEngine @Inject constructor(
             object : PeerConnection.Observer {
                 override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    if (!sessionActive || isClosing.get() || observerGen != sessionGeneration.get()) {
+                        return
+                    }
                     when (state) {
                         PeerConnection.IceConnectionState.CONNECTED,
-                        PeerConnection.IceConnectionState.COMPLETED -> _events.tryEmit(WebRtcEngineEvent.Connected)
+                        PeerConnection.IceConnectionState.COMPLETED -> {
+                            _events.tryEmit(WebRtcEngineEvent.Connected)
+                        }
                         PeerConnection.IceConnectionState.FAILED -> {
                             _events.tryEmit(WebRtcEngineEvent.Error("Call connection failed. Check your network or server TURN setup."))
                             _events.tryEmit(WebRtcEngineEvent.Disconnected)
                         }
-                        PeerConnection.IceConnectionState.DISCONNECTED,
-                        PeerConnection.IceConnectionState.CLOSED -> _events.tryEmit(WebRtcEngineEvent.Disconnected)
+                        PeerConnection.IceConnectionState.CLOSED -> {
+                            _events.tryEmit(WebRtcEngineEvent.Disconnected)
+                        }
                         else -> Unit
                     }
                 }
                 override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
                 override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) = Unit
                 override fun onIceCandidate(candidate: IceCandidate?) {
+                    if (!sessionActive || isClosing.get() || observerGen != sessionGeneration.get()) return
                     candidate?.let {
                         _events.tryEmit(
                             WebRtcEngineEvent.IceCandidateReady(
@@ -213,17 +233,22 @@ class StreamWebRtcCallEngine @Inject constructor(
                 override fun onAddStream(stream: MediaStream?) = Unit
                 override fun onRemoveStream(stream: MediaStream?) = Unit
                 override fun onDataChannel(channel: DataChannel?) {
-                    channel?.let { attachDataChannel(it) }
+                    if (!sessionActive || isClosing.get() || observerGen != sessionGeneration.get()) return
+                    channel?.let { attachDataChannel(it, observerGen) }
                 }
                 override fun onRenegotiationNeeded() = Unit
                 override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+                    if (!sessionActive || isClosing.get() || observerGen != sessionGeneration.get()) return
                     val track = receiver?.track()
-                    when (track) {
-                        is VideoTrack -> _remoteVideoTrack.value = track
-                        is AudioTrack -> {
-                            runCatching { remoteAudioTrack?.removeSink(remoteAudioSink) }
-                            remoteAudioTrack = track
-                            runCatching { track.addSink(remoteAudioSink) }
+                    synchronized(sessionLock) {
+                        if (!sessionActive || isClosing.get() || observerGen != sessionGeneration.get()) return
+                        when (track) {
+                            is VideoTrack -> _remoteVideoTrack.value = track
+                            is AudioTrack -> {
+                                runCatching { remoteAudioTrack?.removeSink(remoteAudioSink) }
+                                remoteAudioTrack = track
+                                runCatching { track.addSink(remoteAudioSink) }
+                            }
                         }
                     }
                 }
@@ -235,8 +260,11 @@ class StreamWebRtcCallEngine @Inject constructor(
         track.setEnabled(true)
         pc.addTrack(track, listOf("phone_stream"))
 
-        audioSource = source
-        audioTrack = track
+        synchronized(sessionLock) {
+            audioSource = source
+            audioTrack = track
+            peerConnection = pc
+        }
 
         if (withVideo && hasCameraPermission()) {
             attachLocalVideoTrack(pc)
@@ -244,10 +272,9 @@ class StreamWebRtcCallEngine @Inject constructor(
 
         val channel = pc.createDataChannel("phone_chat", DataChannel.Init())
         if (channel != null) {
-            attachDataChannel(channel)
+            attachDataChannel(channel, observerGen)
         }
 
-        peerConnection = pc
         return pc
     }
 
@@ -262,12 +289,14 @@ class StreamWebRtcCallEngine @Inject constructor(
 
         val track = pcf.createVideoTrack("phone_video_track", source)
         track.setEnabled(true)
-        pc.addTrack(track, listOf("phone_stream"))
+        runCatching { pc.addTrack(track, listOf("phone_stream")) }
 
-        surfaceTextureHelper = helper
-        videoCapturer = capturer
-        videoSource = source
-        videoTrack = track
+        synchronized(sessionLock) {
+            surfaceTextureHelper = helper
+            videoCapturer = capturer
+            videoSource = source
+            videoTrack = track
+        }
         _localVideoTrack.value = track
     }
 
@@ -286,13 +315,16 @@ class StreamWebRtcCallEngine @Inject constructor(
         return if (other != null) enumerator.createCapturer(other, null) else null
     }
 
-    private fun attachDataChannel(channel: DataChannel) {
-        dataChannel = channel
+    private fun attachDataChannel(channel: DataChannel, observerGen: Long) {
+        synchronized(sessionLock) {
+            dataChannel = channel
+        }
         channel.registerObserver(
             object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) = Unit
                 override fun onStateChange() = Unit
                 override fun onMessage(buffer: DataChannel.Buffer?) {
+                    if (!sessionActive || isClosing.get() || observerGen != sessionGeneration.get()) return
                     val data = buffer?.data ?: return
                     val bytes = ByteArray(data.remaining())
                     data.get(bytes)
@@ -308,40 +340,58 @@ class StreamWebRtcCallEngine @Inject constructor(
             _events.tryEmit(WebRtcEngineEvent.Disconnected)
             return
         }
-        val pc = ensurePeerConnection(withVideo) ?: run {
-            _events.tryEmit(WebRtcEngineEvent.Error("Could not start WebRTC session."))
-            _events.tryEmit(WebRtcEngineEvent.Disconnected)
-            return
-        }
-        audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-        @Suppress("DEPRECATION")
-        if (withVideo) audioManager?.isSpeakerphoneOn = true
-        val constraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (withVideo) "true" else "false"))
-        }
-        pc.createOffer(
-            object : SimpleSdpObserver() {
-                override fun onCreateSuccess(desc: SessionDescription?) {
-                    desc ?: return
-                    pc.setLocalDescription(
-                        object : SimpleSdpObserver() {
-                            override fun onSetFailure(error: String?) {
-                                _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to apply local offer."))
-                            }
-                        },
-                        desc
-                    )
-                    _events.tryEmit(WebRtcEngineEvent.LocalSdpReady("offer", desc.description, withVideo))
-                }
-
-                override fun onCreateFailure(error: String?) {
-                    _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to create call offer."))
+        val gen = sessionGeneration.incrementAndGet()
+        isClosing.set(false)
+        sessionActive = true
+        sessionExecutor.execute {
+            if (!sessionActive || gen != sessionGeneration.get()) return@execute
+            val pc = ensurePeerConnection(withVideo, gen) ?: run {
+                if (gen == sessionGeneration.get()) {
+                    _events.tryEmit(WebRtcEngineEvent.Error("Could not start WebRTC session."))
                     _events.tryEmit(WebRtcEngineEvent.Disconnected)
                 }
-            },
-            constraints
-        )
+                return@execute
+            }
+            runCatching {
+                audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+                @Suppress("DEPRECATION")
+                if (withVideo) audioManager?.isSpeakerphoneOn = true
+            }
+            val constraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (withVideo) "true" else "false"))
+            }
+            runCatching {
+                pc.createOffer(
+                    object : SimpleSdpObserver() {
+                        override fun onCreateSuccess(desc: SessionDescription?) {
+                            if (desc == null || !sessionActive || gen != sessionGeneration.get()) return
+                            runCatching {
+                                pc.setLocalDescription(
+                                    object : SimpleSdpObserver() {
+                                        override fun onSetFailure(error: String?) {
+                                            if (gen == sessionGeneration.get()) {
+                                                _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to apply local offer."))
+                                            }
+                                        }
+                                    },
+                                    desc
+                                )
+                            }
+                            _events.tryEmit(WebRtcEngineEvent.LocalSdpReady("offer", desc.description, withVideo))
+                        }
+
+                        override fun onCreateFailure(error: String?) {
+                            if (gen == sessionGeneration.get()) {
+                                _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to create call offer."))
+                                _events.tryEmit(WebRtcEngineEvent.Disconnected)
+                            }
+                        }
+                    },
+                    constraints
+                )
+            }
+        }
     }
 
     override fun handleRemoteOfferAndCreateAnswer(sdp: String, withVideo: Boolean) {
@@ -350,128 +400,228 @@ class StreamWebRtcCallEngine @Inject constructor(
             _events.tryEmit(WebRtcEngineEvent.Disconnected)
             return
         }
-        val pc = ensurePeerConnection(withVideo) ?: run {
-            _events.tryEmit(WebRtcEngineEvent.Error("Could not answer WebRTC session."))
-            _events.tryEmit(WebRtcEngineEvent.Disconnected)
-            return
-        }
-        audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-        @Suppress("DEPRECATION")
-        if (withVideo) audioManager?.isSpeakerphoneOn = true
-        val remoteDesc = SessionDescription(SessionDescription.Type.OFFER, sdp)
-        pc.setRemoteDescription(
-            object : SimpleSdpObserver() {
-                override fun onSetSuccess() {
-                    pc.createAnswer(
-                        object : SimpleSdpObserver() {
-                            override fun onCreateSuccess(desc: SessionDescription?) {
-                                desc ?: return
-                                pc.setLocalDescription(
-                                    object : SimpleSdpObserver() {
-                                        override fun onSetFailure(error: String?) {
-                                            _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to apply local answer."))
-                                        }
-                                    },
-                                    desc
-                                )
-                                _events.tryEmit(WebRtcEngineEvent.LocalSdpReady("answer", desc.description, withVideo))
-                            }
-
-                            override fun onCreateFailure(error: String?) {
-                                _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to create call answer."))
-                                _events.tryEmit(WebRtcEngineEvent.Disconnected)
-                            }
-                        },
-                        MediaConstraints()
-                    )
-                }
-
-                override fun onSetFailure(error: String?) {
-                    _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Invalid incoming call offer."))
+        val gen = sessionGeneration.incrementAndGet()
+        isClosing.set(false)
+        sessionActive = true
+        sessionExecutor.execute {
+            if (!sessionActive || gen != sessionGeneration.get()) return@execute
+            val pc = ensurePeerConnection(withVideo, gen) ?: run {
+                if (gen == sessionGeneration.get()) {
+                    _events.tryEmit(WebRtcEngineEvent.Error("Could not answer WebRTC session."))
                     _events.tryEmit(WebRtcEngineEvent.Disconnected)
                 }
-            },
-            remoteDesc
-        )
+                return@execute
+            }
+            runCatching {
+                audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+                @Suppress("DEPRECATION")
+                if (withVideo) audioManager?.isSpeakerphoneOn = true
+            }
+            val remoteDesc = SessionDescription(SessionDescription.Type.OFFER, sdp)
+            runCatching {
+                pc.setRemoteDescription(
+                    object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                            if (!sessionActive || gen != sessionGeneration.get()) return
+                            runCatching {
+                                pc.createAnswer(
+                                    object : SimpleSdpObserver() {
+                                        override fun onCreateSuccess(desc: SessionDescription?) {
+                                            if (desc == null || !sessionActive || gen != sessionGeneration.get()) return
+                                            runCatching {
+                                                pc.setLocalDescription(
+                                                    object : SimpleSdpObserver() {
+                                                        override fun onSetFailure(error: String?) {
+                                                            if (gen == sessionGeneration.get()) {
+                                                                _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to apply local answer."))
+                                                            }
+                                                        }
+                                                    },
+                                                    desc
+                                                )
+                                            }
+                                            _events.tryEmit(WebRtcEngineEvent.LocalSdpReady("answer", desc.description, withVideo))
+                                        }
+
+                                        override fun onCreateFailure(error: String?) {
+                                            if (gen == sessionGeneration.get()) {
+                                                _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to create call answer."))
+                                                _events.tryEmit(WebRtcEngineEvent.Disconnected)
+                                            }
+                                        }
+                                    },
+                                    MediaConstraints()
+                                )
+                            }
+                        }
+
+                        override fun onSetFailure(error: String?) {
+                            if (gen == sessionGeneration.get()) {
+                                _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Invalid incoming call offer."))
+                                _events.tryEmit(WebRtcEngineEvent.Disconnected)
+                            }
+                        }
+                    },
+                    remoteDesc
+                )
+            }
+        }
     }
 
     override fun handleRemoteAnswer(sdp: String) {
-        val pc = peerConnection ?: return
-        val remoteDesc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
-        pc.setRemoteDescription(SimpleSdpObserver(), remoteDesc)
+        if (!sessionActive || isClosing.get()) return
+        val gen = sessionGeneration.get()
+        sessionExecutor.execute {
+            if (!sessionActive || isClosing.get() || gen != sessionGeneration.get()) return@execute
+            val pc = synchronized(sessionLock) { peerConnection } ?: return@execute
+            val remoteDesc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
+            runCatching { pc.setRemoteDescription(SimpleSdpObserver(), remoteDesc) }
+        }
     }
 
     override fun addIceCandidate(candidate: String, sdpMid: String?, sdpMLineIndex: Int) {
-        peerConnection?.addIceCandidate(IceCandidate(sdpMid, sdpMLineIndex, candidate))
+        if (!sessionActive || isClosing.get()) return
+        val gen = sessionGeneration.get()
+        sessionExecutor.execute {
+            if (!sessionActive || isClosing.get() || gen != sessionGeneration.get()) return@execute
+            val pc = synchronized(sessionLock) { peerConnection } ?: return@execute
+            runCatching { pc.addIceCandidate(IceCandidate(sdpMid, sdpMLineIndex, candidate)) }
+        }
     }
 
     override fun sendDataChannelMessage(text: String): Boolean {
-        val channel = dataChannel ?: return false
-        if (channel.state() != DataChannel.State.OPEN) return false
-        val buffer = ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8))
-        return channel.send(DataChannel.Buffer(buffer, false))
+        if (!sessionActive || isClosing.get()) return false
+        return synchronized(sessionLock) {
+            val channel = dataChannel ?: return@synchronized false
+            if (channel.state() != DataChannel.State.OPEN) return@synchronized false
+            val buffer = ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8))
+            runCatching { channel.send(DataChannel.Buffer(buffer, false)) }.getOrDefault(false)
+        }
     }
 
     override fun setMuted(muted: Boolean) {
-        audioTrack?.setEnabled(!muted)
-        audioManager?.isMicrophoneMute = muted
+        if (!sessionActive || isClosing.get()) return
+        sessionExecutor.execute {
+            if (!sessionActive || isClosing.get()) return@execute
+            synchronized(sessionLock) { runCatching { audioTrack?.setEnabled(!muted) } }
+            runCatching { audioManager?.isMicrophoneMute = muted }
+        }
     }
 
     override fun setSpeaker(enabled: Boolean) {
+        if (!sessionActive || isClosing.get()) return
         @Suppress("DEPRECATION")
-        audioManager?.isSpeakerphoneOn = enabled
+        runCatching { audioManager?.isSpeakerphoneOn = enabled }
     }
 
     override fun setHold(hold: Boolean) {
-        audioTrack?.setEnabled(!hold)
-        if (currentWithVideo) {
-            videoTrack?.setEnabled(!hold)
+        if (!sessionActive || isClosing.get()) return
+        sessionExecutor.execute {
+            if (!sessionActive || isClosing.get()) return@execute
+            synchronized(sessionLock) {
+                runCatching { audioTrack?.setEnabled(!hold) }
+                if (currentWithVideo) {
+                    runCatching { videoTrack?.setEnabled(!hold) }
+                }
+            }
         }
     }
 
     override fun setCameraEnabled(enabled: Boolean) {
-        val pc = peerConnection
-        if (enabled && videoTrack == null && pc != null && hasCameraPermission()) {
-            attachLocalVideoTrack(pc)
+        if (!sessionActive || isClosing.get()) return
+        sessionExecutor.execute {
+            if (!sessionActive || isClosing.get()) return@execute
+            val pc = synchronized(sessionLock) { peerConnection }
+            if (enabled && synchronized(sessionLock) { videoTrack == null } && pc != null && hasCameraPermission()) {
+                attachLocalVideoTrack(pc)
+            }
+            synchronized(sessionLock) { runCatching { videoTrack?.setEnabled(enabled) } }
+            currentWithVideo = enabled || currentWithVideo
         }
-        videoTrack?.setEnabled(enabled)
-        currentWithVideo = enabled || currentWithVideo
     }
 
     override fun switchCamera() {
-        val cam = videoCapturer as? CameraVideoCapturer ?: return
+        if (!sessionActive || isClosing.get()) return
+        val cam = synchronized(sessionLock) { videoCapturer as? CameraVideoCapturer } ?: return
         runCatching { cam.switchCamera(null) }
     }
 
     override fun closeSession() {
+        if (!isClosing.compareAndSet(false, true)) return
+        sessionActive = false
+        sessionGeneration.incrementAndGet()
+        val hadVideo = _localVideoTrack.value != null || _remoteVideoTrack.value != null
+        // Clear UI video flows immediately so Compose renderers detach before native disposal
         _localVideoTrack.value = null
         _remoteVideoTrack.value = null
-        runCatching { videoCapturer?.stopCapture() }
-        runCatching { videoCapturer?.dispose() }
-        videoCapturer = null
-        runCatching { videoTrack?.dispose() }
-        videoTrack = null
-        runCatching { videoSource?.dispose() }
-        videoSource = null
-        runCatching { surfaceTextureHelper?.dispose() }
-        surfaceTextureHelper = null
-        runCatching { dataChannel?.dispose() }
-        dataChannel = null
-        runCatching { remoteAudioTrack?.removeSink(remoteAudioSink) }
-        remoteAudioTrack = null
-        runCatching { audioTrack?.dispose() }
-        audioTrack = null
-        runCatching { audioSource?.dispose() }
-        audioSource = null
-        runCatching { peerConnection?.close() }
-        runCatching { peerConnection?.dispose() }
-        peerConnection = null
-        currentWithVideo = false
-        runCatching {
-            audioManager?.isMicrophoneMute = false
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = false
-            audioManager?.mode = AudioManager.MODE_NORMAL
+
+        sessionExecutor.execute {
+            closeSessionInternal(hadVideo)
+        }
+    }
+
+    private fun closeSessionInternal(hadVideo: Boolean) {
+        val vCapturer: VideoCapturer?
+        val vTrack: VideoTrack?
+        val vSource: VideoSource?
+        val sHelper: SurfaceTextureHelper?
+        val dc: DataChannel?
+        val rAudioTrack: AudioTrack?
+        val lAudioTrack: AudioTrack?
+        val lAudioSource: AudioSource?
+        val pc: PeerConnection?
+
+        synchronized(sessionLock) {
+            vCapturer = videoCapturer; videoCapturer = null
+            vTrack = videoTrack; videoTrack = null
+            vSource = videoSource; videoSource = null
+            sHelper = surfaceTextureHelper; surfaceTextureHelper = null
+            dc = dataChannel; dataChannel = null
+            rAudioTrack = remoteAudioTrack; remoteAudioTrack = null
+            lAudioTrack = audioTrack; audioTrack = null
+            lAudioSource = audioSource; audioSource = null
+            pc = peerConnection; peerConnection = null
+            currentWithVideo = false
+        }
+
+        try {
+            // 1. Stop capturing and silence tracks
+            runCatching { lAudioTrack?.setEnabled(false) }
+            runCatching { vTrack?.setEnabled(false) }
+            runCatching { vCapturer?.stopCapture() }
+            runCatching { vCapturer?.dispose() }
+
+            // 2. Detach remote audio sink & close DataChannel cleanly
+            runCatching { rAudioTrack?.removeSink(remoteAudioSink) }
+            runCatching { dc?.unregisterObserver() }
+            runCatching { dc?.close() }
+
+            // 3. Give Compose SurfaceViewRenderers a brief moment to detach video sinks safely
+            if (hadVideo) {
+                runCatching { Thread.sleep(120L) }
+            }
+
+            // 4. Close & dispose PeerConnection BEFORE freeing owned tracks/sources/dataChannel
+            runCatching { pc?.close() }
+            runCatching { pc?.dispose() }
+
+            // 5. Dispose owned native objects safely afterwards
+            runCatching { dc?.dispose() }
+            runCatching { lAudioTrack?.dispose() }
+            runCatching { lAudioSource?.dispose() }
+            runCatching { vTrack?.dispose() }
+            runCatching { vSource?.dispose() }
+            runCatching { sHelper?.dispose() }
+
+            // 6. Restore AudioManager cleanly
+            runCatching {
+                audioManager?.isMicrophoneMute = false
+                @Suppress("DEPRECATION")
+                audioManager?.isSpeakerphoneOn = false
+                audioManager?.mode = AudioManager.MODE_NORMAL
+            }
+        } finally {
+            isClosing.set(false)
         }
     }
 

@@ -22,13 +22,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
@@ -43,18 +46,26 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -63,6 +74,7 @@ import com.ska.phone.core.telecom.DeviceContact
 import com.ska.phone.core.telecom.SmartMessageParser
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
+import kotlinx.coroutines.awaitCancellation
 
 private data class KeypadKey(val digit: String, val letters: String)
 
@@ -73,7 +85,7 @@ private val KeypadRows = listOf(
     listOf(KeypadKey("*", ""), KeypadKey("0", "+"), KeypadKey("#", ""))
 )
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun KeypadScreen(
     state: DialerUiState,
@@ -97,7 +109,44 @@ fun KeypadScreen(
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
     val haptics = LocalHapticFeedback.current
     var showClipboardMenu by remember { mutableStateOf(false) }
+    var showPauseWaitMenu by remember { mutableStateOf(false) }
     var clipboardDialable by remember { mutableStateOf("") }
+    var dialSelection by remember { mutableStateOf(TextRange(state.dialNumber.length)) }
+    val noSoftKeyboardInterceptor = remember {
+        PlatformTextInputInterceptor { _, _ -> awaitCancellation() }
+    }
+    LaunchedEffect(state.dialNumber) {
+        val len = state.dialNumber.length
+        if (dialSelection.start > len || dialSelection.end > len || len == 0) {
+            dialSelection = TextRange(len)
+        }
+    }
+    val insertAtCursor: (String) -> Unit = { inserted ->
+        val current = state.dialNumber
+        val start = dialSelection.min.coerceIn(0, current.length)
+        val end = dialSelection.max.coerceIn(0, current.length)
+        val updated = current.substring(0, start) + inserted + current.substring(end)
+        dialSelection = TextRange(start + inserted.length)
+        onSetDialNumber(updated)
+    }
+    val deleteAtCursor: () -> Unit = {
+        val current = state.dialNumber
+        val start = dialSelection.min.coerceIn(0, current.length)
+        val end = dialSelection.max.coerceIn(0, current.length)
+        when {
+            start != end -> {
+                val updated = current.substring(0, start) + current.substring(end)
+                dialSelection = TextRange(start)
+                onSetDialNumber(updated)
+            }
+            start > 0 -> {
+                val updated = current.substring(0, start - 1) + current.substring(start)
+                dialSelection = TextRange(start - 1)
+                onSetDialNumber(updated)
+            }
+            current.isEmpty() -> onBackspace()
+        }
+    }
     val readClipboardDialable: () -> String = {
         val raw = clipboard?.primaryClip
             ?.takeIf { it.itemCount > 0 }
@@ -291,46 +340,128 @@ fun KeypadScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(54.dp)
-                        .padding(horizontal = 8.dp),
+                        .padding(horizontal = 0.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Spacer(modifier = Modifier.width(48.dp))
+                    Box {
+                        IconButton(
+                            onClick = { showPauseWaitMenu = true },
+                            modifier = Modifier.testTag("dialpad_more_options_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = "More dialpad options",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showPauseWaitMenu,
+                            onDismissRequest = { showPauseWaitMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Add 2-sec pause (,)") },
+                                enabled = state.dialNumber.isNotEmpty(),
+                                modifier = Modifier.testTag("dialpad_add_pause_action"),
+                                onClick = {
+                                    showPauseWaitMenu = false
+                                    if (state.callVibrationEnabled) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    insertAtCursor(",")
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Add wait (;)") },
+                                enabled = state.dialNumber.isNotEmpty(),
+                                modifier = Modifier.testTag("dialpad_add_wait_action"),
+                                onClick = {
+                                    showPauseWaitMenu = false
+                                    if (state.callVibrationEnabled) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    insertAtCursor(";")
+                                }
+                            )
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .height(54.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .combinedClickable(
-                                onClick = {},
-                                onLongClick = {
-                                    if (state.callVibrationEnabled) {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    }
-                                    clipboardDialable = readClipboardDialable()
-                                    showClipboardMenu = true
-                                }
-                            )
                             .testTag("dialed_number_display"),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = state.dialNumber.ifEmpty { "Enter number" },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp),
+                        val fieldStyle = MaterialTheme.typography.headlineMedium.copy(
+                            fontSize = if (state.dialNumber.length > 13) 20.sp else 28.sp,
+                            fontFeatureSettings = "tnum",
                             textAlign = TextAlign.Center,
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                fontSize = if (state.dialNumber.length > 13) 20.sp else 28.sp,
-                                fontFeatureSettings = "tnum"
-                            ),
-                            color = if (state.dialNumber.isEmpty()) {
-                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            color = MaterialTheme.colorScheme.onSurface
                         )
+                        val clampedSelection = TextRange(
+                            dialSelection.start.coerceIn(0, state.dialNumber.length),
+                            dialSelection.end.coerceIn(0, state.dialNumber.length)
+                        )
+                        val fieldValue = TextFieldValue(
+                            text = state.dialNumber,
+                            selection = clampedSelection
+                        )
+                        InterceptPlatformTextInput(interceptor = noSoftKeyboardInterceptor) {
+                            BasicTextField(
+                                value = fieldValue,
+                                onValueChange = { updated ->
+                                    val filteredText = updated.text.filter { ch ->
+                                        ch.isDigit() || ch == '+' || ch == '*' || ch == '#' || ch == ',' || ch == ';'
+                                    }
+                                    if (filteredText != state.dialNumber) {
+                                        dialSelection = TextRange(
+                                            updated.selection.start.coerceIn(0, filteredText.length),
+                                            updated.selection.end.coerceIn(0, filteredText.length)
+                                        )
+                                        onSetDialNumber(filteredText)
+                                    } else {
+                                        dialSelection = updated.selection
+                                    }
+                                },
+                                singleLine = true,
+                                textStyle = fieldStyle,
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp)
+                                    .testTag("dialed_number_input"),
+                                decorationBox = { innerTextField ->
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        innerTextField()
+                                        if (state.dialNumber.isEmpty()) {
+                                            Text(
+                                                text = "Enter number",
+                                                style = fieldStyle,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                                textAlign = TextAlign.Center,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .combinedClickable(
+                                                        onClick = {},
+                                                        onLongClick = {
+                                                            if (state.callVibrationEnabled) {
+                                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            }
+                                                            clipboardDialable = readClipboardDialable()
+                                                            showClipboardMenu = true
+                                                        }
+                                                    )
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+                        }
                         DropdownMenu(
                             expanded = showClipboardMenu,
                             onDismissRequest = { showClipboardMenu = false }
@@ -353,6 +484,7 @@ fun KeypadScreen(
                                     onClick = {
                                         showClipboardMenu = false
                                         clipboard?.setPrimaryClip(ClipData.newPlainText("Phone number", state.dialNumber))
+                                        dialSelection = TextRange(0)
                                         onClear()
                                         onMessageToast("Number cut")
                                     }
@@ -364,7 +496,7 @@ fun KeypadScreen(
                                         modifier = Modifier.testTag("dialpad_paste_action"),
                                         onClick = {
                                             showClipboardMenu = false
-                                            onSetDialNumber(clipboardDialable)
+                                            insertAtCursor(clipboardDialable)
                                             onMessageToast("Number pasted")
                                         }
                                     )
@@ -380,6 +512,7 @@ fun KeypadScreen(
                                     onClick = {
                                         showClipboardMenu = false
                                         if (clipboardDialable.isNotEmpty()) {
+                                            dialSelection = TextRange(clipboardDialable.length)
                                             onSetDialNumber(clipboardDialable)
                                             onMessageToast("Number pasted")
                                         } else {
@@ -390,18 +523,35 @@ fun KeypadScreen(
                             }
                         }
                     }
-                    IconButton(
-                        onClick = {
-                            if (state.callVibrationEnabled) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            }
-                            onBackspace()
-                        },
-                        modifier = Modifier.testTag("dialpad_backspace_button")
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .combinedClickable(
+                                role = Role.Button,
+                                enabled = state.dialNumber.isNotEmpty(),
+                                onClick = {
+                                    if (state.callVibrationEnabled) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    deleteAtCursor()
+                                },
+                                onLongClick = {
+                                    if (state.dialNumber.isNotEmpty()) {
+                                        if (state.callVibrationEnabled) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        }
+                                        dialSelection = TextRange(0)
+                                        onClear()
+                                    }
+                                }
+                            )
+                            .testTag("dialpad_backspace_button"),
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Backspace,
-                            contentDescription = "Backspace",
+                            contentDescription = "Backspace. Hold to clear",
                             tint = if (state.dialNumber.isEmpty()) {
                                 MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                             } else {
@@ -430,14 +580,14 @@ fun KeypadScreen(
                                     if (state.dialpadTonesEnabled) {
                                         playDigitTone(toneGenerator, key.digit)
                                     }
-                                    onDigit(key.digit)
+                                    insertAtCursor(key.digit)
                                 },
                                 onLongTap = if (key.digit == "0") {
                                     {
                                         if (state.callVibrationEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         }
-                                        onDigit("+")
+                                        insertAtCursor("+")
                                     }
                                 } else {
                                     null

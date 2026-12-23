@@ -3,6 +3,7 @@ package com.ska.phone.feature.dialer
 import android.content.Intent
 import android.text.format.DateUtils
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallMade
@@ -42,13 +44,16 @@ import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Report
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.StarOutline
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.AlertDialog
@@ -82,14 +87,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.CallDirection
 import com.ska.phone.core.telecom.CallLogEntry
+import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.LabeledPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.CallRecordingEntity
@@ -119,6 +131,8 @@ fun RecentsScreen(
     onMessage: (String) -> Unit,
     onAddContact: (String) -> Unit,
     onOpenContact: (CallLogEntry) -> Unit = {},
+    onOpenFavoriteContact: (DeviceContact) -> Unit = {},
+    onToggleFavorite: (DeviceContact) -> Unit = {},
     onSaveNote: (String, String) -> Unit,
     onSaveCallerFeedback: (number: String, displayName: String, type: String, category: String, label: String, alsoBlock: Boolean) -> Unit,
     onClearCallerFeedback: (String) -> Unit,
@@ -144,6 +158,34 @@ fun RecentsScreen(
     var feedbackInitialType by remember { mutableStateOf("BUSINESS") }
     var deleteConfirmTarget by remember { mutableStateOf<CallLogEntry?>(null) }
     var deleteRecordingTarget by remember { mutableStateOf<CallRecordingEntity?>(null) }
+    var isFavouritesExpanded by remember { mutableStateOf(true) }
+    var selectedFavourite by remember { mutableStateOf<DeviceContact?>(null) }
+    var showAddFavouriteSheet by remember { mutableStateOf(false) }
+
+    val favourites = remember(state.contacts, state.favoriteNumbers, state.callLog) {
+        val savedFavs = state.contacts.filter { it.isFavorite }
+        val unmatchedFavNumbers = state.favoriteNumbers.filter { favNum ->
+            favNum.isNotBlank() && savedFavs.none { contact ->
+                contact.numbers.any { phoneNumbersMatch(it.number, favNum) }
+            }
+        }
+        val unsavedFavs = unmatchedFavNumbers.map { rawNum ->
+            val matchedLog = state.callLog.firstOrNull { phoneNumbersMatch(it.number, rawNum) }
+            val resolvedName = matchedLog?.name?.takeIf { it.isNotBlank() } ?: rawNum
+            DeviceContact(
+                id = "fav_unsaved:${normalizePhoneNumber(rawNum)}",
+                rawContactId = null,
+                firstName = "",
+                lastName = "",
+                displayName = resolvedName,
+                numbers = listOf(LabeledPhoneNumber(number = rawNum, label = "Mobile")),
+                photoUri = matchedLog?.photoUri,
+                isFavorite = true,
+                isSaved = false
+            )
+        }
+        savedFavs + unsavedFavs
+    }
 
     val filtered = remember(state.callLog, state.recentsFilter, state.contactSearchQuery) {
         val byFilter = when (state.recentsFilter) {
@@ -236,7 +278,23 @@ fun RecentsScreen(
             }
         }
 
+        val showFavouritesStrip = state.contactSearchQuery.isBlank()
+
         if (filtered.isEmpty()) {
+            if (showFavouritesStrip) {
+                RecentsFavouritesSection(
+                    favourites = favourites,
+                    expanded = isFavouritesExpanded,
+                    onToggleExpand = { isFavouritesExpanded = !isFavouritesExpanded },
+                    onTapFavourite = { selectedFavourite = it },
+                    onRemoveFavourite = {
+                        onToggleFavorite(it)
+                        onMessageToast("Removed from favourites")
+                    },
+                    onOpenContact = onOpenFavoriteContact,
+                    onAddFavouriteClick = { showAddFavouriteSheet = true }
+                )
+            }
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -275,6 +333,22 @@ fun RecentsScreen(
                 contentPadding = PaddingValues(vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (showFavouritesStrip) {
+                    item(key = "favourites_strip") {
+                        RecentsFavouritesSection(
+                            favourites = favourites,
+                            expanded = isFavouritesExpanded,
+                            onToggleExpand = { isFavouritesExpanded = !isFavouritesExpanded },
+                            onTapFavourite = { selectedFavourite = it },
+                            onRemoveFavourite = {
+                                onToggleFavorite(it)
+                                onMessageToast("Removed from favourites")
+                            },
+                            onOpenContact = onOpenFavoriteContact,
+                            onAddFavouriteClick = { showAddFavouriteSheet = true }
+                        )
+                    }
+                }
                 items(filtered, key = { it.id }) { entry ->
                     val norm = normalizePhoneNumber(entry.number)
                     val note = state.callNotes[norm]
@@ -476,6 +550,51 @@ fun RecentsScreen(
                 TextButton(onClick = { deleteRecordingTarget = null }) {
                     Text("Cancel")
                 }
+            }
+        )
+    }
+
+    selectedFavourite?.let { fav ->
+        val primaryNumber = fav.numbers.firstOrNull()?.number.orEmpty()
+        ChooseHowToCallSheet(
+            contact = fav,
+            primaryNumber = primaryNumber,
+            simLabel = state.simSlots.firstOrNull { it.subscriptionId == state.selectedSimId }?.shortLabel,
+            onDismiss = { selectedFavourite = null },
+            onSimCall = {
+                selectedFavourite = null
+                if (primaryNumber.isNotBlank()) onSimCall(primaryNumber, state.selectedSimId)
+            },
+            onVideoCall = {
+                selectedFavourite = null
+                if (primaryNumber.isNotBlank()) onVideoCall(primaryNumber)
+            },
+            onVoipCall = {
+                selectedFavourite = null
+                if (primaryNumber.isNotBlank()) onVoipCall(primaryNumber)
+            },
+            onMessage = {
+                selectedFavourite = null
+                if (primaryNumber.isNotBlank()) onMessage(primaryNumber)
+            },
+            onOpenContact = {
+                selectedFavourite = null
+                onOpenFavoriteContact(fav)
+            }
+        )
+    }
+
+    if (showAddFavouriteSheet) {
+        val candidates = remember(state.contacts) {
+            state.contacts.filter { !it.isFavorite && it.numbers.isNotEmpty() }
+        }
+        AddFavouritePickerSheet(
+            candidates = candidates,
+            onDismiss = { showAddFavouriteSheet = false },
+            onPickContact = { contact ->
+                showAddFavouriteSheet = false
+                onToggleFavorite(contact)
+                onMessageToast("${contact.displayName} added to favourites")
             }
         )
     }
@@ -706,24 +825,32 @@ private fun RecentCallCard(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             shape = RoundedCornerShape(22.dp)
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(androidx.compose.foundation.shape.CircleShape)
-                            .clickable(onClick = onOpenContact)
-                            .testTag("recent_avatar_${entry.id}"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        AvatarCircle(name = entry.name, size = 44.dp, photoUri = entry.photoUri)
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            Box(modifier = Modifier.fillMaxWidth()) {
+                ChannelPillBadge(
+                    channel = entry.channel,
+                    simLabel = entry.simLabel,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 8.dp, end = 12.dp)
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 8.dp, top = 24.dp, bottom = 10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onOpenContact)
+                                .testTag("recent_avatar_${entry.id}"),
+                            contentAlignment = Alignment.Center
                         ) {
+                            AvatarCircle(name = entry.name, size = 44.dp, photoUri = entry.photoUri)
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = entry.name,
                                 style = MaterialTheme.typography.titleMedium,
@@ -733,12 +860,9 @@ private fun RecentCallCard(
                                     MaterialTheme.colorScheme.onSurface
                                 },
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
+                                overflow = TextOverflow.Ellipsis
                             )
-                            ChannelPillBadge(channel = entry.channel, simLabel = entry.simLabel)
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
+                            Spacer(modifier = Modifier.height(2.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -928,6 +1052,7 @@ private fun RecentCallCard(
                         }
                     }
                 }
+            }
             }
         }
 

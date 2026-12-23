@@ -49,6 +49,7 @@ data class AppPreferencesState(
     val customVoicemailGreetingPath: String = "",
     val customVoicemailGreetingDurationSec: Int = 0,
     val callRecordingAutoDeleteDays: Int = 0, // 0 = Never (OFF by default)
+    val alwaysRecordAll: Boolean = false,
     val alwaysRecordUnknown: Boolean = false,
     val alwaysRecordNumbers: Set<String> = emptySet(),
     val favoriteNumbers: Set<String> = emptySet()
@@ -77,6 +78,7 @@ class AppPreferencesDataStore @Inject constructor(
         val CUSTOM_VM_GREETING_PATH = stringPreferencesKey("custom_vm_greeting_path")
         val CUSTOM_VM_GREETING_DURATION = intPreferencesKey("custom_vm_greeting_duration")
         val CALL_REC_AUTO_DELETE_DAYS = intPreferencesKey("call_rec_auto_delete_days")
+        val ALWAYS_RECORD_ALL = booleanPreferencesKey("always_record_all")
         val ALWAYS_RECORD_UNKNOWN = booleanPreferencesKey("always_record_unknown")
         val ALWAYS_RECORD_NUMBERS = stringSetPreferencesKey("always_record_numbers")
         val FAVORITE_NUMBERS = stringSetPreferencesKey("favorite_numbers")
@@ -110,6 +112,7 @@ class AppPreferencesDataStore @Inject constructor(
             customVoicemailGreetingPath = prefs[Keys.CUSTOM_VM_GREETING_PATH].orEmpty(),
             customVoicemailGreetingDurationSec = prefs[Keys.CUSTOM_VM_GREETING_DURATION] ?: 0,
             callRecordingAutoDeleteDays = prefs[Keys.CALL_REC_AUTO_DELETE_DAYS] ?: 0,
+            alwaysRecordAll = prefs[Keys.ALWAYS_RECORD_ALL] ?: false,
             alwaysRecordUnknown = prefs[Keys.ALWAYS_RECORD_UNKNOWN] ?: false,
             alwaysRecordNumbers = prefs[Keys.ALWAYS_RECORD_NUMBERS] ?: emptySet(),
             favoriteNumbers = prefs[Keys.FAVORITE_NUMBERS] ?: emptySet()
@@ -214,6 +217,12 @@ class AppPreferencesDataStore @Inject constructor(
     suspend fun setCallRecordingAutoDeleteDays(days: Int) {
         context.phoneDataStore.edit {
             it[Keys.CALL_REC_AUTO_DELETE_DAYS] = days.coerceAtLeast(0)
+        }
+    }
+
+    suspend fun setAlwaysRecordAll(enabled: Boolean) {
+        context.phoneDataStore.edit {
+            it[Keys.ALWAYS_RECORD_ALL] = enabled
         }
     }
 

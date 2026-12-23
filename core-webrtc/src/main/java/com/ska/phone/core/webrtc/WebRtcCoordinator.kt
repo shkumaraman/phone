@@ -34,6 +34,7 @@ import org.webrtc.VideoTrack
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -119,6 +120,7 @@ class WebRtcCoordinator @Inject constructor(
     @Volatile
     private var activeOpenChatPeer: String = ""
     private var ringTimeoutJob: Job? = null
+    private val endingInFlight = AtomicBoolean(false)
 
     fun getEglBaseContext(): EglBase.Context? = webRtcEngine.getEglBaseContext()
 
@@ -802,14 +804,17 @@ class WebRtcCoordinator @Inject constructor(
         callAudioCuePlayer.stop()
         val offerSdp = pendingRemoteOfferSdp
         val isVideo = pendingRemoteOfferVideo
+        val answeredAt = System.currentTimeMillis()
         if (offerSdp != null) {
+            endingInFlight.set(false)
             _callState.update {
                 it.copy(
-                    phase = VoipCallPhase.CONNECTING,
+                    phase = VoipCallPhase.ACTIVE,
+                    startedAtMillis = if (it.startedAtMillis == 0L) answeredAt else it.startedAtMillis,
                     isVideoCall = isVideo,
                     isCameraEnabled = isVideo,
                     isSpeaker = isVideo,
-                    statusNote = "Establishing connection..."
+                    statusNote = "Connecting audio..."
                 )
             }
             webRtcEngine.handleRemoteOfferAndCreateAnswer(offerSdp, isVideo)
@@ -817,7 +822,11 @@ class WebRtcCoordinator @Inject constructor(
             pendingRemoteOfferVideo = false
         } else {
             _callState.update {
-                it.copy(phase = VoipCallPhase.ACTIVE, startedAtMillis = System.currentTimeMillis())
+                it.copy(
+                    phase = VoipCallPhase.ACTIVE,
+                    startedAtMillis = if (it.startedAtMillis == 0L) answeredAt else it.startedAtMillis,
+                    statusNote = "Connected"
+                )
             }
         }
     }
@@ -848,47 +857,71 @@ class WebRtcCoordinator @Inject constructor(
     }
 
     fun endOrDeclineCall() {
-        cancelRingTimeout()
-        val current = _callState.value
-        if (current.phase == VoipCallPhase.IDLE) return
-        val shouldPlayEnded = current.phase != VoipCallPhase.RINGING_INCOMING
-        callAudioCuePlayer.stop()
-        val duration = if (current.startedAtMillis > 0L) {
-            ((System.currentTimeMillis() - current.startedAtMillis) / 1000L).coerceAtLeast(0L)
-        } else {
-            0L
-        }
-        scope.launch {
-            val prefs = preferencesDataStore.ensureProvisioned()
-            if (current.peerNumber.isNotBlank()) {
-                signalingRepository.sendSignal(
-                    SignalingEnvelope(
-                        type = "hangup",
-                        from = prefs.virtualNumber,
-                        to = current.peerNumber
+        finalizeVoipCall(
+            sendRemoteHangup = true,
+            playEndCue = _callState.value.phase != VoipCallPhase.RINGING_INCOMING
+        )
+    }
+
+    private fun finalizeVoipCall(
+        sendRemoteHangup: Boolean,
+        playEndCue: Boolean,
+        endCueKey: String = "call_ended",
+        errorToast: String? = null,
+        voicemailPrompt: VoicemailPromptEvent? = null
+    ) {
+        if (!endingInFlight.compareAndSet(false, true)) return
+        try {
+            cancelRingTimeout()
+            val current = _callState.value
+            if (current.phase == VoipCallPhase.IDLE) return
+            callAudioCuePlayer.stop()
+            val duration = if (current.startedAtMillis > 0L) {
+                ((System.currentTimeMillis() - current.startedAtMillis) / 1000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            pendingRemoteOfferSdp = null
+            pendingRemoteOfferVideo = false
+            _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
+            webRtcEngine.closeSession()
+
+            scope.launch {
+                val prefs = preferencesDataStore.ensureProvisioned()
+                if (sendRemoteHangup && current.peerNumber.isNotBlank()) {
+                    signalingRepository.sendSignal(
+                        SignalingEnvelope(
+                            type = "hangup",
+                            from = prefs.virtualNumber,
+                            to = current.peerNumber
+                        )
                     )
-                )
+                }
+                val direction = when {
+                    current.isOutgoing -> "OUTGOING"
+                    current.phase == VoipCallPhase.RINGING_INCOMING -> "MISSED"
+                    else -> "INCOMING"
+                }
+                if (current.peerNumber.isNotBlank()) {
+                    localDataRepository.recordVirtualCall(
+                        peerNumber = current.peerNumber,
+                        peerName = current.peerName,
+                        direction = direction,
+                        durationSeconds = duration
+                    )
+                }
             }
-            val direction = when {
-                current.isOutgoing -> "OUTGOING"
-                current.phase == VoipCallPhase.RINGING_INCOMING -> "MISSED"
-                else -> "INCOMING"
+            if (!errorToast.isNullOrBlank()) {
+                _errorEvents.tryEmit(errorToast)
             }
-            if (current.peerNumber.isNotBlank()) {
-                localDataRepository.recordVirtualCall(
-                    peerNumber = current.peerNumber,
-                    peerName = current.peerName,
-                    direction = direction,
-                    durationSeconds = duration
-                )
+            if (playEndCue) {
+                playAudioCue(endCueKey)
             }
-        }
-        pendingRemoteOfferSdp = null
-        pendingRemoteOfferVideo = false
-        webRtcEngine.closeSession()
-        _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
-        if (shouldPlayEnded) {
-            playAudioCue("call_ended")
+            if (voicemailPrompt != null) {
+                _voicemailPromptEvents.tryEmit(voicemailPrompt)
+            }
+        } finally {
+            endingInFlight.set(false)
         }
     }
 
@@ -1111,6 +1144,14 @@ class WebRtcCoordinator @Inject constructor(
                     "answer" -> {
                         cancelRingTimeout()
                         callAudioCuePlayer.stop()
+                        val answeredAt = System.currentTimeMillis()
+                        _callState.update {
+                            it.copy(
+                                phase = VoipCallPhase.ACTIVE,
+                                startedAtMillis = if (it.startedAtMillis == 0L) answeredAt else it.startedAtMillis,
+                                statusNote = if (it.statusNote == "Connected") "Connected" else "Connecting audio..."
+                            )
+                        }
                         envelope.sdp?.let { webRtcEngine.handleRemoteAnswer(it) }
                     }
                     "ice_candidate" -> {
@@ -1119,38 +1160,32 @@ class WebRtcCoordinator @Inject constructor(
                         }
                     }
                     "hangup" -> {
-                        cancelRingTimeout()
                         val wasInCall = _callState.value.phase != VoipCallPhase.IDLE
-                        callAudioCuePlayer.stop()
-                        pendingRemoteOfferSdp = null
-                        pendingRemoteOfferVideo = false
-                        webRtcEngine.closeSession()
-                        _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
-                        if (wasInCall) {
-                            playAudioCue("call_ended")
-                        }
+                        finalizeVoipCall(
+                            sendRemoteHangup = false,
+                            playEndCue = wasInCall
+                        )
                     }
                     "busy" -> {
                         val currentPeer = _callState.value.peerNumber
                         val currentName = _callState.value.peerName
                         val wasOutgoing = _callState.value.isOutgoing
-                        cancelRingTimeout()
-                        callAudioCuePlayer.stop()
-                        pendingRemoteOfferSdp = null
-                        pendingRemoteOfferVideo = false
-                        webRtcEngine.closeSession()
-                        _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
-                        _errorEvents.tryEmit("Line busy")
-                        playAudioCue("busy")
-                        if (wasOutgoing && currentPeer.isNotBlank()) {
-                            _voicemailPromptEvents.tryEmit(
-                                VoicemailPromptEvent(
-                                    peerNumber = currentPeer,
-                                    peerName = currentName,
-                                    reason = "Line is busy"
-                                )
+                        val prompt = if (wasOutgoing && currentPeer.isNotBlank()) {
+                            VoicemailPromptEvent(
+                                peerNumber = currentPeer,
+                                peerName = currentName,
+                                reason = "Line is busy"
                             )
+                        } else {
+                            null
                         }
+                        finalizeVoipCall(
+                            sendRemoteHangup = false,
+                            playEndCue = true,
+                            endCueKey = "busy",
+                            errorToast = "Line busy",
+                            voicemailPrompt = prompt
+                        )
                     }
                     "voicemail" -> {
                         val mediaBase64 = envelope.mediaBase64.orEmpty()

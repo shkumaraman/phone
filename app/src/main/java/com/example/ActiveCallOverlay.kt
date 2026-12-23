@@ -1098,15 +1098,16 @@ private fun ScallopedCallerAvatar(
     modifier: Modifier = Modifier
 ) {
     val shape = remember { ScallopedCircleShape(lobes = 10, amplitudeRatio = 0.045f) }
-    val bgColor = if (isSpamWarning) {
-        MaterialTheme.colorScheme.errorContainer
-    } else {
-        MaterialTheme.colorScheme.primaryContainer
+    val usePersonIcon = remember(name) { com.ska.phone.core.telecom.shouldUsePersonAvatar(name) }
+    val bgColor = when {
+        isSpamWarning -> MaterialTheme.colorScheme.errorContainer
+        photoBitmap == null && usePersonIcon -> MaterialTheme.colorScheme.surfaceContainerHighest
+        else -> MaterialTheme.colorScheme.primaryContainer
     }
-    val fgColor = if (isSpamWarning) {
-        MaterialTheme.colorScheme.onErrorContainer
-    } else {
-        MaterialTheme.colorScheme.onPrimaryContainer
+    val fgColor = when {
+        isSpamWarning -> MaterialTheme.colorScheme.onErrorContainer
+        photoBitmap == null && usePersonIcon -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.onPrimaryContainer
     }
     Box(
         modifier = modifier
@@ -1130,15 +1131,10 @@ private fun ScallopedCallerAvatar(
                 modifier = Modifier.size(size * 0.44f)
             )
         } else {
-            val letterInitial = remember(name) {
-                val firstChar = name.trim().firstOrNull()
-                if (firstChar != null && firstChar.isLetter()) {
-                    firstChar.uppercase()
-                } else {
-                    null
+            if (!usePersonIcon) {
+                val letterInitial = remember(name) {
+                    name.trim().firstOrNull()?.uppercase().orEmpty()
                 }
-            }
-            if (letterInitial != null) {
                 Text(
                     text = letterInitial,
                     fontSize = (size.value * 0.34f).sp,
@@ -1389,15 +1385,20 @@ private fun WebRtcVideoSurface(
     modifier: Modifier = Modifier
 ) {
     var rendererRef by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+    var attachedTrack by remember { mutableStateOf<VideoTrack?>(null) }
 
     DisposableEffect(track, rendererRef) {
         val renderer = rendererRef
-        if (renderer != null && track != null) {
-            runCatching { track.addSink(renderer) }
+        val currentTrack = track
+        if (renderer != null && currentTrack != null) {
+            runCatching { currentTrack.addSink(renderer) }
+            attachedTrack = currentTrack
         }
         onDispose {
-            if (renderer != null && track != null) {
-                runCatching { track.removeSink(renderer) }
+            val prev = attachedTrack
+            attachedTrack = null
+            if (renderer != null && prev != null) {
+                runCatching { prev.removeSink(renderer) }
             }
         }
     }
@@ -1421,10 +1422,12 @@ private fun WebRtcVideoSurface(
             runCatching { view.setMirror(mirror) }
         },
         onRelease = { view ->
-            runCatching {
-                track?.removeSink(view)
-                view.release()
+            val prev = attachedTrack
+            attachedTrack = null
+            if (prev != null) {
+                runCatching { prev.removeSink(view) }
             }
+            runCatching { view.release() }
             rendererRef = null
         },
         modifier = modifier
