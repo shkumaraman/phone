@@ -10,16 +10,22 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -29,16 +35,21 @@ import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.automirrored.filled.CallMissed
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.automirrored.filled.Message
+import androidx.compose.material.icons.outlined.Feedback
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Report
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -47,6 +58,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
@@ -71,8 +83,19 @@ import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.CallDirection
 import com.ska.phone.core.telecom.CallLogEntry
 import com.ska.phone.core.telecom.normalizePhoneNumber
+import kotlin.math.abs
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val BusinessCategories = listOf(
+    "Delivery",
+    "Bank / Finance",
+    "Shopping",
+    "Food",
+    "Telecom",
+    "Support",
+    "Other"
+)
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun RecentsScreen(
     state: DialerUiState,
@@ -85,6 +108,8 @@ fun RecentsScreen(
     onMessage: (String) -> Unit,
     onAddContact: (String) -> Unit,
     onSaveNote: (String, String) -> Unit,
+    onSaveCallerFeedback: (number: String, displayName: String, type: String, category: String, label: String, alsoBlock: Boolean) -> Unit,
+    onClearCallerFeedback: (String) -> Unit,
     onToggleBlock: (String, String) -> Unit,
     onDeleteEntry: (CallLogEntry) -> Unit,
     onRequestPermissions: () -> Unit,
@@ -97,6 +122,8 @@ fun RecentsScreen(
     var expandedId by remember { mutableStateOf<String?>(null) }
     var noteTarget by remember { mutableStateOf<CallLogEntry?>(null) }
     var noteText by remember { mutableStateOf("") }
+    var feedbackTarget by remember { mutableStateOf<CallLogEntry?>(null) }
+    var feedbackInitialType by remember { mutableStateOf("BUSINESS") }
     var deleteConfirmTarget by remember { mutableStateOf<CallLogEntry?>(null) }
 
     val filtered = remember(state.callLog, state.recentsFilter, state.contactSearchQuery) {
@@ -232,6 +259,7 @@ fun RecentsScreen(
                 items(filtered, key = { it.id }) { entry ->
                     val norm = normalizePhoneNumber(entry.number)
                     val note = state.callNotes[norm]
+                    val callerTag = state.callerTags[norm]
                     val isBlocked = state.blockedNumbers.contains(norm)
                     val isExpanded = expandedId == entry.id
                     val dismissState = rememberSwipeToDismissBoxState()
@@ -241,6 +269,12 @@ fun RecentsScreen(
                             dismissState.snapTo(SwipeToDismissBoxValue.Settled)
                         }
                     }
+
+                    val showFeedbackPrompt = callerTag == null &&
+                        !isBlocked &&
+                        entry.number.isNotBlank() &&
+                        abs(norm.hashCode()) % 2 == 0
+                    val promptIsSpam = abs(norm.hashCode()) % 4 == 2
 
                     SwipeToDismissBox(
                         state = dismissState,
@@ -265,6 +299,9 @@ fun RecentsScreen(
                         RecentCallCard(
                             entry = entry,
                             note = note,
+                            callerTag = callerTag,
+                            showFeedbackPrompt = showFeedbackPrompt,
+                            promptIsSpam = promptIsSpam,
                             isBlocked = isBlocked,
                             isExpanded = isExpanded,
                             onToggleExpand = { expandedId = if (isExpanded) null else entry.id },
@@ -277,6 +314,10 @@ fun RecentsScreen(
                                 noteText = note.orEmpty()
                                 noteTarget = entry
                             },
+                            onOpenFeedback = { suggestedType ->
+                                feedbackInitialType = suggestedType
+                                feedbackTarget = entry
+                            },
                             onToggleBlock = { onToggleBlock(entry.number, entry.name) },
                             onRequestDelete = { deleteConfirmTarget = entry }
                         )
@@ -284,6 +325,25 @@ fun RecentsScreen(
                 }
             }
         }
+    }
+
+    feedbackTarget?.let { target ->
+        val norm = normalizePhoneNumber(target.number)
+        val existing = state.callerTags[norm]
+        CallerFeedbackBottomSheet(
+            entry = target,
+            existingTag = existing,
+            initialType = existing?.type ?: feedbackInitialType,
+            onSave = { type, category, label, alsoBlock ->
+                onSaveCallerFeedback(target.number, target.name, type, category, label, alsoBlock)
+                feedbackTarget = null
+            },
+            onClear = {
+                onClearCallerFeedback(target.number)
+                feedbackTarget = null
+            },
+            onDismiss = { feedbackTarget = null }
+        )
     }
 
     noteTarget?.let { target ->
@@ -346,11 +406,177 @@ fun RecentsScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun CallerFeedbackBottomSheet(
+    entry: CallLogEntry,
+    existingTag: CallerFeedbackTag?,
+    initialType: String,
+    onSave: (type: String, category: String, label: String, alsoBlock: Boolean) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selectedType by remember(entry.id, initialType) { mutableStateOf(initialType.uppercase()) }
+    var selectedCategory by remember(entry.id, existingTag) { mutableStateOf(existingTag?.category.orEmpty()) }
+    var labelText by remember(entry.id, existingTag) { mutableStateOf(existingTag?.label.orEmpty()) }
+    var alsoBlock by remember(entry.id) { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 16.dp)
+                .windowInsetsPadding(WindowInsets.navigationBars),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "About this caller",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = entry.name.ifBlank { entry.number },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = selectedType == "BUSINESS",
+                    onClick = { selectedType = "BUSINESS" },
+                    leadingIcon = { Icon(Icons.Filled.Business, null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("Business") },
+                    modifier = Modifier.testTag("feedback_type_business")
+                )
+                FilterChip(
+                    selected = selectedType == "SPAM",
+                    onClick = { selectedType = "SPAM" },
+                    leadingIcon = { Icon(Icons.Filled.Report, null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("Spam") },
+                    modifier = Modifier.testTag("feedback_type_spam")
+                )
+                FilterChip(
+                    selected = selectedType == "PERSONAL",
+                    onClick = { selectedType = "PERSONAL" },
+                    leadingIcon = { Icon(Icons.Filled.Person, null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("Personal") },
+                    modifier = Modifier.testTag("feedback_type_personal")
+                )
+            }
+
+            AnimatedVisibility(visible = selectedType == "BUSINESS") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "What kind of business?",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        BusinessCategories.forEach { category ->
+                            FilterChip(
+                                selected = selectedCategory == category,
+                                onClick = {
+                                    selectedCategory = if (selectedCategory == category) "" else category
+                                },
+                                label = { Text(category) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (selectedType == "BUSINESS" || selectedType == "SPAM") {
+                OutlinedTextField(
+                    value = labelText,
+                    onValueChange = { labelText = it },
+                    label = {
+                        Text(if (selectedType == "BUSINESS") "Business name (optional)" else "Reason (optional)")
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("feedback_label_input")
+                )
+            }
+
+            if (selectedType == "SPAM") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { alsoBlock = !alsoBlock }
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = alsoBlock,
+                        onCheckedChange = { alsoBlock = it }
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Also block this number",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (existingTag != null) {
+                    TextButton(
+                        onClick = onClear,
+                        modifier = Modifier.testTag("feedback_clear_button")
+                    ) {
+                        Text("Remove tag")
+                    }
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        onSave(
+                            selectedType,
+                            if (selectedType == "BUSINESS") selectedCategory else "",
+                            if (selectedType == "PERSONAL") "" else labelText,
+                            alsoBlock
+                        )
+                    },
+                    modifier = Modifier.testTag("feedback_save_button")
+                ) {
+                    Text("Save")
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RecentCallCard(
     entry: CallLogEntry,
     note: String?,
+    callerTag: CallerFeedbackTag?,
+    showFeedbackPrompt: Boolean,
+    promptIsSpam: Boolean,
     isBlocked: Boolean,
     isExpanded: Boolean,
     onToggleExpand: () -> Unit,
@@ -360,6 +586,7 @@ private fun RecentCallCard(
     onMessage: () -> Unit,
     onAddContact: () -> Unit,
     onEditNote: () -> Unit,
+    onOpenFeedback: (String) -> Unit,
     onToggleBlock: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
@@ -375,6 +602,8 @@ private fun RecentCallCard(
         CallDirection.MISSED, CallDirection.REJECTED, CallDirection.BLOCKED -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
+    val isMarkedSpam = callerTag?.type?.equals("SPAM", ignoreCase = true) == true
+    val badgeText = callerTag?.displayBadge()
     val timeLabel = remember(entry.timestampMillis) {
         DateUtils.getRelativeTimeSpanString(
             entry.timestampMillis,
@@ -407,7 +636,7 @@ private fun RecentCallCard(
                             Text(
                                 text = entry.name,
                                 style = MaterialTheme.typography.titleMedium,
-                                color = if (entry.direction == CallDirection.MISSED) {
+                                color = if (entry.direction == CallDirection.MISSED || isMarkedSpam) {
                                     MaterialTheme.colorScheme.error
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
@@ -436,6 +665,46 @@ private fun RecentCallCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                        }
+                        if (!badgeText.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Surface(
+                                onClick = { onOpenFeedback(callerTag.type) },
+                                color = if (isMarkedSpam) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isMarkedSpam) Icons.Filled.Report else Icons.Filled.Business,
+                                        contentDescription = badgeText,
+                                        tint = if (isMarkedSpam) {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        },
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = badgeText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isMarkedSpam) {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                         if (!note.isNullOrBlank()) {
                             Spacer(modifier = Modifier.height(4.dp))
@@ -470,6 +739,41 @@ private fun RecentCallCard(
                     }
                 }
 
+                if (showFeedbackPrompt && !isExpanded) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 56.dp, top = 8.dp)
+                    ) {
+                        Surface(
+                            onClick = { onOpenFeedback(if (promptIsSpam) "SPAM" else "BUSINESS") },
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("recent_feedback_prompt_${entry.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Feedback,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (promptIsSpam) "Is this spam?" else "Was this a business?",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+
                 AnimatedVisibility(visible = isExpanded) {
                     Column(modifier = Modifier.padding(top = 12.dp)) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -486,6 +790,13 @@ private fun RecentCallCard(
                             }
                             item {
                                 QuickActionPill(Icons.Filled.PersonAdd, "Save", onAddContact)
+                            }
+                            item {
+                                QuickActionPill(
+                                    Icons.Outlined.Feedback,
+                                    if (callerTag == null) "Caller info" else "Edit tag",
+                                    { onOpenFeedback(callerTag?.type ?: "BUSINESS") }
+                                )
                             }
                             item {
                                 QuickActionPill(Icons.Filled.EditNote, "Note", onEditNote)
@@ -539,6 +850,14 @@ private fun RecentCallCard(
                 }
             )
             DropdownMenuItem(
+                text = { Text(if (callerTag == null) "Business / spam info" else "Edit caller tag") },
+                leadingIcon = { Icon(Icons.Outlined.Feedback, null) },
+                onClick = {
+                    contextMenuExpanded = false
+                    onOpenFeedback(callerTag?.type ?: "BUSINESS")
+                }
+            )
+            DropdownMenuItem(
                 text = { Text(if (isBlocked) "Unblock" else "Block") },
                 leadingIcon = { Icon(Icons.Filled.Block, null) },
                 onClick = {
@@ -565,9 +884,10 @@ private fun QuickActionPill(
     onClick: () -> Unit
 ) {
     Surface(
-        modifier = Modifier.clickable(onClick = onClick),
+        onClick = onClick,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(50)
+        shape = RoundedCornerShape(50),
+        modifier = Modifier.heightIn(min = 48.dp)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),

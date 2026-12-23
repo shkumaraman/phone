@@ -10,30 +10,67 @@ enum class SignalingConnectionStatus {
     ERROR
 }
 
+enum class PeerAvailability {
+    CHECKING,
+    ONLINE,
+    OFFLINE,
+    INACTIVE,
+    UNREGISTERED,
+    UNKNOWN
+}
+
 @JsonClass(generateAdapter = true)
 data class HealthResponse(
     val status: String = "ok",
-    val version: String? = null
+    val version: String? = null,
+    @Json(name = "active_numbers") val activeNumbers: Int? = null,
+    @Json(name = "inactive_numbers") val inactiveNumbers: Int? = null,
+    @Json(name = "retention_days") val retentionDays: Int? = null
 )
 
 @JsonClass(generateAdapter = true)
 data class RegisterNumberRequest(
     @Json(name = "virtual_number") val virtualNumber: String,
     @Json(name = "device_id") val deviceId: String,
-    @Json(name = "fcm_token") val fcmToken: String? = null
+    @Json(name = "fcm_token") val fcmToken: String? = null,
+    @Json(name = "replace_existing") val replaceExisting: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
 data class RegisterNumberResponse(
     @Json(name = "virtual_number") val virtualNumber: String,
-    val registered: Boolean = true
+    @Json(name = "device_id") val deviceId: String? = null,
+    val registered: Boolean = true,
+    val active: Boolean = true,
+    val restored: Boolean = false,
+    @Json(name = "deactivated_numbers") val deactivatedNumbers: List<String> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
 data class PeerStatusResponse(
     @Json(name = "virtual_number") val virtualNumber: String,
-    val online: Boolean = false
-)
+    val registered: Boolean? = null,
+    val active: Boolean? = null,
+    val online: Boolean = false,
+    @Json(name = "last_seen_at") val lastSeenAt: Long? = null,
+    val status: String? = null
+) {
+    fun toAvailability(): PeerAvailability {
+        return when (status?.lowercase()) {
+            "online" -> PeerAvailability.ONLINE
+            "offline" -> PeerAvailability.OFFLINE
+            "inactive" -> PeerAvailability.INACTIVE
+            "unregistered" -> PeerAvailability.UNREGISTERED
+            else -> when {
+                registered == false -> PeerAvailability.UNREGISTERED
+                active == false -> PeerAvailability.INACTIVE
+                online -> PeerAvailability.ONLINE
+                registered == true && active == true -> PeerAvailability.OFFLINE
+                else -> PeerAvailability.UNKNOWN
+            }
+        }
+    }
+}
 
 @JsonClass(generateAdapter = true)
 data class SendMessageRestRequest(

@@ -168,6 +168,14 @@ class CallOrchestratorViewModel @Inject constructor(
         }
     }
 
+    fun declineWithMessage(message: String) {
+        if (activeCall.value.channel == CallChannel.VOIP) {
+            webRtcCoordinator.endOrDeclineCall()
+        } else {
+            CallSessionBridge.declineWithMessage(message)
+        }
+    }
+
     fun toggleMute() {
         if (activeCall.value.channel == CallChannel.VOIP) {
             webRtcCoordinator.toggleMute()

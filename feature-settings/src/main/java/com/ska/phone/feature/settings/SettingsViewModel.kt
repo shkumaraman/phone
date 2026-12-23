@@ -99,11 +99,8 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun regenerateVirtualNumber() {
-        viewModelScope.launch {
-            preferencesDataStore.regenerateVirtualNumber()
-            webRtcCoordinator.reconnect()
-            _uiState.update { it.copy(statusMessage = "New Indian virtual number generated") }
-        }
+        webRtcCoordinator.regenerateAndRegister()
+        _uiState.update { it.copy(statusMessage = "New virtual number generated. Old number deactivated.") }
     }
 
     fun saveAndReconnectSignaling(restUrl: String, wsUrl: String) {

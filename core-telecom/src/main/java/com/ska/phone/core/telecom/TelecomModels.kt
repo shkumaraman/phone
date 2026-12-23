@@ -42,6 +42,7 @@ data class UnifiedCallState(
     val remoteNumber: String = "",
     val remoteName: String = "",
     val remotePhotoUri: String? = null,
+    val remoteLabel: String? = null,
     val isMuted: Boolean = false,
     val isSpeaker: Boolean = false,
     val isOnHold: Boolean = false,

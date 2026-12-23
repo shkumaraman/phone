@@ -10,7 +10,6 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -93,16 +92,25 @@ class AppPreferencesDataStore @Inject constructor(
 
     suspend fun ensureProvisioned(): AppPreferencesState {
         val current = preferencesFlow.first()
-        if (current.virtualNumber.isNotBlank() && current.deviceId.isNotBlank()) {
+        val resolvedDeviceId = DeviceIdProvider.resolvePermanentDeviceId(context)
+            ?: current.deviceId.ifBlank { DeviceIdProvider.generateFallbackDeviceId() }
+        val resolvedNumber = current.virtualNumber.ifBlank { IndianVirtualNumberGenerator.generateE164() }
+        if (current.virtualNumber == resolvedNumber && current.deviceId == resolvedDeviceId) {
             return current
         }
-        val newNumber = current.virtualNumber.ifBlank { IndianVirtualNumberGenerator.generateE164() }
-        val newDeviceId = current.deviceId.ifBlank { UUID.randomUUID().toString() }
         context.phoneDataStore.edit { prefs ->
-            prefs[Keys.VIRTUAL_NUMBER] = newNumber
-            prefs[Keys.DEVICE_ID] = newDeviceId
+            prefs[Keys.VIRTUAL_NUMBER] = resolvedNumber
+            prefs[Keys.DEVICE_ID] = resolvedDeviceId
         }
-        return current.copy(virtualNumber = newNumber, deviceId = newDeviceId)
+        return current.copy(virtualNumber = resolvedNumber, deviceId = resolvedDeviceId)
+    }
+
+    suspend fun setVirtualNumber(number: String) {
+        val normalized = IndianVirtualNumberGenerator.normalizeToE164(number)
+        if (normalized.isBlank()) return
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.VIRTUAL_NUMBER] = normalized
+        }
     }
 
     suspend fun regenerateVirtualNumber(): String {

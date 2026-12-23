@@ -52,6 +52,26 @@ data class DuplicateContactGroup(
     val contacts: List<DeviceContact>
 )
 
+data class CallerFeedbackTag(
+    val normalizedNumber: String,
+    val type: String,
+    val category: String = "",
+    val label: String = ""
+) {
+    fun displayBadge(): String? {
+        return when (type.uppercase()) {
+            "SPAM" -> if (label.isNotBlank()) "Spam • $label" else "Marked spam"
+            "BUSINESS" -> when {
+                label.isNotBlank() && category.isNotBlank() -> "$label • $category"
+                label.isNotBlank() -> "Business • $label"
+                category.isNotBlank() -> "Business • $category"
+                else -> "Business"
+            }
+            else -> null
+        }
+    }
+}
+
 data class DialerUiState(
     val dialNumber: String = "",
     val simSlots: List<SimSlotInfo> = emptyList(),
@@ -61,6 +81,7 @@ data class DialerUiState(
     val recentsFilter: RecentsFilter = RecentsFilter.ALL,
     val callLog: List<CallLogEntry> = emptyList(),
     val callNotes: Map<String, String> = emptyMap(),
+    val callerTags: Map<String, CallerFeedbackTag> = emptyMap(),
     val blockedNumbers: Set<String> = emptySet(),
     val contacts: List<DeviceContact> = emptyList(),
     val contactAccountFilter: ContactStorageTarget? = null,
@@ -119,16 +140,25 @@ class DialerViewModel @Inject constructor(
                 combine(
                     deviceCallsFlow,
                     localDataRepository.virtualCallRecords,
-                    deviceContactsFlow
-                ) { devCalls, virtCalls, devContacts ->
-                    Triple(devCalls, virtCalls, devContacts)
+                    deviceContactsFlow,
+                    localDataRepository.callerFeedback
+                ) { devCalls, virtCalls, devContacts, feedback ->
+                    Tuple4(devCalls, virtCalls, devContacts, feedback)
                 }
             ) { left, right ->
                 val (prefs, status, notes, blocked, virtuals) = left
-                val (devCalls, virtCalls, devContacts) = right
+                val (devCalls, virtCalls, devContacts, feedbackList) = right
 
                 val blockedSet = blocked.map { it.normalizedNumber }.toSet()
                 val noteMap = notes.associate { it.normalizedNumber to it.note }
+                val callerTagMap = feedbackList.associate { entity ->
+                    entity.normalizedNumber to CallerFeedbackTag(
+                        normalizedNumber = entity.normalizedNumber,
+                        type = entity.feedbackType,
+                        category = entity.category,
+                        label = entity.label
+                    )
+                }
 
                 val mappedVirtualCalls = virtCalls.map { rec ->
                     val dir = when (rec.direction.uppercase()) {
@@ -191,6 +221,7 @@ class DialerViewModel @Inject constructor(
                         selectedSimId = resolvedSim,
                         callLog = mergedCalls,
                         callNotes = noteMap,
+                        callerTags = callerTagMap,
                         blockedNumbers = blockedSet,
                         contacts = mergedContacts,
                         duplicateGroups = computedDuplicates,
@@ -273,6 +304,40 @@ class DialerViewModel @Inject constructor(
         viewModelScope.launch {
             localDataRepository.saveCallNote(number, note)
             _uiState.update { it.copy(statusMessage = "Call note saved") }
+        }
+    }
+
+    fun saveCallerFeedback(
+        number: String,
+        displayName: String,
+        type: String,
+        category: String,
+        label: String,
+        alsoBlock: Boolean
+    ) {
+        viewModelScope.launch {
+            localDataRepository.saveCallerFeedback(
+                number = number,
+                feedbackType = type,
+                category = category,
+                label = label
+            )
+            if (alsoBlock && type.equals("SPAM", ignoreCase = true)) {
+                localDataRepository.blockNumber(number, label.ifBlank { displayName })
+            }
+            val msg = when (type.uppercase()) {
+                "SPAM" -> if (alsoBlock) "Marked spam and blocked" else "Marked as spam"
+                "BUSINESS" -> "Business info saved"
+                else -> "Feedback saved"
+            }
+            _uiState.update { it.copy(statusMessage = msg) }
+        }
+    }
+
+    fun clearCallerFeedback(number: String) {
+        viewModelScope.launch {
+            localDataRepository.deleteCallerFeedback(number)
+            _uiState.update { it.copy(statusMessage = "Caller tag removed") }
         }
     }
 
@@ -667,6 +732,13 @@ class DialerViewModel @Inject constructor(
     fun requiredPermissions(): Array<String> {
         return roleAndPermissionManager.requiredRuntimePermissions().toTypedArray()
     }
+
+    private data class Tuple4<A, B, C, D>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D
+    )
 
     private data class Tuple5<A, B, C, D, E>(
         val first: A,

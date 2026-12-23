@@ -5,10 +5,16 @@ services:
     plan: free
     rootDir: server
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
       - key: STUN_URLS
         value: stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302
+      - key: INACTIVE_RETENTION_DAYS
+        value: "90"
+      - key: PENDING_TTL_DAYS
+        value: "30"
+      - key: CLEANUP_INTERVAL_SECONDS
+        value: "21600"

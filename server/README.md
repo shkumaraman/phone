@@ -1,6 +1,14 @@
 # Phone Signaling Server (Python / FastAPI)
 
-Deployable WebRTC signaling and SMSIP message relay server for the **Phone** Android app.
+Deployable WebRTC signaling and SMSIP message relay server for the **Phone** Android app, with permanent `device_id` binding, single active number enforcement, peer availability checks, and automatic 90-day background cleanup.
+
+## Key Capabilities
+
+- **Permanent `device_id` Binding:** Restores a phone's active virtual number on reinstall when `replace_existing` is `false`.
+- **Instant Old-Number Deactivation:** When a phone regenerates a new number (`replace_existing: true`), previous numbers are marked `is_active = 0`, their pending queues are cleared, and live WebSockets are disconnected (`4001`).
+- **Real Peer Status (`GET /api/v1/peers/{number}`):** Returns `registered`, `active`, `online`, `last_seen_at`, and `status` (`online | offline | inactive | unregistered`).
+- **Send Guards:** Refuses to queue messages for `unregistered` (`404`) or `inactive` (`410`) numbers on REST and emits `delivery_error` on WebSocket.
+- **Background Cleanup:** Runs on startup and periodically inside FastAPI's `lifespan` hook to purge inactive or abandoned numbers after **90 days** and stale pending messages after **30 days**.
 
 ## Deploy on Render
 
@@ -10,7 +18,7 @@ Deployable WebRTC signaling and SMSIP message relay server for the **Phone** And
    - **Root Directory:** `server`
    - **Runtime:** `Python 3`
    - **Build Command:** `pip install -r requirements.txt`
-   - **Start Command:** `uvicorn main:app --host 0.0.0.0 --port $PORT`
+   - **Start Command:** `uvicorn app:app --host 0.0.0.0 --port $PORT`
    - **Health Check Path:** `/health`
 4. Optional environment variables (under Render **Environment**):
    - `STUN_URLS` — defaults to `stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302`
@@ -18,11 +26,16 @@ Deployable WebRTC signaling and SMSIP message relay server for the **Phone** And
    - `TURN_USERNAME` / `TURN_CREDENTIAL` — TURN credentials
    - `FIREBASE_CREDENTIALS_JSON` — raw Firebase service account JSON string for background FCM wake pushes
    - `DB_PATH` — path to SQLite database file (defaults to `server/signaling.db`)
+   - `INACTIVE_RETENTION_DAYS` — days before inactive/abandoned numbers are deleted (defaults to `90`)
+   - `PENDING_TTL_DAYS` — days before stale queued messages are deleted (defaults to `30`)
+   - `CLEANUP_INTERVAL_SECONDS` — interval between background cleanup runs (defaults to `21600`, i.e., 6 hours)
 
 Or use **New → Blueprint** on Render to deploy automatically using `server/render.yaml`.
 
+> **Note:** On Render's free tier the local SQLite filesystem is ephemeral across restarts/redeploys. Attach a persistent disk (pointed to by `DB_PATH`) if you want registrations and queued messages to survive redeploys.
+
 ## Connect the Android App
 
-Open the app → **Settings → Advanced signaling** and enter:
+Open the app → **Settings → Signaling server** and enter:
 - **REST URL:** `https://<your-service>.onrender.com/`
 - **WebSocket URL:** `wss://<your-service>.onrender.com/ws/`

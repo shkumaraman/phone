@@ -1,11 +1,12 @@
+import asyncio
 import json
 import os
 import re
 import sqlite3
 import threading
 import time
-from contextlib import asynccontextmanager
-from typing import Dict, List, Optional
+from contextlib import asynccontextmanager, suppress
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,12 +21,19 @@ except ImportError:
     messaging = None
 
 DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "signaling.db"))
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 MAX_PENDING_PER_USER = 200
 MAX_MEDIA_BASE64_CHARS = 900_000
+INACTIVE_RETENTION_DAYS = max(1, int(os.getenv("INACTIVE_RETENTION_DAYS", "90")))
+PENDING_TTL_DAYS = max(1, int(os.getenv("PENDING_TTL_DAYS", "30")))
+CLEANUP_INTERVAL_SECONDS = max(60, int(os.getenv("CLEANUP_INTERVAL_SECONDS", "21600")))
 
 db_lock = threading.Lock()
 fcm_initialized = False
+
+
+def now_millis() -> int:
+    return int(time.time() * 1000)
 
 
 def normalize_number(raw: str) -> str:
@@ -57,11 +65,33 @@ def init_db() -> None:
                 """
                 CREATE TABLE IF NOT EXISTS devices (
                     virtual_number TEXT PRIMARY KEY,
-                    device_id TEXT NOT NULL,
+                    device_id TEXT,
                     fcm_token TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    last_seen_at INTEGER NOT NULL DEFAULT 0,
+                    deactivated_at INTEGER,
                     updated_at INTEGER NOT NULL
                 )
                 """
+            )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(devices)").fetchall()}
+            if "device_id" not in cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN device_id TEXT")
+            if "is_active" not in cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+            if "last_seen_at" not in cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0")
+            if "deactivated_at" not in cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN deactivated_at INTEGER")
+            conn.execute(
+                """
+                UPDATE devices
+                SET last_seen_at = updated_at
+                WHERE last_seen_at = 0 AND updated_at > 0
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_devices_device_id ON devices(device_id, is_active)"
             )
             conn.execute(
                 """
@@ -104,45 +134,238 @@ def init_fcm() -> None:
         fcm_initialized = False
 
 
-def save_device(virtual_number: str, device_id: str, fcm_token: Optional[str]) -> None:
-    now_ms = int(time.time() * 1000)
+def register_or_restore_device(
+    requested_number: str,
+    device_id: str,
+    fcm_token: Optional[str],
+    replace_existing: bool,
+) -> Tuple[str, bool, List[str]]:
+    now_ms = now_millis()
+    deactivated: List[str] = []
     with db_lock:
         conn = get_db()
         try:
-            existing = conn.execute(
-                "SELECT fcm_token FROM devices WHERE virtual_number = ?",
-                (virtual_number,),
+            active_rows = conn.execute(
+                """
+                SELECT virtual_number, fcm_token
+                FROM devices
+                WHERE device_id = ? AND is_active = 1
+                ORDER BY last_seen_at DESC, updated_at DESC
+                """,
+                (device_id,),
+            ).fetchall()
+
+            if not replace_existing and active_rows:
+                current = active_rows[0]
+                current_number = str(current["virtual_number"])
+                final_token = fcm_token if fcm_token else current["fcm_token"]
+                conn.execute(
+                    """
+                    UPDATE devices
+                    SET fcm_token = ?, last_seen_at = ?, updated_at = ?, device_id = ?
+                    WHERE virtual_number = ?
+                    """,
+                    (final_token, now_ms, now_ms, device_id, current_number),
+                )
+                for extra in active_rows[1:]:
+                    extra_num = str(extra["virtual_number"])
+                    conn.execute(
+                        """
+                        UPDATE devices
+                        SET is_active = 0, deactivated_at = ?, fcm_token = NULL, updated_at = ?
+                        WHERE virtual_number = ?
+                        """,
+                        (now_ms, now_ms, extra_num),
+                    )
+                    conn.execute("DELETE FROM pending_messages WHERE to_number = ?", (extra_num,))
+                    deactivated.append(extra_num)
+                conn.commit()
+                return current_number, True, deactivated
+
+            owner_row = conn.execute(
+                "SELECT device_id, is_active FROM devices WHERE virtual_number = ?",
+                (requested_number,),
             ).fetchone()
-            final_token = fcm_token if fcm_token else (existing["fcm_token"] if existing else None)
+            if (
+                owner_row is not None
+                and int(owner_row["is_active"]) == 1
+                and owner_row["device_id"]
+                and str(owner_row["device_id"]) != device_id
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Virtual number is already bound to another device",
+                )
+
+            existing_token = None
+            for row in active_rows:
+                old_num = str(row["virtual_number"])
+                if old_num != requested_number:
+                    if not existing_token and row["fcm_token"]:
+                        existing_token = str(row["fcm_token"])
+                    conn.execute(
+                        """
+                        UPDATE devices
+                        SET is_active = 0, deactivated_at = ?, fcm_token = NULL, updated_at = ?
+                        WHERE virtual_number = ?
+                        """,
+                        (now_ms, now_ms, old_num),
+                    )
+                    conn.execute("DELETE FROM pending_messages WHERE to_number = ?", (old_num,))
+                    deactivated.append(old_num)
+
+            final_token = fcm_token if fcm_token else existing_token
             conn.execute(
                 """
-                INSERT INTO devices (virtual_number, device_id, fcm_token, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO devices (
+                    virtual_number, device_id, fcm_token,
+                    is_active, last_seen_at, deactivated_at, updated_at
+                )
+                VALUES (?, ?, ?, 1, ?, NULL, ?)
                 ON CONFLICT(virtual_number) DO UPDATE SET
                     device_id = excluded.device_id,
-                    fcm_token = excluded.fcm_token,
+                    fcm_token = COALESCE(excluded.fcm_token, devices.fcm_token),
+                    is_active = 1,
+                    last_seen_at = excluded.last_seen_at,
+                    deactivated_at = NULL,
                     updated_at = excluded.updated_at
                 """,
-                (virtual_number, device_id, final_token, now_ms),
+                (requested_number, device_id, final_token, now_ms, now_ms),
             )
             conn.commit()
+            return requested_number, False, deactivated
         finally:
             conn.close()
 
 
-def get_fcm_token(virtual_number: str) -> Optional[str]:
+def touch_last_seen(virtual_number: str) -> Optional[bool]:
+    now_ms = now_millis()
     with db_lock:
         conn = get_db()
         try:
             row = conn.execute(
-                "SELECT fcm_token FROM devices WHERE virtual_number = ?",
+                "SELECT is_active FROM devices WHERE virtual_number = ?",
                 (virtual_number,),
             ).fetchone()
-            if row and row["fcm_token"]:
-                return str(row["fcm_token"])
-            return None
+            if row is None:
+                return None
+            if int(row["is_active"]) == 0:
+                return False
+            conn.execute(
+                "UPDATE devices SET last_seen_at = ?, updated_at = ? WHERE virtual_number = ?",
+                (now_ms, now_ms, virtual_number),
+            )
+            conn.commit()
+            return True
         finally:
             conn.close()
+
+
+def get_device_record(virtual_number: str) -> Optional[dict]:
+    with db_lock:
+        conn = get_db()
+        try:
+            row = conn.execute(
+                """
+                SELECT virtual_number, device_id, fcm_token, is_active, last_seen_at, deactivated_at, updated_at
+                FROM devices
+                WHERE virtual_number = ?
+                """,
+                (virtual_number,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "virtual_number": str(row["virtual_number"]),
+                "device_id": row["device_id"],
+                "fcm_token": row["fcm_token"],
+                "is_active": int(row["is_active"]) == 1,
+                "last_seen_at": int(row["last_seen_at"] or row["updated_at"] or 0),
+                "deactivated_at": int(row["deactivated_at"]) if row["deactivated_at"] is not None else None,
+            }
+        finally:
+            conn.close()
+
+
+def get_health_counts() -> Tuple[int, int]:
+    with db_lock:
+        conn = get_db()
+        try:
+            active_row = conn.execute("SELECT COUNT(*) AS cnt FROM devices WHERE is_active = 1").fetchone()
+            inactive_row = conn.execute("SELECT COUNT(*) AS cnt FROM devices WHERE is_active = 0").fetchone()
+            return int(active_row["cnt"]), int(inactive_row["cnt"])
+        finally:
+            conn.close()
+
+
+def cleanup_stale_records() -> dict:
+    now_ms = now_millis()
+    retention_cutoff = now_ms - (INACTIVE_RETENTION_DAYS * 86_400_000)
+    pending_cutoff = now_ms - (PENDING_TTL_DAYS * 86_400_000)
+    with db_lock:
+        conn = get_db()
+        try:
+            cur_devices = conn.execute(
+                """
+                DELETE FROM devices
+                WHERE (is_active = 0 AND COALESCE(deactivated_at, updated_at) < ?)
+                   OR (is_active = 1 AND COALESCE(NULLIF(last_seen_at, 0), updated_at) < ?)
+                """,
+                (retention_cutoff, retention_cutoff),
+            )
+            cur_pending = conn.execute(
+                """
+                DELETE FROM pending_messages
+                WHERE timestamp < ?
+                   OR to_number NOT IN (SELECT virtual_number FROM devices WHERE is_active = 1)
+                """,
+                (pending_cutoff,),
+            )
+            conn.commit()
+            return {
+                "deleted_devices": cur_devices.rowcount or 0,
+                "deleted_pending_messages": cur_pending.rowcount or 0,
+            }
+        finally:
+            conn.close()
+
+
+def resolve_peer_status(virtual_number: str) -> dict:
+    record = get_device_record(virtual_number)
+    if record is None:
+        return {
+            "virtual_number": virtual_number,
+            "registered": False,
+            "active": False,
+            "online": False,
+            "last_seen_at": None,
+            "status": "unregistered",
+        }
+    if not record["is_active"]:
+        return {
+            "virtual_number": virtual_number,
+            "registered": True,
+            "active": False,
+            "online": False,
+            "last_seen_at": record["last_seen_at"] or None,
+            "status": "inactive",
+        }
+    is_online = manager.is_online(virtual_number)
+    return {
+        "virtual_number": virtual_number,
+        "registered": True,
+        "active": True,
+        "online": is_online,
+        "last_seen_at": record["last_seen_at"] or None,
+        "status": "online" if is_online else "offline",
+    }
+
+
+def get_fcm_token(virtual_number: str) -> Optional[str]:
+    record = get_device_record(virtual_number)
+    if record and record["is_active"] and record["fcm_token"]:
+        return str(record["fcm_token"])
+    return None
 
 
 def store_pending_message(
@@ -246,11 +469,15 @@ class ConnectionManager:
         await websocket.accept()
         previous = self._connections.get(virtual_number)
         if previous is not None and previous is not websocket:
-            try:
+            with suppress(Exception):
                 await previous.close(code=1000)
-            except Exception:
-                pass
         self._connections[virtual_number] = websocket
+
+    async def force_disconnect(self, virtual_number: str, code: int = 4001, reason: str = "Number inactive") -> None:
+        ws = self._connections.pop(virtual_number, None)
+        if ws is not None:
+            with suppress(Exception):
+                await ws.close(code=code, reason=reason)
 
     def disconnect(self, virtual_number: str, websocket: WebSocket) -> None:
         if self._connections.get(virtual_number) is websocket:
@@ -274,11 +501,25 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+async def cleanup_loop() -> None:
+    while True:
+        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+        with suppress(Exception):
+            cleanup_stale_records()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
     init_fcm()
-    yield
+    cleanup_stale_records()
+    task = asyncio.create_task(cleanup_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 app = FastAPI(title="Phone Signaling Server", version=APP_VERSION, lifespan=lifespan)
@@ -296,6 +537,7 @@ class RegisterNumberRequest(BaseModel):
     virtual_number: str
     device_id: str
     fcm_token: Optional[str] = None
+    replace_existing: bool = False
 
 
 class SendMessageRequest(BaseModel):
@@ -315,26 +557,54 @@ async def root():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": APP_VERSION}
+    active_count, inactive_count = get_health_counts()
+    return {
+        "status": "ok",
+        "version": APP_VERSION,
+        "active_numbers": active_count,
+        "inactive_numbers": inactive_count,
+        "retention_days": INACTIVE_RETENTION_DAYS,
+    }
 
 
 @app.post("/api/v1/numbers/register")
 async def register_number(request: RegisterNumberRequest):
     number = normalize_number(request.virtual_number)
-    if not number or not request.device_id.strip():
+    did = request.device_id.strip()
+    if not number or not did:
         raise HTTPException(status_code=400, detail="virtual_number and device_id are required")
     token = request.fcm_token.strip() if request.fcm_token else None
-    save_device(number, request.device_id.strip(), token)
-    return {"virtual_number": number, "registered": True}
+    active_number, restored, deactivated = register_or_restore_device(
+        requested_number=number,
+        device_id=did,
+        fcm_token=token,
+        replace_existing=request.replace_existing,
+    )
+    for old_num in deactivated:
+        await manager.force_disconnect(old_num, code=4001, reason="Number replaced")
+    return {
+        "virtual_number": active_number,
+        "device_id": did,
+        "registered": True,
+        "active": True,
+        "restored": restored,
+        "deactivated_numbers": deactivated,
+    }
 
 
 @app.get("/api/v1/peers/{number}")
 async def peer_status(number: str):
     normalized = normalize_number(number)
-    return {
-        "virtual_number": normalized,
-        "online": manager.is_online(normalized),
-    }
+    if not normalized:
+        return {
+            "virtual_number": "",
+            "registered": False,
+            "active": False,
+            "online": False,
+            "last_seen_at": None,
+            "status": "unregistered",
+        }
+    return resolve_peer_status(normalized)
 
 
 @app.get("/api/v1/messages/pending")
@@ -342,6 +612,7 @@ async def pending_messages(number: str = Query(...)):
     normalized = normalize_number(number)
     if not normalized:
         return []
+    touch_last_seen(normalized)
     return pop_pending_messages(normalized)
 
 
@@ -353,6 +624,18 @@ async def send_message(request: SendMessageRequest):
         raise HTTPException(status_code=400, detail="from_number and to_number are required")
     if request.media_base64 and len(request.media_base64) > MAX_MEDIA_BASE64_CHARS:
         raise HTTPException(status_code=413, detail="Media attachment too large")
+
+    peer = resolve_peer_status(to_num)
+    if not peer["registered"]:
+        raise HTTPException(
+            status_code=404,
+            detail={"status": "unregistered", "message": "Recipient is not registered on SMSIP"},
+        )
+    if not peer["active"]:
+        raise HTTPException(
+            status_code=410,
+            detail={"status": "inactive", "message": "Recipient virtual number is no longer active"},
+        )
 
     envelope = {
         "type": "chat_message",
@@ -424,6 +707,11 @@ async def signaling_ws(websocket: WebSocket, virtual_number: str):
         await websocket.close(code=1008)
         return
 
+    owner_active = touch_last_seen(owner)
+    if owner_active is False:
+        await websocket.close(code=4001, reason="Number inactive")
+        return
+
     await manager.connect(owner, websocket)
     try:
         while True:
@@ -447,18 +735,36 @@ async def signaling_ws(websocket: WebSocket, virtual_number: str):
                 continue
 
             if msg_type == "ping":
-                await manager.send_json(owner, {"type": "pong", "timestamp": int(time.time() * 1000)})
+                touch_last_seen(owner)
+                await manager.send_json(owner, {"type": "pong", "timestamp": now_millis()})
                 continue
 
             if not to_num:
                 continue
 
             if msg_type == "chat_message":
+                msg_id = str(envelope.get("id") or f"{now_millis()}")
+                peer = resolve_peer_status(to_num)
+                if not peer["registered"] or not peer["active"]:
+                    reason = "unregistered" if not peer["registered"] else "inactive"
+                    await manager.send_json(
+                        owner,
+                        {
+                            "type": "delivery_error",
+                            "id": msg_id,
+                            "from": to_num,
+                            "to": owner,
+                            "status": "FAILED",
+                            "body": reason,
+                            "timestamp": now_millis(),
+                        },
+                    )
+                    continue
+
                 delivered = await manager.send_json(to_num, envelope)
                 if not delivered:
-                    msg_id = str(envelope.get("id") or f"{int(time.time() * 1000)}")
                     body = str(envelope.get("body") or "")
-                    ts = int(envelope.get("timestamp") or int(time.time() * 1000))
+                    ts = int(envelope.get("timestamp") or now_millis())
                     media_b64 = envelope.get("media_base64")
                     media_mime = envelope.get("media_mime_type")
                     if not media_b64 or len(str(media_b64)) <= MAX_MEDIA_BASE64_CHARS:

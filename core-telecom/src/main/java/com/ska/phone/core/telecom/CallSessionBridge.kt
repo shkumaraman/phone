@@ -130,6 +130,15 @@ object CallSessionBridge {
         }
     }
 
+    fun declineWithMessage(message: String) {
+        val call = activeCall ?: return
+        if (currentCallState(call) == Call.STATE_RINGING) {
+            call.reject(true, message)
+        } else {
+            call.disconnect()
+        }
+    }
+
     fun toggleHold() {
         val call = activeCall ?: return
         if (currentCallState(call) == Call.STATE_HOLDING) {

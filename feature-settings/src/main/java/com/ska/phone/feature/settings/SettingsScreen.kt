@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -149,6 +150,34 @@ fun SettingsScreen(
                             modifier = Modifier.testTag("copy_virtual_number_button")
                         ) {
                             Icon(Icons.Filled.ContentCopy, contentDescription = "Copy virtual number")
+                        }
+                    }
+                    if (state.preferences.deviceId.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText("device_id", state.preferences.deviceId))
+                                    onCopyMessage("Device ID copied")
+                                }
+                                .padding(horizontal = 4.dp)
+                                .testTag("copy_device_id_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Device ID: ${state.preferences.deviceId}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Copy",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
                     }
                     Spacer(modifier = Modifier.height(10.dp))
@@ -297,7 +326,7 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showRegenConfirm = false },
             title = { Text("Regenerate virtual number?") },
-            text = { Text("A new Indian virtual number (+91) will replace your current one and re-register with your signaling server.") },
+            text = { Text("A new Indian virtual number (+91) will be bound to your Device ID. Your old number will immediately become inactive and be removed after 90 days.") },
             confirmButton = {
                 Button(onClick = {
                     showRegenConfirm = false

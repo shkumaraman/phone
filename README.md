@@ -16,7 +16,7 @@
 
 ## Overview
 
-**Phone** combines classic dual-SIM cellular calling and SMS/MMS with peer-to-peer **WebRTC VoIP voice/video calling** and **SMSIP** internet messaging using a local Indian virtual number (`+91 XXXXX XXXXX`).
+**Phone** combines classic dual-SIM cellular calling and SMS/MMS with peer-to-peer **WebRTC VoIP voice/video calling** and **SMSIP** internet messaging using a local Indian virtual number (`+91 XXXXX XXXXX`) permanently bound to a Play-compliant **Device ID** (`DEV-...`).
 
 Everything is built around **Material 3 Expressive** UI patterns with adaptive layouts (`NavigationBar` on phones, `NavigationRail` on tablets/foldables) and zero broad storage permissions.
 
@@ -25,15 +25,19 @@ Everything is built around **Material 3 Expressive** UI patterns with adaptive l
 ## Features
 
 ### Calling & Dialer
-- **Dual-SIM Keypad** with smart number entry, DTMF tones, and quick SIM selection.
+- **Edge-to-Edge Dual-SIM Keypad** with smart number entry, DTMF tones, contact search matches with DP, and quick SIM selection.
 - **VoIP Call & Video Call** powered by Stream WebRTC (`stream-webrtc-android`).
 - **Smart Safety Guards** for emergency bypass, Airplane Mode, missing SIM, and offline signaling fallback to SIM.
-- **Unified Recents** with filters (`All`, `Missed`, `Outgoing`, `Incoming`, `Blocked`), inline call notes, and number blocking.
+- **Unified Recents** with filters (`All`, `Missed`, `Outgoing`, `Incoming`, `Blocked`), inline call notes, contact photos, and number blocking.
+- **Contact Photos Everywhere** — cached bounded bitmaps (`LruCache`) shown on Contacts, Contact Detail, Create/Edit preview, Keypad matches, Recents, Messages Inbox, New Chat, Chat Header, and Active/Incoming Call screen, with colorful first-letter monograms when no photo exists.
 
 ### Messaging (`SMS` / `MMS` / `SMSIP`)
-- **Unified Inbox** combining carrier SMS/MMS threads and SMSIP internet chats with swipe-to-delete.
-- **Google Messages–style New Chat** screen with alphabetical contact cards, real contact photos, and instant **`Send to <number>`** action for unsaved numbers.
-- **Inline Multi-SIM + `SMSIP` Switcher** directly inside the chat composer bar (`SIM 1`, `SIM 2`, ..., and `SMSIP`).
+- **Unified Inbox** combining carrier SMS/MMS threads and SMSIP internet chats with swipe-to-delete and contact DPs.
+- **Google Messages–style New Chat** screen with auto-focused `To:` field, first-tap keyboard/dialpad toggle, alphabetical contact cards, real contact photos, and instant **`Send to <number>`** action for unsaved numbers.
+- **Smart `SMSIP` Availability** directly inside the chat composer bar:
+  - **Online / Offline (registered):** `SMSIP` chip stays **enabled** (offline messages queue on the server and wake recipients via FCM).
+  - **Unregistered / Inactive number:** `SMSIP` chip is **disabled** with a subtle hint and the composer automatically switches to SIM (`SIM 1` / `SIM 2`).
+  - **Header Call Icons:** `VoIP Call` and `Video Call` remain clickable with automatic SIM fallback.
 - **Photo Sharing** via the zero-permission Android Photo Picker or Camera, automatic compression, carrier MMS status tracking, and SMSIP fallback when carrier MMS is unavailable.
 - **Background Delivery** via Firebase Cloud Messaging (FCM) data pushes.
 
@@ -45,6 +49,12 @@ Everything is built around **Material 3 Expressive** UI patterns with adaptive l
   - Bulk or single-contact **Copy / Move** across storage accounts.
   - **Duplicate Finder & Cleanup** grouped by normalized phone number.
   - **Share Contact Card** as `.vcf` vCard (`FileProvider`) or plain text.
+
+### Virtual Number & Permanent `Device ID`
+- Each device derives a permanent, zero-permission **`Device ID`** (`DEV-<20-HEX>`, SHA-256 hash of `Settings.Secure.ANDROID_ID`, never raw IMEI/SERIAL/MAC).
+- Reinstalling the app on the same phone resolves the same `Device ID` and automatically restores the active virtual number from the signaling server.
+- Regenerating a number in **Settings** immediately deactivates the previous number (`is_active = 0`), disconnects its WebSocket, clears its queue, and binds the new number to the same `Device ID`.
+- View and copy both your virtual number and `Device ID` in **Settings**.
 
 ### Settings & Controls
 - Dynamic color (Material You) & Light/Dark/System theme modes.
@@ -63,11 +73,11 @@ The project follows a clean multi-module **MVVM** architecture with **Hilt** dep
 phone/
 ├── app/                 # App shell, navigation scaffold, FCM service, active call overlay
 ├── core-telecom/        # Dual-SIM, TelecomManager, CallLog, Contacts, SMS/MMS, vCard & photo cache
-├── core-webrtc/         # WebRTC engine, signaling client, Room DB, DataStore, NetworkMonitor
-├── feature-dialer/      # Keypad, Recents, Google-style Contacts, Contact Detail & Organise suite
-├── feature-messages/    # Unified Inbox, New Chat contact picker, Thread with SIM/SMSIP chips
-├── feature-settings/    # Settings, Calling Accounts, Permissions, Blocked Numbers, Signaling UI
-└── server/              # Python FastAPI + WebSocket signaling & SMSIP relay server (Render-ready)
+├── core-webrtc/         # WebRTC engine, DeviceIdProvider, signaling client, Room DB, DataStore
+├── feature-dialer/      # Edge-to-edge Keypad, Recents, Contacts, Contact Detail & Organise suite
+├── feature-messages/    # Unified Inbox, New Chat picker, Thread with smart SIM/SMSIP availability
+├── feature-settings/    # Settings, Device ID card, Calling Accounts, Permissions, Signaling UI
+└── server/              # Python FastAPI + WebSocket relay with Device ID binding & 90-day cleanup
 ```
 
 ---
@@ -114,15 +124,16 @@ phone/
 
 ## Signaling Server (Deploy on Render)
 
-A complete Python signaling & SMSIP relay server lives in [`./server`](./server). It matches every REST and WebSocket contract used by the Android app:
+A complete Python signaling & SMSIP relay server lives in [`./server`](./server). It includes permanent **`device_id`** binding, old-number deactivation, peer registration lookup, and an automatic **background cleanup loop** (runs on startup and every 6 hours).
 
-- `GET /health` — health check
-- `POST /api/v1/numbers/register` — registers virtual number, device ID & optional FCM token
-- `GET /api/v1/peers/{number}` — checks online presence
+### Endpoints
+- `GET /health` — health status plus `active_numbers`, `inactive_numbers`, and `retention_days`
+- `POST /api/v1/numbers/register` — binds/restores active virtual number by `device_id` (or deactivates old number when `replace_existing: true`)
+- `GET /api/v1/peers/{number}` — returns `{ virtual_number, registered, active, online, last_seen_at, status }` (`online | offline | inactive | unregistered`)
 - `GET /api/v1/messages/pending?number=...` — fetches & clears queued offline SMSIP messages
-- `POST /api/v1/messages/send` — delivers live over WebSocket or queues + triggers FCM push
+- `POST /api/v1/messages/send` — rejects `unregistered` (`404`) / `inactive` (`410`); delivers live over WebSocket or queues + triggers FCM push for registered offline peers
 - `GET /api/v1/ice-servers` — returns STUN/TURN configuration from environment variables
-- `WS /ws/{virtual_number}` — relays `offer`, `answer`, `ice_candidate`, `hangup`, `busy`, `chat_message`, and `delivery_ack`
+- `WS /ws/{virtual_number}` — relays `offer`, `answer`, `ice_candidate`, `hangup`, `busy`, `chat_message`, `delivery_ack`, and `delivery_error`
 
 ### Quick Render Setup
 1. On [Render](https://render.com), select **New → Web Service** and connect this repository.
@@ -130,10 +141,15 @@ A complete Python signaling & SMSIP relay server lives in [`./server`](./server)
    - **Root Directory:** `server`
    - **Runtime:** `Python 3`
    - **Build Command:** `pip install -r requirements.txt`
-   - **Start Command:** `uvicorn main:app --host 0.0.0.0 --port $PORT`
+   - **Start Command:** `uvicorn app:app --host 0.0.0.0 --port $PORT`
    - **Health Check Path:** `/health`
-3. *(Optional)* Add Environment Variables: `STUN_URLS`, `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL`, `FIREBASE_CREDENTIALS_JSON`.
-4. In the Android app, open **Settings → Advanced signaling** and set:
+3. *(Optional)* Environment Variables:
+   - `STUN_URLS`, `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL`
+   - `FIREBASE_CREDENTIALS_JSON` (for background FCM wake pushes)
+   - `INACTIVE_RETENTION_DAYS` (default `90`)
+   - `PENDING_TTL_DAYS` (default `30`)
+   - `CLEANUP_INTERVAL_SECONDS` (default `21600` — every 6 hours)
+4. In the Android app, open **Settings → Signaling server** and set:
    - **REST URL:** `https://<your-service>.onrender.com/`
    - **WebSocket URL:** `wss://<your-service>.onrender.com/ws/`
 
@@ -166,6 +182,7 @@ Reference template: [`.env.example`](./.env.example).
 ## Permissions & Privacy
 
 - Uses **Storage Access Framework** (`OpenDocument` / `CreateDocument`) and **Android Photo Picker** — no broad storage permissions (`READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, or `READ_MEDIA_IMAGES`).
+- Uses a hashed, app-scoped **`Device ID`** (`SHA-256(ANDROID_ID)`) instead of restricted hardware identifiers (no IMEI/SERIAL/MAC).
 - Runtime permissions (`CONTACTS`, `CALL_LOG`, `SMS`, `PHONE_STATE`, `RECORD_AUDIO`, `CAMERA`, `POST_NOTIFICATIONS`) are requested gracefully when needed.
 - Release builds enforce HTTPS/WSS (`cleartextTrafficPermitted="false"`) via `network_security_config.xml`.
 

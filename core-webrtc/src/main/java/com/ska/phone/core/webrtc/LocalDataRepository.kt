@@ -11,13 +11,15 @@ class LocalDataRepository @Inject constructor(
     private val virtualContactDao: VirtualContactDao,
     private val webRtcMessageDao: WebRtcMessageDao,
     private val virtualCallRecordDao: VirtualCallRecordDao,
-    private val blockedNumberDao: BlockedNumberDao
+    private val blockedNumberDao: BlockedNumberDao,
+    private val callerFeedbackDao: CallerFeedbackDao
 ) {
     val callNotes: Flow<List<CallNoteEntity>> = callNoteDao.observeAll()
     val virtualContacts: Flow<List<VirtualContactEntity>> = virtualContactDao.observeAll()
     val allWebRtcMessages: Flow<List<WebRtcMessageEntity>> = webRtcMessageDao.observeAll()
     val virtualCallRecords: Flow<List<VirtualCallRecordEntity>> = virtualCallRecordDao.observeAll()
     val blockedNumbers: Flow<List<BlockedNumberEntity>> = blockedNumberDao.observeAll()
+    val callerFeedback: Flow<List<CallerFeedbackEntity>> = callerFeedbackDao.observeAll()
 
     fun observeWebRtcConversation(peerNumber: String): Flow<List<WebRtcMessageEntity>> {
         val normalized = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
@@ -139,6 +141,31 @@ class LocalDataRepository @Inject constructor(
     suspend fun unblockNumber(number: String) {
         val normalized = normalizeDigits(number)
         blockedNumberDao.deleteByNumber(normalized)
+    }
+
+    suspend fun saveCallerFeedback(
+        number: String,
+        feedbackType: String,
+        category: String = "",
+        label: String = ""
+    ) {
+        val normalized = normalizeDigits(number)
+        if (normalized.isBlank()) return
+        callerFeedbackDao.upsert(
+            CallerFeedbackEntity(
+                normalizedNumber = normalized,
+                feedbackType = feedbackType.trim().uppercase(),
+                category = category.trim(),
+                label = label.trim(),
+                updatedAtMillis = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteCallerFeedback(number: String) {
+        val normalized = normalizeDigits(number)
+        if (normalized.isBlank()) return
+        callerFeedbackDao.deleteByNumber(normalized)
     }
 
     private fun normalizeDigits(raw: String): String {

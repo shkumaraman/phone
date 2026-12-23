@@ -69,6 +69,15 @@ data class BlockedNumberEntity(
     val blockedAtMillis: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "caller_feedback")
+data class CallerFeedbackEntity(
+    @PrimaryKey val normalizedNumber: String,
+    val feedbackType: String,
+    val category: String = "",
+    val label: String = "",
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface CallNoteDao {
     @Query("SELECT * FROM call_notes")
@@ -147,15 +156,28 @@ interface BlockedNumberDao {
     suspend fun deleteByNumber(number: String)
 }
 
+@Dao
+interface CallerFeedbackDao {
+    @Query("SELECT * FROM caller_feedback")
+    fun observeAll(): Flow<List<CallerFeedbackEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: CallerFeedbackEntity)
+
+    @Query("DELETE FROM caller_feedback WHERE normalizedNumber = :number")
+    suspend fun deleteByNumber(number: String)
+}
+
 @Database(
     entities = [
         CallNoteEntity::class,
         VirtualContactEntity::class,
         WebRtcMessageEntity::class,
         VirtualCallRecordEntity::class,
-        BlockedNumberEntity::class
+        BlockedNumberEntity::class,
+        CallerFeedbackEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class PhoneDatabase : RoomDatabase() {
@@ -164,4 +186,5 @@ abstract class PhoneDatabase : RoomDatabase() {
     abstract fun webRtcMessageDao(): WebRtcMessageDao
     abstract fun virtualCallRecordDao(): VirtualCallRecordDao
     abstract fun blockedNumberDao(): BlockedNumberDao
+    abstract fun callerFeedbackDao(): CallerFeedbackDao
 }

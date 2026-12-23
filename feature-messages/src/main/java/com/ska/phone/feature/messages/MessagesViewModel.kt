@@ -23,9 +23,11 @@ import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.LocalDataRepository
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import com.ska.phone.core.webrtc.WebRtcMessageStatus
+import com.ska.phone.core.webrtc.network.PeerAvailability
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -79,6 +81,7 @@ data class MessagesUiState(
     val activePeerAddress: String = "",
     val activePeerName: String = "",
     val activePeerPhotoUri: String? = null,
+    val activePeerAvailability: PeerAvailability = PeerAvailability.UNKNOWN,
     val activeMessages: List<UnifiedMessageItem> = emptyList(),
     val simSlots: List<SimSlotInfo> = emptyList(),
     val selectedSimId: Int? = null,
@@ -112,9 +115,18 @@ class MessagesViewModel @Inject constructor(
     private val smsThreadMessagesFlow = MutableStateFlow<List<UnifiedMessageItem>>(emptyList())
     private val deviceContactsFlow = MutableStateFlow<List<DeviceContact>>(emptyList())
     private val activePeerFlow = MutableStateFlow("")
+    private var peerLookupJob: Job? = null
 
     init {
         refreshInbox()
+        viewModelScope.launch {
+            webRtcCoordinator.peerStatusEvents.collect { (peer, availability) ->
+                val active = _uiState.value.activePeerAddress
+                if (active.isNotBlank() && phoneNumbersMatch(active, peer)) {
+                    applyPeerAvailability(availability, notifyIfDisabled = true)
+                }
+            }
+        }
         viewModelScope.launch {
             SmsEventBus.incomingSms.collect {
                 refreshInbox()
@@ -325,8 +337,16 @@ class MessagesViewModel @Inject constructor(
                 activePeerAddress = cleaned,
                 activePeerName = matchedContact?.displayName ?: existingThread?.displayName ?: cleaned,
                 activePeerPhotoUri = matchedContact?.photoUri ?: existingThread?.photoUri,
+                activePeerAvailability = PeerAvailability.CHECKING,
                 composerChannel = preferredChannel ?: existingThread?.channel ?: state.composerChannel
             )
+        }
+        peerLookupJob?.cancel()
+        peerLookupJob = viewModelScope.launch {
+            val availability = webRtcCoordinator.checkPeerAvailability(cleaned)
+            if (phoneNumbersMatch(activePeerFlow.value, cleaned)) {
+                applyPeerAvailability(availability, notifyIfDisabled = false)
+            }
         }
         viewModelScope.launch {
             loadSmsThread(cleaned)
@@ -336,6 +356,8 @@ class MessagesViewModel @Inject constructor(
     }
 
     fun closeThread() {
+        peerLookupJob?.cancel()
+        peerLookupJob = null
         activePeerFlow.value = ""
         smsThreadMessagesFlow.value = emptyList()
         _uiState.update {
@@ -343,10 +365,36 @@ class MessagesViewModel @Inject constructor(
                 activePeerAddress = "",
                 activePeerName = "",
                 activePeerPhotoUri = null,
+                activePeerAvailability = PeerAvailability.UNKNOWN,
                 pendingAttachment = null,
                 pendingFallbackBody = null,
                 pendingFallbackAttachment = null,
                 pendingMmsFallback = null
+            )
+        }
+    }
+
+    private fun applyPeerAvailability(availability: PeerAvailability, notifyIfDisabled: Boolean) {
+        _uiState.update { state ->
+            val disabled = availability == PeerAvailability.UNREGISTERED || availability == PeerAvailability.INACTIVE
+            val nextChannel = if (disabled && state.composerChannel == CallChannel.VOIP) {
+                CallChannel.SIM
+            } else {
+                state.composerChannel
+            }
+            val nextMessage = if (notifyIfDisabled && disabled) {
+                if (availability == PeerAvailability.INACTIVE) {
+                    "Number inactive on SMSIP — switched to SIM"
+                } else {
+                    "Not on SMSIP — switched to SIM"
+                }
+            } else {
+                state.statusMessage
+            }
+            state.copy(
+                activePeerAvailability = availability,
+                composerChannel = nextChannel,
+                statusMessage = nextMessage
             )
         }
     }
@@ -374,6 +422,12 @@ class MessagesViewModel @Inject constructor(
     }
 
     fun selectComposerChannel(channel: CallChannel) {
+        if (channel == CallChannel.VOIP) {
+            val availability = _uiState.value.activePeerAvailability
+            if (availability == PeerAvailability.UNREGISTERED || availability == PeerAvailability.INACTIVE) {
+                return
+            }
+        }
         _uiState.update { it.copy(composerChannel = channel) }
     }
 
@@ -423,6 +477,12 @@ class MessagesViewModel @Inject constructor(
         _uiState.update { it.copy(pendingAttachment = null) }
 
         if (_uiState.value.composerChannel == CallChannel.VOIP) {
+            val availability = _uiState.value.activePeerAvailability
+            if (availability == PeerAvailability.UNREGISTERED || availability == PeerAvailability.INACTIVE) {
+                applyPeerAvailability(availability, notifyIfDisabled = true)
+                _uiState.update { it.copy(pendingAttachment = attachment) }
+                return
+            }
             if (!webRtcCoordinator.isSignalingOnline()) {
                 _uiState.update {
                     it.copy(
@@ -443,7 +503,7 @@ class MessagesViewModel @Inject constructor(
     private fun sendViaSmsip(peer: String, body: String, attachment: PendingMediaAttachment?) {
         viewModelScope.launch {
             val base64 = attachment?.let { MediaCompressionHelper.encodeFileToBase64(it.localUri) }
-            val status = webRtcCoordinator.sendVoipMessage(
+            val result = webRtcCoordinator.sendVoipMessage(
                 peerNumber = peer,
                 body = body,
                 mediaUri = attachment?.localUri,
@@ -451,13 +511,19 @@ class MessagesViewModel @Inject constructor(
                 mediaMimeType = attachment?.mimeType,
                 mediaSizeBytes = attachment?.sizeBytes ?: 0
             )
+            result.peerAvailability?.let { availability ->
+                if (availability == PeerAvailability.UNREGISTERED || availability == PeerAvailability.INACTIVE) {
+                    applyPeerAvailability(availability, notifyIfDisabled = true)
+                    return@launch
+                }
+            }
             _uiState.update {
                 it.copy(
-                    statusMessage = when (status) {
+                    statusMessage = when (result.status) {
                         WebRtcMessageStatus.QUEUED -> if (!webRtcCoordinator.isInternetAvailable()) {
                             "No internet — message queued"
                         } else {
-                            "SMSIP offline — message queued"
+                            "Recipient offline — message queued"
                         }
                         WebRtcMessageStatus.FAILED -> "Failed to send message"
                         else -> if (attachment != null) "Photo sent via SMSIP" else null

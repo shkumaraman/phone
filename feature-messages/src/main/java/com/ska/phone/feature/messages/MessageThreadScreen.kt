@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mms
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SimCard
@@ -84,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.telecom.MediaCompressionHelper
+import com.ska.phone.core.webrtc.network.PeerAvailability
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -268,6 +270,42 @@ fun MessageThreadScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
+                val smsipDisabled = state.activePeerAvailability == PeerAvailability.UNREGISTERED ||
+                    state.activePeerAvailability == PeerAvailability.INACTIVE
+                val statusHint = when (state.activePeerAvailability) {
+                    PeerAvailability.UNREGISTERED -> "Not on SMSIP · Using SIM"
+                    PeerAvailability.INACTIVE -> "Number inactive on SMSIP · Using SIM"
+                    PeerAvailability.OFFLINE -> if (state.composerChannel == CallChannel.VOIP) {
+                        "Recipient offline · Messages will queue"
+                    } else {
+                        null
+                    }
+                    else -> null
+                }
+                if (statusHint != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 4.dp)
+                            .testTag("smsip_status_hint"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = statusHint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(bottom = 6.dp)
@@ -300,10 +338,16 @@ fun MessageThreadScreen(
                         }
                     }
                     item(key = "composer_smsip") {
+                        val smsipLabel = when (state.activePeerAvailability) {
+                            PeerAvailability.UNREGISTERED -> "Not on SMSIP"
+                            PeerAvailability.INACTIVE -> "Inactive"
+                            else -> "SMSIP"
+                        }
                         FilterChip(
-                            selected = state.composerChannel == CallChannel.VOIP,
+                            selected = !smsipDisabled && state.composerChannel == CallChannel.VOIP,
+                            enabled = !smsipDisabled,
                             onClick = { onSelectChannel(CallChannel.VOIP) },
-                            label = { Text("SMSIP") },
+                            label = { Text(smsipLabel) },
                             leadingIcon = { Icon(Icons.AutoMirrored.Filled.Chat, null, Modifier.size(16.dp)) },
                             modifier = Modifier.testTag("composer_mode_voip")
                         )

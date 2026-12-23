@@ -3,6 +3,8 @@ package com.ska.phone.core.webrtc
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
+import com.ska.phone.core.webrtc.network.PeerAvailability
+import com.ska.phone.core.webrtc.network.RestSendOutcome
 import com.ska.phone.core.webrtc.network.SendMessageRestRequest
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
 import com.ska.phone.core.webrtc.network.SignalingEnvelope
@@ -54,6 +56,11 @@ data class VoipCallState(
     val statusNote: String? = null
 )
 
+data class VoipSendResult(
+    val status: WebRtcMessageStatus,
+    val peerAvailability: PeerAvailability? = null
+)
+
 @Singleton
 class WebRtcCoordinator @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -70,6 +77,9 @@ class WebRtcCoordinator @Inject constructor(
 
     private val _errorEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val errorEvents: SharedFlow<String> = _errorEvents.asSharedFlow()
+
+    private val _peerStatusEvents = MutableSharedFlow<Pair<String, PeerAvailability>>(extraBufferCapacity = 16)
+    val peerStatusEvents: SharedFlow<Pair<String, PeerAvailability>> = _peerStatusEvents.asSharedFlow()
 
     val localVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.localVideoTrack
     val remoteVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.remoteVideoTrack
@@ -99,8 +109,29 @@ class WebRtcCoordinator @Inject constructor(
     fun reconnect() {
         scope.launch {
             val prefs = preferencesDataStore.ensureProvisioned()
-            connectAndSync(prefs)
+            connectAndSync(prefs, replaceExisting = false)
         }
+    }
+
+    fun regenerateAndRegister() {
+        scope.launch {
+            signalingRepository.disconnectSocket()
+            preferencesDataStore.regenerateVirtualNumber()
+            val updatedPrefs = preferencesDataStore.ensureProvisioned()
+            connectAndSync(updatedPrefs, replaceExisting = true)
+        }
+    }
+
+    suspend fun checkPeerAvailability(peerNumber: String): PeerAvailability {
+        val cleaned = peerNumber.trim()
+        if (cleaned.isBlank() || !networkMonitor.checkCurrentlyOnline()) {
+            return PeerAvailability.UNKNOWN
+        }
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(cleaned)
+        return signalingRepository.checkPeerStatus(prefs.signalingRestUrl, normalizedPeer)
+            .map { it.toAvailability() }
+            .getOrDefault(PeerAvailability.UNKNOWN)
     }
 
     fun updateFcmToken(token: String) {
@@ -114,7 +145,8 @@ class WebRtcCoordinator @Inject constructor(
                     restBaseUrl = prefs.signalingRestUrl,
                     virtualNumber = prefs.virtualNumber,
                     deviceId = prefs.deviceId,
-                    fcmToken = cleaned
+                    fcmToken = cleaned,
+                    replaceExisting = false
                 )
             }
         }
@@ -165,17 +197,25 @@ class WebRtcCoordinator @Inject constructor(
         }
     }
 
-    private suspend fun connectAndSync(prefs: AppPreferencesState) {
+    private suspend fun connectAndSync(prefs: AppPreferencesState, replaceExisting: Boolean = false) {
         if (!networkMonitor.checkCurrentlyOnline()) return
-        signalingRepository.connectSocket(prefs.signalingWsUrl, prefs.virtualNumber)
+        var activeNumber = prefs.virtualNumber
         signalingRepository.registerNumber(
             restBaseUrl = prefs.signalingRestUrl,
-            virtualNumber = prefs.virtualNumber,
+            virtualNumber = activeNumber,
             deviceId = prefs.deviceId,
-            fcmToken = prefs.fcmToken.ifBlank { null }
-        )
+            fcmToken = prefs.fcmToken.ifBlank { null },
+            replaceExisting = replaceExisting
+        ).onSuccess { response ->
+            val serverNumber = response.virtualNumber.trim()
+            if (response.restored && serverNumber.isNotBlank() && serverNumber != activeNumber) {
+                preferencesDataStore.setVirtualNumber(serverNumber)
+                activeNumber = IndianVirtualNumberGenerator.normalizeToE164(serverNumber)
+            }
+        }
+        signalingRepository.connectSocket(prefs.signalingWsUrl, activeNumber)
         refreshIceServers(prefs.signalingRestUrl)
-        syncPendingMessages(prefs)
+        syncPendingMessages(prefs.copy(virtualNumber = activeNumber))
     }
 
     private suspend fun refreshIceServers(restUrl: String) {
@@ -358,10 +398,10 @@ class WebRtcCoordinator @Inject constructor(
         mediaBase64: String? = null,
         mediaMimeType: String? = null,
         mediaSizeBytes: Int = 0
-    ): WebRtcMessageStatus {
+    ): VoipSendResult {
         val trimmed = body.trim()
         val hasMedia = !mediaUri.isNullOrBlank()
-        if (trimmed.isEmpty() && !hasMedia) return WebRtcMessageStatus.FAILED
+        if (trimmed.isEmpty() && !hasMedia) return VoipSendResult(WebRtcMessageStatus.FAILED)
         val prefs = preferencesDataStore.ensureProvisioned()
         val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
         val messageId = UUID.randomUUID().toString()
@@ -386,7 +426,7 @@ class WebRtcCoordinator @Inject constructor(
             val sentOverDataChannel = webRtcEngine.sendDataChannelMessage(trimmed)
             if (sentOverDataChannel) {
                 localDataRepository.updateWebRtcMessageStatus(messageId, WebRtcMessageStatus.SENT)
-                return WebRtcMessageStatus.SENT
+                return VoipSendResult(WebRtcMessageStatus.SENT, PeerAvailability.ONLINE)
             }
         }
 
@@ -409,10 +449,10 @@ class WebRtcCoordinator @Inject constructor(
 
         if (sentOverSocket) {
             localDataRepository.updateWebRtcMessageStatus(messageId, WebRtcMessageStatus.SENT)
-            return WebRtcMessageStatus.SENT
+            return VoipSendResult(WebRtcMessageStatus.SENT)
         }
 
-        val restSent = signalingRepository.sendRestMessage(
+        val restOutcome = signalingRepository.sendRestMessage(
             prefs.signalingRestUrl,
             SendMessageRestRequest(
                 id = messageId,
@@ -423,11 +463,23 @@ class WebRtcCoordinator @Inject constructor(
                 mediaBase64 = mediaBase64,
                 mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null
             )
-        ).isSuccess
+        )
 
-        val finalStatus = if (restSent) WebRtcMessageStatus.SENT else WebRtcMessageStatus.QUEUED
-        localDataRepository.updateWebRtcMessageStatus(messageId, finalStatus)
-        return finalStatus
+        val result = when (restOutcome) {
+            RestSendOutcome.DELIVERED -> VoipSendResult(WebRtcMessageStatus.SENT, PeerAvailability.ONLINE)
+            RestSendOutcome.QUEUED -> VoipSendResult(WebRtcMessageStatus.QUEUED, PeerAvailability.OFFLINE)
+            RestSendOutcome.UNREGISTERED -> {
+                _peerStatusEvents.tryEmit(normalizedPeer to PeerAvailability.UNREGISTERED)
+                VoipSendResult(WebRtcMessageStatus.FAILED, PeerAvailability.UNREGISTERED)
+            }
+            RestSendOutcome.INACTIVE -> {
+                _peerStatusEvents.tryEmit(normalizedPeer to PeerAvailability.INACTIVE)
+                VoipSendResult(WebRtcMessageStatus.FAILED, PeerAvailability.INACTIVE)
+            }
+            RestSendOutcome.NETWORK_ERROR -> VoipSendResult(WebRtcMessageStatus.QUEUED, PeerAvailability.UNKNOWN)
+        }
+        localDataRepository.updateWebRtcMessageStatus(messageId, result.status)
+        return result
     }
 
     suspend fun queueVoipMessage(
@@ -553,6 +605,23 @@ class WebRtcCoordinator @Inject constructor(
                                 envelope.id,
                                 WebRtcMessageStatus.DELIVERED
                             )
+                        }
+                    }
+                    "delivery_error" -> {
+                        if (envelope.id.isNotBlank()) {
+                            localDataRepository.updateWebRtcMessageStatus(
+                                envelope.id,
+                                WebRtcMessageStatus.FAILED
+                            )
+                        }
+                        val peerNumber = IndianVirtualNumberGenerator.normalizeToE164(envelope.from)
+                        val availability = if (envelope.body.equals("inactive", ignoreCase = true)) {
+                            PeerAvailability.INACTIVE
+                        } else {
+                            PeerAvailability.UNREGISTERED
+                        }
+                        if (peerNumber.isNotBlank()) {
+                            _peerStatusEvents.tryEmit(peerNumber to availability)
                         }
                     }
                 }

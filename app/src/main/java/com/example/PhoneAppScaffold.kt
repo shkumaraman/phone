@@ -7,16 +7,27 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.automirrored.outlined.Message
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.People
@@ -24,6 +35,7 @@ import androidx.compose.material.icons.outlined.Dialpad
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -31,6 +43,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -144,10 +157,17 @@ fun PhoneAppScaffold(
     var showHelpFeedbackSheet by remember { mutableStateOf(false) }
     var pendingVideoCallNumber by remember { mutableStateOf<String?>(null) }
     var pendingVideoToggleInCall by remember { mutableStateOf(false) }
+    var isCallMinimized by remember { mutableStateOf(false) }
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         )
+    }
+
+    LaunchedEffect(activeCall.phase) {
+        if (activeCall.phase == CallPhase.IDLE || activeCall.phase == CallPhase.ENDED || activeCall.phase == CallPhase.RINGING_INCOMING) {
+            isCallMinimized = false
+        }
     }
 
     val permissionsLauncher = rememberLauncherForActivityResult(
@@ -382,6 +402,8 @@ fun PhoneAppScaffold(
                                     navController.navigate(RouteCreateEditContact)
                                 },
                                 onSaveNote = dialerViewModel::saveCallNote,
+                                onSaveCallerFeedback = dialerViewModel::saveCallerFeedback,
+                                onClearCallerFeedback = dialerViewModel::clearCallerFeedback,
                                 onToggleBlock = dialerViewModel::toggleBlock,
                                 onDeleteEntry = dialerViewModel::deleteCallEntry,
                                 onRequestPermissions = { permissionsLauncher.launch(dialerViewModel.requiredPermissions()) },
@@ -705,27 +727,70 @@ fun PhoneAppScaffold(
         )
     }
 
+    val hasActiveCall = activeCall.phase != CallPhase.IDLE && activeCall.phase != CallPhase.ENDED
+    val enrichedActiveCall = remember(activeCall, dialerState.contacts, dialerState.callerTags) {
+        val matched = dialerState.contacts.findByPhoneNumber(activeCall.remoteNumber)
+        val tagBadge = dialerState.callerTags[normalizePhoneNumber(activeCall.remoteNumber)]?.displayBadge()
+        val resolvedName = if (matched != null && (activeCall.remoteName.isBlank() || activeCall.remoteName == activeCall.remoteNumber)) {
+            matched.displayName
+        } else {
+            activeCall.remoteName
+        }
+        activeCall.copy(
+            remoteName = resolvedName,
+            remotePhotoUri = activeCall.remotePhotoUri ?: matched?.photoUri,
+            remoteLabel = activeCall.remoteLabel ?: tagBadge
+        )
+    }
+
     AnimatedVisibility(
-        visible = activeCall.phase != CallPhase.IDLE && activeCall.phase != CallPhase.ENDED,
+        visible = hasActiveCall && isCallMinimized,
         enter = fadeIn(),
         exit = fadeOut()
     ) {
-        val enrichedActiveCall = remember(activeCall, dialerState.contacts) {
-            val matched = dialerState.contacts.findByPhoneNumber(activeCall.remoteNumber)
-            if (matched == null) {
-                activeCall
-            } else {
-                val resolvedName = if (activeCall.remoteName.isBlank() || activeCall.remoteName == activeCall.remoteNumber) {
-                    matched.displayName
-                } else {
-                    activeCall.remoteName
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+        ) {
+            Surface(
+                onClick = { isCallMinimized = false },
+                color = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                shape = RoundedCornerShape(50),
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("return_to_call_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Call,
+                        contentDescription = "Return to call",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Tap to return to call · ${enrichedActiveCall.remoteName.ifBlank { enrichedActiveCall.remoteNumber }}",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1
+                    )
                 }
-                activeCall.copy(
-                    remoteName = resolvedName,
-                    remotePhotoUri = activeCall.remotePhotoUri ?: matched.photoUri
-                )
             }
         }
+    }
+
+    AnimatedVisibility(
+        visible = hasActiveCall && !isCallMinimized,
+        enter = fadeIn(),
+        exit = fadeOut()
+    ) {
         ActiveCallOverlay(
             callState = enrichedActiveCall,
             localVideoTrack = localVideoTrack,
@@ -738,6 +803,22 @@ fun PhoneAppScaffold(
             },
             onAnswer = callViewModel::answer,
             onDeclineOrEnd = callViewModel::declineOrEnd,
+            onDeclineWithMessage = { reply ->
+                val targetNumber = enrichedActiveCall.remoteNumber
+                val isVoipCall = enrichedActiveCall.channel == CallChannel.VOIP
+                callViewModel.declineWithMessage(reply)
+                if (isVoipCall && targetNumber.isNotBlank()) {
+                    messagesViewModel.openThread(targetNumber, CallChannel.VOIP)
+                    navController.navigate(RouteMessageThread) { launchSingleTop = true }
+                    toastMessage("Reply ready to send")
+                } else {
+                    toastMessage("Declined with message")
+                }
+            },
+            onAddCall = {
+                isCallMinimized = true
+                navController.navigate(RouteKeypad) { launchSingleTop = true }
+            },
             onToggleMute = callViewModel::toggleMute,
             onToggleSpeaker = callViewModel::toggleSpeaker,
             onToggleHold = callViewModel::toggleHold,

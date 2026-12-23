@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import com.ska.phone.core.webrtc.BlockedNumberDao
 import com.ska.phone.core.webrtc.CallNoteDao
+import com.ska.phone.core.webrtc.CallerFeedbackDao
 import com.ska.phone.core.webrtc.PhoneDatabase
 import com.ska.phone.core.webrtc.StreamWebRtcCallEngine
 import com.ska.phone.core.webrtc.VirtualCallRecordDao
@@ -61,11 +62,23 @@ object WebRtcProvidesModule {
                 db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN mediaSizeBytes INTEGER NOT NULL DEFAULT 0")
             }
         }
+        val migration2To3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS caller_feedback (" +
+                        "normalizedNumber TEXT NOT NULL PRIMARY KEY, " +
+                        "feedbackType TEXT NOT NULL, " +
+                        "category TEXT NOT NULL DEFAULT '', " +
+                        "label TEXT NOT NULL DEFAULT '', " +
+                        "updatedAtMillis INTEGER NOT NULL DEFAULT 0)"
+                )
+            }
+        }
         return Room.databaseBuilder(
             context,
             PhoneDatabase::class.java,
             "phone_local.db"
-        ).addMigrations(migration1To2)
+        ).addMigrations(migration1To2, migration2To3)
             .build()
     }
 
@@ -83,6 +96,9 @@ object WebRtcProvidesModule {
 
     @Provides
     fun provideBlockedNumberDao(db: PhoneDatabase): BlockedNumberDao = db.blockedNumberDao()
+
+    @Provides
+    fun provideCallerFeedbackDao(db: PhoneDatabase): CallerFeedbackDao = db.callerFeedbackDao()
 }
 
 @Module
