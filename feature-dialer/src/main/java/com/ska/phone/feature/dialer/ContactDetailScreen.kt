@@ -743,7 +743,11 @@ fun ContactDetailScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "No supported messaging or calling apps found",
+                        text = if (contact.isSaved) {
+                            "No connected apps for this contact"
+                        } else {
+                            "Save this contact to see connected apps"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp)

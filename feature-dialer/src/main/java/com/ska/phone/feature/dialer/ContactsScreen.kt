@@ -126,7 +126,20 @@ fun ContactsScreen(
     }
 
     val groupedContacts = remember(filtered) {
-        val favorites = filtered.filter { it.isFavorite }
+        val favorites = mutableListOf<DeviceContact>()
+        val seenFavIds = mutableSetOf<String>()
+        filtered
+            .filter { it.isFavorite }
+            .sortedByDescending { !it.photoUri.isNullOrBlank() }
+            .forEach { contact ->
+                val isDupId = !seenFavIds.add(contact.id)
+                val isDupNumber = contact.numbers.any { num ->
+                    favorites.any { existing ->
+                        existing.numbers.any { com.ska.phone.core.telecom.phoneNumbersMatch(it.number, num.number) }
+                    }
+                }
+                if (!isDupId && !isDupNumber) favorites.add(contact)
+            }
         val buckets = linkedMapOf<String, MutableList<DeviceContact>>()
         filtered.forEach { contact ->
             val firstChar = contact.displayName.trim().firstOrNull()
@@ -483,20 +496,6 @@ fun ContactsScreen(
                                             modifier = Modifier
                                                 .size(18.dp)
                                                 .padding(end = 4.dp)
-                                        )
-                                    }
-                                    if (contact.storageTarget !is ContactStorageTarget.DevicePhone) {
-                                        Icon(
-                                            imageVector = storageIcon(contact.storageTarget),
-                                            contentDescription = contact.storageTarget.displayName,
-                                            tint = if (contact.storageTarget is ContactStorageTarget.VoipVirtual) {
-                                                MaterialTheme.colorScheme.primary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                                            },
-                                            modifier = Modifier
-                                                .padding(start = 8.dp)
-                                                .size(16.dp)
                                         )
                                     }
                                 }

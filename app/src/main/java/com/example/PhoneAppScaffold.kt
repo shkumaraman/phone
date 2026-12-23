@@ -455,6 +455,7 @@ fun PhoneAppScaffold(
                                     navController.navigate(RouteContactDetail)
                                 },
                                 onToggleFavorite = dialerViewModel::toggleFavorite,
+                                onSetFavorite = dialerViewModel::setFavorite,
                                 onSaveNote = dialerViewModel::saveCallNote,
                                 onSaveCallerFeedback = dialerViewModel::saveCallerFeedback,
                                 onClearCallerFeedback = dialerViewModel::clearCallerFeedback,

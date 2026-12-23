@@ -36,75 +36,28 @@ data class ConnectedAppInfo(
 
 object ConnectedAppsHelper {
 
-    private data class KnownAppSpec(
-        val id: String,
-        val displayName: String,
-        val packageNames: List<String>,
-        val messageUriBuilder: ((String, String) -> Intent?)? = null,
-        val supportsDirectContactFallbackNote: String? = null
+    private val preferredPackageOrder = listOf(
+        "com.google.android.apps.tachyon",
+        "com.google.android.apps.meetings",
+        "com.whatsapp",
+        "com.whatsapp.w4b",
+        "org.telegram.messenger",
+        "org.telegram.messenger.web",
+        "com.aratai.chat",
+        "com.zoho.arattai",
+        "org.thoughtcrime.securesms"
     )
 
-    private val knownApps = listOf(
-        KnownAppSpec(
-            id = "meet",
-            displayName = "Meet",
-            packageNames = listOf("com.google.android.apps.tachyon", "com.google.android.apps.meetings"),
-            supportsDirectContactFallbackNote = "Opens Google Meet"
-        ),
-        KnownAppSpec(
-            id = "whatsapp",
-            displayName = "WhatsApp",
-            packageNames = listOf("com.whatsapp"),
-            messageUriBuilder = { digits, pkg ->
-                if (digits.isNotBlank()) {
-                    Intent(Intent.ACTION_VIEW, Uri.parse("https://api.whatsapp.com/send?phone=$digits")).apply {
-                        setPackage(pkg)
-                    }
-                } else null
-            }
-        ),
-        KnownAppSpec(
-            id = "whatsapp_business",
-            displayName = "WhatsApp Business",
-            packageNames = listOf("com.whatsapp.w4b"),
-            messageUriBuilder = { digits, pkg ->
-                if (digits.isNotBlank()) {
-                    Intent(Intent.ACTION_VIEW, Uri.parse("https://api.whatsapp.com/send?phone=$digits")).apply {
-                        setPackage(pkg)
-                    }
-                } else null
-            }
-        ),
-        KnownAppSpec(
-            id = "telegram",
-            displayName = "Telegram",
-            packageNames = listOf("org.telegram.messenger", "org.telegram.messenger.web"),
-            messageUriBuilder = { digits, pkg ->
-                if (digits.isNotBlank()) {
-                    Intent(Intent.ACTION_VIEW, Uri.parse("tg://resolve?phone=$digits")).apply {
-                        setPackage(pkg)
-                    }
-                } else null
-            }
-        ),
-        KnownAppSpec(
-            id = "arattai",
-            displayName = "Arattai",
-            packageNames = listOf("com.aratai.chat", "com.zoho.arattai"),
-            supportsDirectContactFallbackNote = "Direct contact call isn't exposed by Arattai"
-        ),
-        KnownAppSpec(
-            id = "signal",
-            displayName = "Signal",
-            packageNames = listOf("org.thoughtcrime.securesms"),
-            messageUriBuilder = { digits, pkg ->
-                if (digits.isNotBlank()) {
-                    Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:+$digits")).apply {
-                        setPackage(pkg)
-                    }
-                } else null
-            }
-        )
+    private val displayNameOverrides = mapOf(
+        "com.google.android.apps.tachyon" to "Meet",
+        "com.google.android.apps.meetings" to "Meet",
+        "com.whatsapp" to "WhatsApp",
+        "com.whatsapp.w4b" to "WhatsApp Business",
+        "org.telegram.messenger" to "Telegram",
+        "org.telegram.messenger.web" to "Telegram",
+        "com.aratai.chat" to "Arattai",
+        "com.zoho.arattai" to "Arattai",
+        "org.thoughtcrime.securesms" to "Signal"
     )
 
     suspend fun resolveConnectedApps(
@@ -113,154 +66,75 @@ object ConnectedAppsHelper {
         primaryNumber: String
     ): List<ConnectedAppInfo> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
-        val digitsOnly = primaryNumber.filter { it.isDigit() }
-        val internationalDigits = when {
-            digitsOnly.length == 10 -> "91$digitsOnly"
-            digitsOnly.startsWith("0") && digitsOnly.length == 11 -> "91${digitsOnly.drop(1)}"
-            else -> digitsOnly
-        }
-
-        // 1. Query exact ContactsContract.Data rows for saved device contacts
-        val mimeActionsByPkg = mutableMapOf<String, MutableList<ConnectedAppAction>>()
         val canReadContacts = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.READ_CONTACTS
         ) == PackageManager.PERMISSION_GRANTED
 
-        if (contact.isSaved && canReadContacts && contact.id.toLongOrNull() != null) {
-            runCatching {
-                context.contentResolver.query(
-                    ContactsContract.Data.CONTENT_URI,
-                    arrayOf(
-                        ContactsContract.Data._ID,
-                        ContactsContract.Data.MIMETYPE,
-                        ContactsContract.Data.DATA2,
-                        ContactsContract.Data.DATA3
-                    ),
-                    "${ContactsContract.Data.CONTACT_ID} = ?",
-                    arrayOf(contact.id),
-                    null
-                )?.use { cursor ->
-                    val idIdx = cursor.getColumnIndex(ContactsContract.Data._ID)
-                    val mimeIdx = cursor.getColumnIndex(ContactsContract.Data.MIMETYPE)
-                    while (cursor.moveToNext()) {
-                        val dataId = if (idIdx >= 0) cursor.getLong(idIdx) else continue
-                        val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx).orEmpty() else continue
-                        val mapped = mapMimeToAction(dataId, mime) ?: continue
-                        val (pkg, action) = mapped
-                        val list = mimeActionsByPkg.getOrPut(pkg) { mutableListOf() }
-                        if (list.none { it.type == action.type }) {
-                            list.add(action)
-                        }
+        // Only query real synced contact rows (just like Google Dialer/Contacts).
+        // Never assume a number is on WhatsApp, Meet, etc. just because the app is installed.
+        if (!contact.isSaved || !canReadContacts || contact.id.toLongOrNull() == null) {
+            return@withContext emptyList()
+        }
+
+        val mimeActionsByPkg = linkedMapOf<String, MutableList<ConnectedAppAction>>()
+        runCatching {
+            context.contentResolver.query(
+                ContactsContract.Data.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.Data._ID,
+                    ContactsContract.Data.MIMETYPE
+                ),
+                "${ContactsContract.Data.CONTACT_ID} = ?",
+                arrayOf(contact.id),
+                null
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(ContactsContract.Data._ID)
+                val mimeIdx = cursor.getColumnIndex(ContactsContract.Data.MIMETYPE)
+                while (cursor.moveToNext()) {
+                    val dataId = if (idIdx >= 0) cursor.getLong(idIdx) else continue
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx).orEmpty() else continue
+                    val mapped = mapMimeToAction(dataId, mime) ?: continue
+                    val (pkg, action) = mapped
+                    val list = mimeActionsByPkg.getOrPut(pkg) { mutableListOf() }
+                    if (list.none { it.type == action.type }) {
+                        list.add(action)
                     }
                 }
             }
+        }
+
+        if (mimeActionsByPkg.isEmpty()) {
+            return@withContext emptyList()
+        }
+
+        val orderedPackages = mimeActionsByPkg.keys.sortedBy { pkg ->
+            val idx = preferredPackageOrder.indexOf(pkg)
+            if (idx >= 0) idx else Int.MAX_VALUE
         }
 
         val results = mutableListOf<ConnectedAppInfo>()
-        val usedPackages = mutableSetOf<String>()
-
-        // 2. Build entries for known apps (always preserving order: Meet, WhatsApp, Telegram, Arattai, Signal)
-        knownApps.forEach { spec ->
-            val installedPkg = spec.packageNames.firstOrNull { isPackageInstalled(pm, it) } ?: return@forEach
-            usedPackages.add(installedPkg)
-
-            val icon = runCatching { pm.getApplicationIcon(installedPkg) }.getOrNull()
-            val label = runCatching {
-                pm.getApplicationLabel(pm.getApplicationInfo(installedPkg, 0)).toString()
-            }.getOrDefault(spec.displayName).ifBlank { spec.displayName }
-
-            val directActions = mimeActionsByPkg[installedPkg].orEmpty().toMutableList()
-            val finalActions = mutableListOf<ConnectedAppAction>()
-
-            // Message action
-            val existingMsg = directActions.firstOrNull { it.type == ConnectedAppActionType.MESSAGE }
-            if (existingMsg != null) {
-                finalActions.add(existingMsg)
-            } else {
-                val built = spec.messageUriBuilder?.invoke(internationalDigits, installedPkg)
-                if (built != null && canResolve(pm, built)) {
-                    finalActions.add(ConnectedAppAction(ConnectedAppActionType.MESSAGE, "Message", built))
-                }
-            }
-
-            // Voice action
-            directActions.firstOrNull { it.type == ConnectedAppActionType.VOICE }?.let { finalActions.add(it) }
-
-            // Video action
-            directActions.firstOrNull { it.type == ConnectedAppActionType.VIDEO }?.let { finalActions.add(it) }
-
-            // Launch fallback (essential for Arattai, Meet, or contacts without synced MIME rows)
-            val launchIntent = pm.getLaunchIntentForPackage(installedPkg)?.apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (launchIntent != null) {
-                if (finalActions.isEmpty()) {
-                    // For apps like Arattai & Meet that don't expose direct MIME call intents
-                    finalActions.add(
-                        ConnectedAppAction(
-                            type = ConnectedAppActionType.MESSAGE,
-                            label = "Open $label",
-                            intent = launchIntent
-                        )
-                    )
-                    if (internationalDigits.isNotBlank() && spec.id == "arattai") {
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, primaryNumber)
-                            setPackage(installedPkg)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        if (canResolve(pm, shareIntent)) {
-                            finalActions.add(
-                                ConnectedAppAction(
-                                    type = ConnectedAppActionType.OPEN,
-                                    label = "Share number",
-                                    intent = shareIntent
-                                )
-                            )
-                        }
-                    }
-                } else if (finalActions.none { it.type == ConnectedAppActionType.VOICE || it.type == ConnectedAppActionType.VIDEO }) {
-                    finalActions.add(
-                        ConnectedAppAction(
-                            type = ConnectedAppActionType.OPEN,
-                            label = "Open app",
-                            intent = launchIntent
-                        )
-                    )
-                }
-            }
-
-            if (finalActions.isNotEmpty()) {
-                results.add(
-                    ConnectedAppInfo(
-                        id = spec.id,
-                        packageName = installedPkg,
-                        appName = label,
-                        icon = icon,
-                        actions = finalActions.sortedBy { it.type.ordinal },
-                        note = if (directActions.isEmpty()) spec.supportsDirectContactFallbackNote else null
-                    )
-                )
-            }
-        }
-
-        // 3. Add any other installed third-party apps that registered contact MIME rows (e.g. Viber, Duo variants)
-        mimeActionsByPkg.forEach { (pkg, actions) ->
-            if (pkg in usedPackages || actions.isEmpty()) return@forEach
+        orderedPackages.forEach { pkg ->
+            val actions = mimeActionsByPkg[pkg].orEmpty()
+            if (actions.isEmpty()) return@forEach
             if (!isPackageInstalled(pm, pkg)) return@forEach
+
+            val resolvableActions = actions.filter { canResolve(pm, it.intent) }
+            if (resolvableActions.isEmpty()) return@forEach
+
             val icon = runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
+            val fallbackName = displayNameOverrides[pkg] ?: pkg
             val label = runCatching {
                 pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-            }.getOrDefault(pkg)
+            }.getOrDefault(fallbackName).ifBlank { fallbackName }
+
             results.add(
                 ConnectedAppInfo(
                     id = pkg,
                     packageName = pkg,
                     appName = label,
                     icon = icon,
-                    actions = actions.sortedBy { it.type.ordinal }
+                    actions = resolvableActions.sortedBy { it.type.ordinal }
                 )
             )
         }
@@ -296,7 +170,8 @@ object ConnectedAppsHelper {
             "vnd.android.cursor.item/vnd.org.telegram.messenger.android.call.video" ->
                 "org.telegram.messenger" to ConnectedAppAction(ConnectedAppActionType.VIDEO, "Video call", viewIntent)
 
-            "vnd.android.cursor.item/vnd.com.google.android.apps.tachyon.phone" ->
+            "vnd.android.cursor.item/vnd.com.google.android.apps.tachyon.phone",
+            "vnd.android.cursor.item/vnd.com.google.android.apps.tachyon.phone.video" ->
                 "com.google.android.apps.tachyon" to ConnectedAppAction(ConnectedAppActionType.VIDEO, "Video call", viewIntent)
             "vnd.android.cursor.item/vnd.com.google.android.apps.tachyon.phone.audio" ->
                 "com.google.android.apps.tachyon" to ConnectedAppAction(ConnectedAppActionType.VOICE, "Voice call", viewIntent)
@@ -309,6 +184,15 @@ object ConnectedAppsHelper {
             else -> {
                 val lower = mime.lowercase()
                 when {
+                    lower.contains("com.google.android.apps.meetings") -> {
+                        val type = if (lower.contains("audio") || lower.contains("voice")) {
+                            ConnectedAppActionType.VOICE
+                        } else {
+                            ConnectedAppActionType.VIDEO
+                        }
+                        val label = if (type == ConnectedAppActionType.VOICE) "Voice call" else "Video call"
+                        "com.google.android.apps.meetings" to ConnectedAppAction(type, label, viewIntent)
+                    }
                     lower.contains("aratai") || lower.contains("arattai") -> {
                         val pkg = if (lower.contains("com.zoho.arattai")) "com.zoho.arattai" else "com.aratai.chat"
                         val type = when {

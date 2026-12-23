@@ -408,6 +408,7 @@ internal fun AddFavouritePickerSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var searchQuery by remember { mutableStateOf("") }
+    var picked by remember { mutableStateOf(false) }
 
     val filtered = remember(candidates, searchQuery) {
         val q = searchQuery.trim()
@@ -486,7 +487,12 @@ internal fun AddFavouritePickerSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
-                                .clickable { onPickContact(contact) }
+                                .clickable(enabled = !picked) {
+                                    if (!picked) {
+                                        picked = true
+                                        onPickContact(contact)
+                                    }
+                                }
                                 .testTag("pick_favourite_${contact.id}"),
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
                             shape = RoundedCornerShape(16.dp)

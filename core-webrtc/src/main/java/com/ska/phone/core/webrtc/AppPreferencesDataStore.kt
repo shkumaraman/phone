@@ -249,15 +249,47 @@ class AppPreferencesDataStore @Inject constructor(
     }
 
     suspend fun setFavoriteNumber(normalizedNumber: String, favorite: Boolean) {
-        val cleaned = normalizedNumber.trim()
+        setFavoriteNumbers(listOf(normalizedNumber), favorite)
+    }
+
+    suspend fun setFavoriteNumbers(numbers: Collection<String>, favorite: Boolean) {
+        val cleaned = numbers.map { normalizePhoneKey(it) }.filter { it.isNotEmpty() }.distinct()
         if (cleaned.isEmpty()) return
         context.phoneDataStore.edit { prefs ->
-            val current = prefs[Keys.FAVORITE_NUMBERS] ?: emptySet()
-            prefs[Keys.FAVORITE_NUMBERS] = if (favorite) {
-                current + cleaned
+            var updated = (prefs[Keys.FAVORITE_NUMBERS] ?: emptySet()).toSet()
+            if (favorite) {
+                cleaned.forEach { num ->
+                    if (updated.none { favoriteNumbersMatch(it, num) }) {
+                        updated = updated + num
+                    }
+                }
             } else {
-                current.filterNot { it == cleaned }.toSet()
+                updated = updated.filterNot { existing ->
+                    cleaned.any { target -> favoriteNumbersMatch(existing, target) }
+                }.toSet()
             }
+            prefs[Keys.FAVORITE_NUMBERS] = updated
         }
+    }
+
+    private fun normalizePhoneKey(raw: String): String {
+        val trimmed = raw.trim()
+        val hasPlus = trimmed.startsWith("+")
+        val digits = trimmed.filter { it.isDigit() }
+        return if (hasPlus && digits.isNotEmpty()) "+$digits" else digits
+    }
+
+    private fun favoriteNumbersMatch(first: String, second: String): Boolean {
+        val a = normalizePhoneKey(first)
+        val b = normalizePhoneKey(second)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+        val aDigits = a.filter { it.isDigit() }
+        val bDigits = b.filter { it.isDigit() }
+        if (aDigits.length >= 7 && bDigits.length >= 7) {
+            val len = minOf(10, aDigits.length, bDigits.length)
+            return aDigits.endsWith(bDigits.takeLast(len)) || bDigits.endsWith(aDigits.takeLast(len))
+        }
+        return false
     }
 }

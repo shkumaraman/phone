@@ -239,7 +239,8 @@ class DialerViewModel @Inject constructor(
                         val favLocal = contact.numbers.any { num ->
                             favNumbers.any { fav -> phoneNumbersMatch(fav, num.number) }
                         }
-                        contact.copy(isFavorite = contact.isFavorite || favLocal)
+                        val isDeviceSaved = contact.isSaved && contact.storageTarget !is ContactStorageTarget.VoipVirtual
+                        contact.copy(isFavorite = if (isDeviceSaved) contact.isFavorite else favLocal)
                     }
                     .sortedBy { it.displayName.lowercase() }
 
@@ -432,24 +433,61 @@ class DialerViewModel @Inject constructor(
     }
 
     fun toggleFavorite(contact: DeviceContact) {
-        val nextFav = !contact.isFavorite
+        setFavorite(contact, !contact.isFavorite)
+    }
+
+    fun setFavorite(contact: DeviceContact, favorite: Boolean) {
+        val norms = contact.numbers
+            .map { normalizePhoneNumber(it.number) }
+            .filter { it.isNotBlank() }
+            .distinct()
         viewModelScope.launch {
-            contact.numbers.forEach { num ->
-                val norm = normalizePhoneNumber(num.number)
-                if (norm.isNotBlank()) {
-                    preferencesDataStore.setFavoriteNumber(norm, nextFav)
+            val isDeviceSaved = contact.isSaved && contact.storageTarget !is ContactStorageTarget.VoipVirtual
+            if (isDeviceSaved && contactsRepository.hasWriteContacts()) {
+                val targetIds = if (favorite) {
+                    setOf(contact.id)
+                } else {
+                    deviceContactsFlow.value
+                        .filter { existing ->
+                            existing.id == contact.id ||
+                                existing.numbers.any { num ->
+                                    norms.any { target -> phoneNumbersMatch(num.number, target) }
+                                }
+                        }
+                        .map { it.id }
+                        .toSet()
                 }
-            }
-            if (contact.isSaved && contact.storageTarget !is ContactStorageTarget.VoipVirtual) {
                 deviceContactsFlow.update { list ->
                     list.map { existing ->
-                        if (existing.id == contact.id) existing.copy(isFavorite = nextFav) else existing
+                        if (existing.id in targetIds) existing.copy(isFavorite = favorite) else existing
                     }
                 }
-                contactsRepository.setContactStarred(contact.id, nextFav)
+                // Clear any stale local copy for saved contacts so system STARRED is the single source of truth
+                if (norms.isNotEmpty()) {
+                    preferencesDataStore.setFavoriteNumbers(norms, false)
+                }
+                var synced = true
+                targetIds.forEach { cid ->
+                    if (!contactsRepository.setContactStarred(cid, favorite)) {
+                        synced = false
+                    }
+                }
+                if (!synced && !favorite) {
+                    deviceContactsFlow.value = contactsRepository.getDeviceContacts()
+                }
+            } else if (norms.isNotEmpty()) {
+                preferencesDataStore.setFavoriteNumbers(norms, favorite)
+            } else {
+                return@launch
             }
             _uiState.update {
-                it.copy(statusMessage = if (nextFav) "Added to Favorites" else "Removed from Favorites")
+                it.copy(
+                    statusMessage = if (favorite) {
+                        "${contact.displayName.ifBlank { "Contact" }} added to favourites"
+                    } else {
+                        "Removed from favourites"
+                    }
+                )
             }
         }
     }

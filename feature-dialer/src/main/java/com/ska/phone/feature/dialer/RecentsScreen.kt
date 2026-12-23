@@ -100,6 +100,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.CallDirection
 import com.ska.phone.core.telecom.CallLogEntry
+import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.telecom.DeviceContact
 import com.ska.phone.core.telecom.LabeledPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
@@ -133,6 +134,7 @@ fun RecentsScreen(
     onOpenContact: (CallLogEntry) -> Unit = {},
     onOpenFavoriteContact: (DeviceContact) -> Unit = {},
     onToggleFavorite: (DeviceContact) -> Unit = {},
+    onSetFavorite: (DeviceContact, Boolean) -> Unit = { contact, _ -> onToggleFavorite(contact) },
     onSaveNote: (String, String) -> Unit,
     onSaveCallerFeedback: (number: String, displayName: String, type: String, category: String, label: String, alsoBlock: Boolean) -> Unit,
     onClearCallerFeedback: (String) -> Unit,
@@ -163,28 +165,58 @@ fun RecentsScreen(
     var showAddFavouriteSheet by remember { mutableStateOf(false) }
 
     val favourites = remember(state.contacts, state.favoriteNumbers, state.callLog) {
-        val savedFavs = state.contacts.filter { it.isFavorite }
-        val unmatchedFavNumbers = state.favoriteNumbers.filter { favNum ->
-            favNum.isNotBlank() && savedFavs.none { contact ->
-                contact.numbers.any { phoneNumbersMatch(it.number, favNum) }
+        val result = mutableListOf<DeviceContact>()
+        val seenIds = mutableSetOf<String>()
+
+        fun alreadyContainsNumber(candidateNumber: String): Boolean {
+            return candidateNumber.isNotBlank() && result.any { existing ->
+                existing.numbers.any { phoneNumbersMatch(it.number, candidateNumber) }
             }
         }
-        val unsavedFavs = unmatchedFavNumbers.map { rawNum ->
-            val matchedLog = state.callLog.firstOrNull { phoneNumbersMatch(it.number, rawNum) }
-            val resolvedName = matchedLog?.name?.takeIf { it.isNotBlank() } ?: rawNum
-            DeviceContact(
-                id = "fav_unsaved:${normalizePhoneNumber(rawNum)}",
-                rawContactId = null,
-                firstName = "",
-                lastName = "",
-                displayName = resolvedName,
-                numbers = listOf(LabeledPhoneNumber(number = rawNum, label = "Mobile")),
-                photoUri = matchedLog?.photoUri,
-                isFavorite = true,
-                isSaved = false
-            )
+
+        // Prefer saved contacts with photos first so duplicates collapse cleanly to 1 entry
+        val savedFavs = state.contacts
+            .filter { it.isFavorite }
+            .sortedByDescending { !it.photoUri.isNullOrBlank() }
+
+        savedFavs.forEach { contact ->
+            val isDuplicateId = !seenIds.add(contact.id)
+            val hasMatchingNumber = contact.numbers.any { alreadyContainsNumber(it.number) }
+            if (!isDuplicateId && !hasMatchingNumber) {
+                result.add(contact)
+            }
         }
-        savedFavs + unsavedFavs
+
+        state.favoriteNumbers.forEach { rawNum ->
+            val cleaned = rawNum.trim()
+            if (cleaned.isBlank() || alreadyContainsNumber(cleaned)) return@forEach
+            // Skip numbers belonging to saved device contacts so system STARRED controls them cleanly
+            val matchesSavedDevice = state.contacts.any { c ->
+                c.isSaved &&
+                    c.storageTarget !is ContactStorageTarget.VoipVirtual &&
+                    c.numbers.any { phoneNumbersMatch(it.number, cleaned) }
+            }
+            if (matchesSavedDevice) return@forEach
+            val matchedLog = state.callLog.firstOrNull { phoneNumbersMatch(it.number, cleaned) }
+            val resolvedName = matchedLog?.name?.takeIf { it.isNotBlank() } ?: cleaned
+            val syntheticId = "fav_unsaved:${normalizePhoneNumber(cleaned)}"
+            if (seenIds.add(syntheticId)) {
+                result.add(
+                    DeviceContact(
+                        id = syntheticId,
+                        rawContactId = null,
+                        firstName = "",
+                        lastName = "",
+                        displayName = resolvedName,
+                        numbers = listOf(LabeledPhoneNumber(number = cleaned, label = "Mobile")),
+                        photoUri = matchedLog?.photoUri,
+                        isFavorite = true,
+                        isSaved = false
+                    )
+                )
+            }
+        }
+        result
     }
 
     val filtered = remember(state.callLog, state.recentsFilter, state.contactSearchQuery) {
@@ -287,10 +319,7 @@ fun RecentsScreen(
                     expanded = isFavouritesExpanded,
                     onToggleExpand = { isFavouritesExpanded = !isFavouritesExpanded },
                     onTapFavourite = { selectedFavourite = it },
-                    onRemoveFavourite = {
-                        onToggleFavorite(it)
-                        onMessageToast("Removed from favourites")
-                    },
+                    onRemoveFavourite = { onSetFavorite(it, false) },
                     onOpenContact = onOpenFavoriteContact,
                     onAddFavouriteClick = { showAddFavouriteSheet = true }
                 )
@@ -340,10 +369,7 @@ fun RecentsScreen(
                             expanded = isFavouritesExpanded,
                             onToggleExpand = { isFavouritesExpanded = !isFavouritesExpanded },
                             onTapFavourite = { selectedFavourite = it },
-                            onRemoveFavourite = {
-                                onToggleFavorite(it)
-                                onMessageToast("Removed from favourites")
-                            },
+                            onRemoveFavourite = { onSetFavorite(it, false) },
                             onOpenContact = onOpenFavoriteContact,
                             onAddFavouriteClick = { showAddFavouriteSheet = true }
                         )
@@ -586,15 +612,30 @@ fun RecentsScreen(
 
     if (showAddFavouriteSheet) {
         val candidates = remember(state.contacts) {
-            state.contacts.filter { !it.isFavorite && it.numbers.isNotEmpty() }
+            val result = mutableListOf<DeviceContact>()
+            val seenIds = mutableSetOf<String>()
+            state.contacts
+                .filter { !it.isFavorite && it.numbers.isNotEmpty() }
+                .sortedByDescending { !it.photoUri.isNullOrBlank() }
+                .forEach { contact ->
+                    val isDupId = !seenIds.add(contact.id)
+                    val isDupNumber = contact.numbers.any { num ->
+                        result.any { existing ->
+                            existing.numbers.any { phoneNumbersMatch(it.number, num.number) }
+                        }
+                    }
+                    if (!isDupId && !isDupNumber) {
+                        result.add(contact)
+                    }
+                }
+            result
         }
         AddFavouritePickerSheet(
             candidates = candidates,
             onDismiss = { showAddFavouriteSheet = false },
             onPickContact = { contact ->
                 showAddFavouriteSheet = false
-                onToggleFavorite(contact)
-                onMessageToast("${contact.displayName} added to favourites")
+                onSetFavorite(contact, true)
             }
         )
     }
