@@ -22,14 +22,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -37,11 +35,9 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
@@ -63,7 +59,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.CallChannel
@@ -76,14 +71,12 @@ fun MessagesInboxScreen(
     emptyIllustrationRes: Int,
     onSearchChange: (String) -> Unit,
     onOpenThread: (String, CallChannel?) -> Unit,
+    onStartChat: () -> Unit,
     onDeleteThread: (UnifiedThreadItem) -> Unit,
     onRequestPermissions: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var showNewChatDialog by remember { mutableStateOf(false) }
-    var newChatNumber by remember { mutableStateOf("") }
-    var newChatChannel by remember { mutableStateOf(CallChannel.SIM) }
     var deleteConfirmTarget by remember { mutableStateOf<UnifiedThreadItem?>(null) }
 
     val filtered = remember(state.threads, state.searchQuery) {
@@ -264,7 +257,7 @@ fun MessagesInboxScreen(
         }
 
         ExtendedFloatingActionButton(
-            onClick = { showNewChatDialog = true },
+            onClick = onStartChat,
             icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null) },
             text = { Text("Start chat") },
             containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -273,58 +266,6 @@ fun MessagesInboxScreen(
                 .align(Alignment.BottomEnd)
                 .padding(16.dp)
                 .testTag("start_chat_fab")
-        )
-    }
-
-    if (showNewChatDialog) {
-        AlertDialog(
-            onDismissRequest = { showNewChatDialog = false },
-            title = { Text("Start conversation") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedTextField(
-                        value = newChatNumber,
-                        onValueChange = { newChatNumber = it },
-                        label = { Text("Phone or Indian virtual number") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = newChatChannel == CallChannel.SIM,
-                            onClick = { newChatChannel = CallChannel.SIM },
-                            label = { Text("SMS") },
-                            leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) }
-                        )
-                        FilterChip(
-                            selected = newChatChannel == CallChannel.VOIP,
-                            onClick = { newChatChannel = CallChannel.VOIP },
-                            label = { Text("SMSIP") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Chat, null, Modifier.size(16.dp)) }
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (newChatNumber.isNotBlank()) {
-                            onOpenThread(newChatNumber.trim(), newChatChannel)
-                            newChatNumber = ""
-                            showNewChatDialog = false
-                        }
-                    },
-                    enabled = newChatNumber.isNotBlank()
-                ) {
-                    Text("Open")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showNewChatDialog = false }) {
-                    Text("Cancel")
-                }
-            }
         )
     }
 

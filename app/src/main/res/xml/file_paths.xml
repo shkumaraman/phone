@@ -9,4 +9,7 @@
     <files-path
         name="media_messages"
         path="media_messages/" />
+    <cache-path
+        name="shared_vcards"
+        path="shared_vcards/" />
 </paths>

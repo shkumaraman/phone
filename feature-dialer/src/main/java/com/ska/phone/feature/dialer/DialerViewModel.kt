@@ -1,5 +1,7 @@
 package com.ska.phone.feature.dialer
 
+import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ska.phone.core.telecom.CallChannel
@@ -11,21 +13,27 @@ import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.telecom.ContactsRepository
 import com.ska.phone.core.telecom.DeviceContact
 import com.ska.phone.core.telecom.LabeledPhoneNumber
+import com.ska.phone.core.telecom.ParsedVCardContact
 import com.ska.phone.core.telecom.RoleAndPermissionManager
 import com.ska.phone.core.telecom.SimManager
 import com.ska.phone.core.telecom.SimSlotInfo
+import com.ska.phone.core.telecom.VCardHelper
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.LocalDataRepository
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.nio.charset.StandardCharsets
 import javax.inject.Inject
 
 enum class RecentsFilter(val label: String) {
@@ -35,6 +43,12 @@ enum class RecentsFilter(val label: String) {
     INCOMING("Incoming"),
     BLOCKED("Blocked")
 }
+
+data class DuplicateContactGroup(
+    val normalizedNumber: String,
+    val displayNumber: String,
+    val contacts: List<DeviceContact>
+)
 
 data class DialerUiState(
     val dialNumber: String = "",
@@ -47,6 +61,10 @@ data class DialerUiState(
     val callNotes: Map<String, String> = emptyMap(),
     val blockedNumbers: Set<String> = emptySet(),
     val contacts: List<DeviceContact> = emptyList(),
+    val contactAccountFilter: ContactStorageTarget? = null,
+    val duplicateGroups: List<DuplicateContactGroup> = emptyList(),
+    val pendingImportContacts: List<ParsedVCardContact> = emptyList(),
+    val isOrganizingBusy: Boolean = false,
     val storageTargets: List<ContactStorageTarget> = listOf(ContactStorageTarget.DevicePhone, ContactStorageTarget.VoipVirtual),
     val contactSearchQuery: String = "",
     val hasReadContacts: Boolean = false,
@@ -65,6 +83,7 @@ data class DialerUiState(
 
 @HiltViewModel
 class DialerViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val simManager: SimManager,
     private val callLogRepository: CallLogRepository,
     private val contactsRepository: ContactsRepository,
@@ -162,6 +181,8 @@ class DialerViewModel @Inject constructor(
                     }
                     .sortedByDescending { it.timestampMillis }
 
+                val computedDuplicates = computeDuplicateGroups(mergedContacts)
+
                 _uiState.update { state ->
                     val resolvedSim = state.selectedSimId
                         ?: prefs.defaultCallSimId.takeIf { id -> state.simSlots.any { it.subscriptionId == id } }
@@ -174,6 +195,7 @@ class DialerViewModel @Inject constructor(
                         callNotes = noteMap,
                         blockedNumbers = blockedSet,
                         contacts = mergedContacts,
+                        duplicateGroups = computedDuplicates,
                         dialpadTonesEnabled = prefs.dialpadTonesEnabled,
                         callVibrationEnabled = prefs.callVibrationEnabled
                     )
@@ -343,6 +365,298 @@ class DialerViewModel @Inject constructor(
             _uiState.update { it.copy(statusMessage = if (ok) "Contact deleted" else "Could not delete contact") }
             onDone(ok)
         }
+    }
+
+    fun selectContactAccountFilter(target: ContactStorageTarget?) {
+        _uiState.update { it.copy(contactAccountFilter = target) }
+    }
+
+    fun prepareVCardImport(uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isOrganizingBusy = true) }
+            val parsed = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        VCardHelper.parseVCardStream(stream)
+                    }.orEmpty()
+                }.getOrDefault(emptyList())
+            }
+            _uiState.update {
+                it.copy(
+                    isOrganizingBusy = false,
+                    pendingImportContacts = parsed,
+                    statusMessage = if (parsed.isEmpty()) "No valid contacts found in selected .vcf file" else null
+                )
+            }
+        }
+    }
+
+    fun dismissPendingImport() {
+        _uiState.update { it.copy(pendingImportContacts = emptyList()) }
+    }
+
+    fun confirmImportContacts(target: ContactStorageTarget) {
+        val toImport = _uiState.value.pendingImportContacts
+        if (toImport.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isOrganizingBusy = true, pendingImportContacts = emptyList()) }
+            var savedCount = 0
+            toImport.forEach { parsed ->
+                val primary = parsed.numbers.firstOrNull() ?: return@forEach
+                val secondary = parsed.numbers.getOrNull(1)
+                if (target is ContactStorageTarget.VoipVirtual) {
+                    localDataRepository.saveVirtualContact(
+                        id = null,
+                        firstName = parsed.firstName,
+                        lastName = parsed.lastName,
+                        phoneNumber = primary.number,
+                        email = parsed.email,
+                        note = parsed.note
+                    )
+                    savedCount++
+                } else {
+                    val res = contactsRepository.saveDeviceContact(
+                        ContactSaveRequest(
+                            firstName = parsed.firstName,
+                            lastName = parsed.lastName,
+                            primaryNumber = primary.number,
+                            primaryLabel = primary.label,
+                            secondaryNumber = secondary?.number.orEmpty(),
+                            secondaryLabel = secondary?.label ?: "Home",
+                            email = parsed.email,
+                            note = parsed.note,
+                            target = target
+                        )
+                    )
+                    if (res.isSuccess) savedCount++
+                }
+            }
+            refreshAll()
+            _uiState.update {
+                it.copy(
+                    isOrganizingBusy = false,
+                    statusMessage = "Imported $savedCount contact${if (savedCount == 1) "" else "s"} to ${target.displayName}"
+                )
+            }
+        }
+    }
+
+    fun exportContactsToVCard(uri: Uri) {
+        val filter = _uiState.value.contactAccountFilter
+        val list = if (filter == null) {
+            _uiState.value.contacts
+        } else {
+            _uiState.value.contacts.filter { it.storageTarget.displayName == filter.displayName }
+        }
+        if (list.isEmpty()) {
+            _uiState.update { it.copy(statusMessage = "No contacts to export") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isOrganizingBusy = true) }
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val payload = VCardHelper.buildVCardList(list)
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(payload.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                    true
+                }.getOrDefault(false)
+            }
+            _uiState.update {
+                it.copy(
+                    isOrganizingBusy = false,
+                    statusMessage = if (ok) {
+                        "Exported ${list.size} contact${if (list.size == 1) "" else "s"} as .vcf"
+                    } else {
+                        "Unable to export contacts"
+                    }
+                )
+            }
+        }
+    }
+
+    fun copyOrMoveSingleContact(
+        contact: DeviceContact,
+        destination: ContactStorageTarget,
+        move: Boolean,
+        onDone: (Boolean) -> Unit
+    ) {
+        if (contact.storageTarget.displayName == destination.displayName) {
+            _uiState.update { it.copy(statusMessage = "Contact is already in ${destination.displayName}") }
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isOrganizingBusy = true) }
+            val ok = copyContactToTarget(contact, destination)
+            if (ok && move) {
+                if (contact.storageTarget is ContactStorageTarget.VoipVirtual) {
+                    localDataRepository.deleteVirtualContact(contact.id)
+                } else {
+                    contactsRepository.deleteDeviceContact(contact.id)
+                }
+            }
+            refreshAll()
+            val verb = if (move) "Moved" else "Copied"
+            _uiState.update {
+                it.copy(
+                    isOrganizingBusy = false,
+                    statusMessage = if (ok) "$verb to ${destination.displayName}" else "Unable to ${verb.lowercase()} contact"
+                )
+            }
+            onDone(ok)
+        }
+    }
+
+    fun copyOrMoveBulkContacts(
+        source: ContactStorageTarget?,
+        destination: ContactStorageTarget,
+        move: Boolean
+    ) {
+        val candidates = _uiState.value.contacts.filter { contact ->
+            val matchesSource = source == null || contact.storageTarget.displayName == source.displayName
+            matchesSource && contact.storageTarget.displayName != destination.displayName
+        }
+        if (candidates.isEmpty()) {
+            _uiState.update { it.copy(statusMessage = "No contacts available to transfer") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isOrganizingBusy = true) }
+            var successCount = 0
+            candidates.forEach { contact ->
+                val ok = copyContactToTarget(contact, destination)
+                if (ok) {
+                    successCount++
+                    if (move) {
+                        if (contact.storageTarget is ContactStorageTarget.VoipVirtual) {
+                            localDataRepository.deleteVirtualContact(contact.id)
+                        } else {
+                            contactsRepository.deleteDeviceContact(contact.id)
+                        }
+                    }
+                }
+            }
+            refreshAll()
+            val verb = if (move) "Moved" else "Copied"
+            _uiState.update {
+                it.copy(
+                    isOrganizingBusy = false,
+                    statusMessage = "$verb $successCount contact${if (successCount == 1) "" else "s"} to ${destination.displayName}"
+                )
+            }
+        }
+    }
+
+    fun cleanDuplicateGroup(group: DuplicateContactGroup, keepContactId: String) {
+        val extras = group.contacts.filter { it.id != keepContactId }
+        if (extras.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isOrganizingBusy = true) }
+            var removed = 0
+            extras.forEach { extra ->
+                val ok = if (extra.storageTarget is ContactStorageTarget.VoipVirtual) {
+                    localDataRepository.deleteVirtualContact(extra.id)
+                    true
+                } else {
+                    contactsRepository.deleteDeviceContact(extra.id)
+                }
+                if (ok) removed++
+            }
+            refreshAll()
+            _uiState.update {
+                it.copy(
+                    isOrganizingBusy = false,
+                    statusMessage = "Removed $removed duplicate contact${if (removed == 1) "" else "s"}"
+                )
+            }
+        }
+    }
+
+    fun cleanAllDuplicates() {
+        val groups = _uiState.value.duplicateGroups
+        if (groups.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isOrganizingBusy = true) }
+            var removed = 0
+            groups.forEach { group ->
+                val keeper = group.contacts.firstOrNull() ?: return@forEach
+                group.contacts.filter { it.id != keeper.id }.forEach { extra ->
+                    val ok = if (extra.storageTarget is ContactStorageTarget.VoipVirtual) {
+                        localDataRepository.deleteVirtualContact(extra.id)
+                        true
+                    } else {
+                        contactsRepository.deleteDeviceContact(extra.id)
+                    }
+                    if (ok) removed++
+                }
+            }
+            refreshAll()
+            _uiState.update {
+                it.copy(
+                    isOrganizingBusy = false,
+                    statusMessage = "Cleaned $removed duplicate contact${if (removed == 1) "" else "s"}"
+                )
+            }
+        }
+    }
+
+    private suspend fun copyContactToTarget(contact: DeviceContact, destination: ContactStorageTarget): Boolean {
+        val primary = contact.numbers.firstOrNull() ?: return false
+        val secondary = contact.numbers.getOrNull(1)
+        return if (destination is ContactStorageTarget.VoipVirtual) {
+            localDataRepository.saveVirtualContact(
+                id = null,
+                firstName = contact.firstName.ifBlank { contact.displayName },
+                lastName = contact.lastName,
+                phoneNumber = primary.number,
+                email = contact.email,
+                note = contact.note
+            )
+            true
+        } else {
+            contactsRepository.saveDeviceContact(
+                ContactSaveRequest(
+                    firstName = contact.firstName.ifBlank { contact.displayName },
+                    lastName = contact.lastName,
+                    primaryNumber = primary.number,
+                    primaryLabel = primary.label,
+                    secondaryNumber = secondary?.number.orEmpty(),
+                    secondaryLabel = secondary?.label ?: "Home",
+                    email = contact.email,
+                    note = contact.note,
+                    target = destination
+                )
+            ).isSuccess
+        }
+    }
+
+    private fun computeDuplicateGroups(contacts: List<DeviceContact>): List<DuplicateContactGroup> {
+        val buckets = linkedMapOf<String, MutableList<DeviceContact>>()
+        val sampleDisplay = mutableMapOf<String, String>()
+        contacts.forEach { contact ->
+            val seenKeys = mutableSetOf<String>()
+            contact.numbers.forEach { num ->
+                val norm = normalizePhoneNumber(num.number)
+                val key = if (norm.length >= 10) norm.takeLast(10) else norm
+                if (key.length >= 5 && seenKeys.add(key)) {
+                    buckets.getOrPut(key) { mutableListOf() }.add(contact)
+                    sampleDisplay.putIfAbsent(key, num.number)
+                }
+            }
+        }
+        return buckets.entries
+            .filter { it.value.size > 1 }
+            .map { (key, list) ->
+                DuplicateContactGroup(
+                    normalizedNumber = key,
+                    displayNumber = sampleDisplay[key] ?: key,
+                    contacts = list.distinctBy { it.id }
+                )
+            }
+            .filter { it.contacts.size > 1 }
     }
 
     fun clearStatusMessage() {

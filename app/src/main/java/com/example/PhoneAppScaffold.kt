@@ -68,6 +68,7 @@ import com.ska.phone.feature.dialer.SimCallFallbackSheet
 import com.ska.phone.feature.messages.MessageThreadScreen
 import com.ska.phone.feature.messages.MessagesInboxScreen
 import com.ska.phone.feature.messages.MessagesViewModel
+import com.ska.phone.feature.messages.NewChatScreen
 import com.ska.phone.feature.settings.AdvancedSignalingScreen
 import com.ska.phone.feature.settings.BlockedNumbersScreen
 import com.ska.phone.feature.settings.CallingAccountsScreen
@@ -85,6 +86,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object RouteMessages
 @Serializable data object RouteContactDetail
 @Serializable data object RouteCreateEditContact
+@Serializable data object RouteNewChat
 @Serializable data object RouteMessageThread
 @Serializable data object RouteSettings
 @Serializable data object RouteCallingAccounts
@@ -400,6 +402,14 @@ fun PhoneAppScaffold(
                                 state = dialerState,
                                 emptyIllustrationRes = R.drawable.ic_empty_contacts,
                                 onSearchChange = dialerViewModel::updateContactSearch,
+                                onSelectAccountFilter = dialerViewModel::selectContactAccountFilter,
+                                onImportVCard = dialerViewModel::prepareVCardImport,
+                                onDismissImport = dialerViewModel::dismissPendingImport,
+                                onConfirmImport = dialerViewModel::confirmImportContacts,
+                                onExportVCard = dialerViewModel::exportContactsToVCard,
+                                onBulkCopyMove = dialerViewModel::copyOrMoveBulkContacts,
+                                onCleanDuplicateGroup = dialerViewModel::cleanDuplicateGroup,
+                                onCleanAllDuplicates = dialerViewModel::cleanAllDuplicates,
                                 onContactClick = { contact ->
                                     selectedContact = contact
                                     navController.navigate(RouteContactDetail)
@@ -434,6 +444,7 @@ fun PhoneAppScaffold(
                                     contact = current,
                                     isBlocked = isBlocked,
                                     selectedSimId = dialerState.selectedSimId,
+                                    storageTargets = dialerState.storageTargets,
                                     onBack = { navController.popBackStack() },
                                     onEdit = {
                                         editingContact = current
@@ -443,6 +454,13 @@ fun PhoneAppScaffold(
                                     onDelete = {
                                         dialerViewModel.deleteContact(current) {
                                             navController.popBackStack()
+                                        }
+                                    },
+                                    onCopyMove = { destination, move ->
+                                        dialerViewModel.copyOrMoveSingleContact(current, destination, move) { ok ->
+                                            if (ok && move) {
+                                                navController.popBackStack()
+                                            }
                                         }
                                     },
                                     onToggleBlock = {
@@ -456,7 +474,8 @@ fun PhoneAppScaffold(
                                     onMessage = { number ->
                                         messagesViewModel.openThread(number)
                                         navController.navigate(RouteMessageThread)
-                                    }
+                                    },
+                                    onMessageToast = toastMessage
                                 )
                             } else {
                                 LaunchedEffect(Unit) { navController.popBackStack() }
@@ -492,11 +511,28 @@ fun PhoneAppScaffold(
                                     messagesViewModel.openThread(address, channel)
                                     navController.navigate(RouteMessageThread)
                                 },
+                                onStartChat = {
+                                    messagesViewModel.refreshInbox()
+                                    navController.navigate(RouteNewChat)
+                                },
                                 onDeleteThread = messagesViewModel::deleteThread,
                                 onRequestPermissions = { permissionsLauncher.launch(dialerViewModel.requiredPermissions()) },
                                 onOpenSettings = {
                                     settingsViewModel.refreshSystemState()
                                     navController.navigate(RouteSettings)
+                                }
+                            )
+                        }
+
+                        composable<RouteNewChat> {
+                            NewChatScreen(
+                                contacts = messagesState.contacts,
+                                onBack = { navController.popBackStack() },
+                                onSelectRecipient = { number ->
+                                    messagesViewModel.openThread(number)
+                                    navController.navigate(RouteMessageThread) {
+                                        popUpTo(RouteNewChat) { inclusive = true }
+                                    }
                                 }
                             )
                         }

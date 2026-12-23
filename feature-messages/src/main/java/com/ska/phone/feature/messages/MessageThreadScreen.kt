@@ -266,16 +266,34 @@ fun MessageThreadScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(bottom = 6.dp)
                 ) {
-                    item {
-                        FilterChip(
-                            selected = state.composerChannel == CallChannel.SIM,
-                            onClick = { onSelectChannel(CallChannel.SIM) },
-                            label = { Text(if (hasAttachment) "MMS" else "SMS") },
-                            leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
-                            modifier = Modifier.testTag("composer_mode_sim")
-                        )
+                    if (state.simSlots.isEmpty()) {
+                        item(key = "composer_sim_default") {
+                            FilterChip(
+                                selected = state.composerChannel == CallChannel.SIM,
+                                onClick = { onSelectChannel(CallChannel.SIM) },
+                                label = { Text(if (hasAttachment) "MMS" else "SMS") },
+                                leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
+                                modifier = Modifier.testTag("composer_mode_sim")
+                            )
+                        }
+                    } else {
+                        items(state.simSlots, key = { "sim_${it.subscriptionId}" }) { slot ->
+                            val isSelected = state.composerChannel == CallChannel.SIM &&
+                                state.selectedSimId == slot.subscriptionId
+                            val label = if (hasAttachment) "${slot.shortLabel} MMS" else slot.shortLabel
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    onSelectChannel(CallChannel.SIM)
+                                    onSelectSim(slot.subscriptionId)
+                                },
+                                label = { Text(label) },
+                                leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
+                                modifier = Modifier.testTag("composer_mode_sim_${slot.slotIndex + 1}")
+                            )
+                        }
                     }
-                    item {
+                    item(key = "composer_smsip") {
                         FilterChip(
                             selected = state.composerChannel == CallChannel.VOIP,
                             onClick = { onSelectChannel(CallChannel.VOIP) },
@@ -283,15 +301,6 @@ fun MessageThreadScreen(
                             leadingIcon = { Icon(Icons.AutoMirrored.Filled.Chat, null, Modifier.size(16.dp)) },
                             modifier = Modifier.testTag("composer_mode_voip")
                         )
-                    }
-                    if (state.composerChannel == CallChannel.SIM && state.simSlots.size > 1) {
-                        items(state.simSlots, key = { it.subscriptionId }) { slot ->
-                            FilterChip(
-                                selected = state.selectedSimId == slot.subscriptionId,
-                                onClick = { onSelectSim(slot.subscriptionId) },
-                                label = { Text(slot.shortLabel) }
-                            )
-                        }
                     }
                 }
 

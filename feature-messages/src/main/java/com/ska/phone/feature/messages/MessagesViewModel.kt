@@ -6,7 +6,10 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ska.phone.core.telecom.CallChannel
+import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.telecom.ContactsRepository
+import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.LabeledPhoneNumber
 import com.ska.phone.core.telecom.MediaCompressionHelper
 import com.ska.phone.core.telecom.MmsStatusEventBus
 import com.ska.phone.core.telecom.SimManager
@@ -68,6 +71,7 @@ data class UnifiedMessageItem(
 
 data class MessagesUiState(
     val threads: List<UnifiedThreadItem> = emptyList(),
+    val contacts: List<DeviceContact> = emptyList(),
     val searchQuery: String = "",
     val activePeerAddress: String = "",
     val activePeerName: String = "",
@@ -102,6 +106,7 @@ class MessagesViewModel @Inject constructor(
 
     private val smsThreadsFlow = MutableStateFlow<List<UnifiedThreadItem>>(emptyList())
     private val smsThreadMessagesFlow = MutableStateFlow<List<UnifiedMessageItem>>(emptyList())
+    private val deviceContactsFlow = MutableStateFlow<List<DeviceContact>>(emptyList())
     private val contactNameMap = MutableStateFlow<Map<String, String>>(emptyMap())
     private val activePeerFlow = MutableStateFlow("")
 
@@ -183,8 +188,26 @@ class MessagesViewModel @Inject constructor(
                         }
                     }
 
-                Triple(mergedMap.values.toList(), status, allNames)
-            }.collect { (threads, status, allNames) ->
+                val mappedVirtualContacts = virtualContacts.map { entity ->
+                    DeviceContact(
+                        id = entity.id,
+                        rawContactId = null,
+                        firstName = entity.firstName,
+                        lastName = entity.lastName,
+                        displayName = entity.displayName,
+                        numbers = listOf(LabeledPhoneNumber(entity.phoneNumber, "SMSIP")),
+                        email = entity.email,
+                        note = entity.note,
+                        storageTarget = ContactStorageTarget.VoipVirtual
+                    )
+                }
+
+                val mergedContacts = (deviceContactsFlow.value + mappedVirtualContacts)
+                    .filter { it.numbers.isNotEmpty() }
+                    .sortedBy { it.displayName.lowercase() }
+
+                Quadruple(mergedMap.values.toList(), status, allNames, mergedContacts)
+            }.collect { (threads, status, allNames, mergedContacts) ->
                 _uiState.update { state ->
                     val updatedPeerName = if (state.activePeerAddress.isNotBlank()) {
                         resolveName(state.activePeerAddress, allNames)
@@ -193,6 +216,7 @@ class MessagesViewModel @Inject constructor(
                     }
                     state.copy(
                         threads = threads,
+                        contacts = mergedContacts,
                         signalingStatus = status,
                         activePeerName = updatedPeerName
                     )
@@ -238,6 +262,7 @@ class MessagesViewModel @Inject constructor(
             val hasSend = smsRepository.hasSendSms()
             val sims = simManager.getActiveSimSlots()
             val devContacts = contactsRepository.getDeviceContacts()
+            deviceContactsFlow.value = devContacts
             val nameMap = mutableMapOf<String, String>()
             devContacts.forEach { contact ->
                 contact.numbers.forEach { num ->
@@ -287,10 +312,17 @@ class MessagesViewModel @Inject constructor(
         val existingThread = _uiState.value.threads.firstOrNull {
             normalizePhoneNumber(it.peerAddress) == normalizePhoneNumber(cleaned)
         }
+        val matchedContact = _uiState.value.contacts.firstOrNull { contact ->
+            contact.numbers.any { num ->
+                val cn = normalizePhoneNumber(num.number)
+                val target = normalizePhoneNumber(cleaned)
+                cn == target || (target.length >= 7 && cn.endsWith(target.takeLast(10)))
+            }
+        }
         _uiState.update { state ->
             state.copy(
                 activePeerAddress = cleaned,
-                activePeerName = existingThread?.displayName ?: cleaned,
+                activePeerName = existingThread?.displayName ?: matchedContact?.displayName ?: cleaned,
                 composerChannel = preferredChannel ?: existingThread?.channel ?: state.composerChannel
             )
         }
@@ -582,4 +614,11 @@ class MessagesViewModel @Inject constructor(
             ?: names.entries.firstOrNull { norm.length >= 7 && it.key.endsWith(norm.takeLast(10)) }?.value
             ?: address
     }
+
+    private data class Quadruple<A, B, C, D>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D
+    )
 }

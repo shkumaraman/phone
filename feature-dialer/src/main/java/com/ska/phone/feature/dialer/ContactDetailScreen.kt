@@ -1,5 +1,6 @@
 package com.ska.phone.feature.dialer
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,16 +23,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.Notes
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,28 +54,41 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.VCardHelper
 
 @Composable
 fun ContactDetailScreen(
     contact: DeviceContact,
     isBlocked: Boolean,
     selectedSimId: Int?,
+    storageTargets: List<ContactStorageTarget>,
     onBack: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onCopyMove: (ContactStorageTarget, Boolean) -> Unit,
     onToggleBlock: () -> Unit,
     onSimCall: (String, Int?) -> Unit,
     onVoipCall: (String) -> Unit,
     onVideoCall: (String) -> Unit,
     onMessage: (String) -> Unit,
+    onMessageToast: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
+    val context = LocalContext.current
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showShareMenu by remember { mutableStateOf(false) }
+    var showCopyMoveDialog by remember { mutableStateOf(false) }
     val primaryNumber = contact.numbers.firstOrNull()?.number.orEmpty()
 
     Column(
@@ -89,6 +108,50 @@ fun ContactDetailScreen(
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
             Row {
+                Box {
+                    IconButton(
+                        onClick = { showShareMenu = true },
+                        modifier = Modifier.testTag("contact_detail_share")
+                    ) {
+                        Icon(Icons.Filled.Share, contentDescription = "Share contact")
+                    }
+                    DropdownMenu(
+                        expanded = showShareMenu,
+                        onDismissRequest = { showShareMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Share as vCard (.vcf)") },
+                            onClick = {
+                                showShareMenu = false
+                                val intent = VCardHelper.createShareVCardIntent(context, contact)
+                                if (intent != null) {
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(intent, "Share contact card"))
+                                    }.onFailure {
+                                        onMessageToast("No app available to share")
+                                    }
+                                } else {
+                                    onMessageToast("Unable to create vCard file")
+                                }
+                            },
+                            modifier = Modifier.testTag("share_contact_vcard")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Share as text") },
+                            onClick = {
+                                showShareMenu = false
+                                val text = VCardHelper.formatContactAsText(contact)
+                                val intent = VCardHelper.createShareTextIntent(contact.displayName, text)
+                                runCatching {
+                                    context.startActivity(Intent.createChooser(intent, "Share contact"))
+                                }.onFailure {
+                                    onMessageToast("No app available to share")
+                                }
+                            },
+                            modifier = Modifier.testTag("share_contact_text")
+                        )
+                    }
+                }
                 IconButton(onClick = onEdit, modifier = Modifier.testTag("contact_detail_edit")) {
                     Icon(Icons.Filled.Edit, contentDescription = "Edit contact")
                 }
@@ -102,7 +165,7 @@ fun ContactDetailScreen(
         }
 
         Spacer(modifier = Modifier.height(8.dp))
-        AvatarCircle(name = contact.displayName, size = 96.dp)
+        AvatarCircle(name = contact.displayName, size = 96.dp, photoUri = contact.photoUri)
         Spacer(modifier = Modifier.height(14.dp))
         Text(
             text = contact.displayName,
@@ -199,11 +262,18 @@ fun ContactDetailScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        IconButton(onClick = { onVideoCall(item.number) }) {
+                        IconButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(item.number))
+                                onMessageToast("Number copied")
+                            },
+                            modifier = Modifier.testTag("contact_copy_number_$index")
+                        ) {
                             Icon(
-                                imageVector = Icons.Filled.Videocam,
-                                contentDescription = "Video call",
-                                tint = MaterialTheme.colorScheme.primary
+                                imageVector = Icons.Filled.ContentCopy,
+                                contentDescription = "Copy number",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                         IconButton(onClick = { onVoipCall(item.number) }) {
@@ -279,6 +349,43 @@ fun ContactDetailScreen(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .clickable { showCopyMoveDialog = true }
+                .testTag("contact_detail_copy_move"),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(20.dp)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.DriveFileMove,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Copy or move to account",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Currently saved in ${contact.storageTarget.displayName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
                 .clickable(onClick = onToggleBlock),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             shape = RoundedCornerShape(20.dp)
@@ -302,6 +409,19 @@ fun ContactDetailScreen(
         }
 
         Spacer(modifier = Modifier.height(24.dp))
+    }
+
+    if (showCopyMoveDialog) {
+        SingleContactCopyMoveDialog(
+            contactName = contact.displayName,
+            currentTarget = contact.storageTarget,
+            storageTargets = storageTargets,
+            onConfirm = { destination, move ->
+                showCopyMoveDialog = false
+                onCopyMove(destination, move)
+            },
+            onDismiss = { showCopyMoveDialog = false }
+        )
     }
 
     if (showDeleteConfirm) {
