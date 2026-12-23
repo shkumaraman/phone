@@ -63,7 +63,13 @@ jobs:
         if: steps.check_release.outputs.ready == 'true'
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-        run: ./gradlew bundleRelease
+        run: |
+          if [ -f app/google-services.json ]; then
+            echo "app/google-services.json found"
+          else
+            echo "WARNING: app/google-services.json missing in repo"
+          fi
+          ./gradlew bundleRelease --no-configuration-cache
 
       - name: Upload Release AAB
         if: steps.check_release.outputs.ready == 'true'
