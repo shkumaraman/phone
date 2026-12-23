@@ -41,6 +41,7 @@ data class UnifiedCallState(
     val subscriptionId: Int? = null,
     val remoteNumber: String = "",
     val remoteName: String = "",
+    val remotePhotoUri: String? = null,
     val isMuted: Boolean = false,
     val isSpeaker: Boolean = false,
     val isOnHold: Boolean = false,
@@ -61,7 +62,8 @@ data class CallLogEntry(
     val timestampMillis: Long,
     val durationSeconds: Long,
     val simSubscriptionId: Int? = null,
-    val simLabel: String? = null
+    val simLabel: String? = null,
+    val photoUri: String? = null
 )
 
 sealed interface ContactStorageTarget {
@@ -181,3 +183,26 @@ fun normalizePhoneNumber(raw: String): String {
     val digits = trimmed.filter { it.isDigit() }
     return if (hasPlus && digits.isNotEmpty()) "+$digits" else digits
 }
+
+fun phoneNumbersMatch(first: String, second: String): Boolean {
+    val a = normalizePhoneNumber(first)
+    val b = normalizePhoneNumber(second)
+    if (a.isEmpty() || b.isEmpty()) return false
+    if (a == b) return true
+    val aDigits = a.filter { it.isDigit() }
+    val bDigits = b.filter { it.isDigit() }
+    if (aDigits.length >= 7 && bDigits.length >= 7) {
+        val len = minOf(10, aDigits.length, bDigits.length)
+        return aDigits.endsWith(bDigits.takeLast(len)) || bDigits.endsWith(aDigits.takeLast(len))
+    }
+    return false
+}
+
+fun List<DeviceContact>.findByPhoneNumber(number: String): DeviceContact? {
+    if (number.isBlank()) return null
+    val matches = filter { contact ->
+        contact.numbers.any { phoneNumbersMatch(it.number, number) }
+    }
+    return matches.firstOrNull { !it.photoUri.isNullOrBlank() } ?: matches.firstOrNull()
+}
+

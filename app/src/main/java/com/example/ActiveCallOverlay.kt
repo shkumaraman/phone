@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -60,8 +61,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -72,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.telecom.CallPhase
+import com.ska.phone.core.telecom.ContactPhotoCache
 import com.ska.phone.core.telecom.UnifiedCallState
 import kotlinx.coroutines.delay
 import org.webrtc.EglBase
@@ -99,8 +104,18 @@ fun ActiveCallOverlay(
     onSwap: () -> Unit,
     onDtmfDigit: (Char) -> Unit
 ) {
+    val context = LocalContext.current
     var showDtmfSheet by remember { mutableStateOf(false) }
     var elapsedSeconds by remember(callState.startedAtMillis, callState.phase) { mutableLongStateOf(0L) }
+    var remotePhotoBitmap by remember(callState.remotePhotoUri) {
+        mutableStateOf(callState.remotePhotoUri?.let { ContactPhotoCache.getCached(it) })
+    }
+    LaunchedEffect(callState.remotePhotoUri) {
+        val uri = callState.remotePhotoUri
+        if (!uri.isNullOrBlank() && remotePhotoBitmap == null) {
+            remotePhotoBitmap = ContactPhotoCache.load(context, uri)
+        }
+    }
 
     LaunchedEffect(callState.phase, callState.startedAtMillis) {
         if (callState.phase == CallPhase.ACTIVE && callState.startedAtMillis > 0L) {
@@ -229,13 +244,23 @@ fun ActiveCallOverlay(
                                 .background(Color.White.copy(alpha = 0.24f)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = callState.remoteName.ifBlank { callState.remoteNumber }
-                                    .trim().firstOrNull()?.uppercase() ?: "?",
-                                style = MaterialTheme.typography.displaySmall,
-                                color = Color.White,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            val loadedPhoto = remotePhotoBitmap
+                            if (loadedPhoto != null) {
+                                Image(
+                                    bitmap = loadedPhoto.asImageBitmap(),
+                                    contentDescription = callState.remoteName.ifBlank { callState.remoteNumber },
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Text(
+                                    text = callState.remoteName.ifBlank { callState.remoteNumber }
+                                        .trim().firstOrNull()?.uppercase() ?: "?",
+                                    style = MaterialTheme.typography.displaySmall,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }

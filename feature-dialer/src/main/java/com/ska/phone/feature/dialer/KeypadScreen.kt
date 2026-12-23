@@ -118,24 +118,29 @@ fun KeypadScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .widthIn(max = 560.dp)
-            .padding(horizontal = 16.dp),
+            .widthIn(max = 560.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        GoogleSearchTopBar(
-            query = state.contactSearchQuery,
-            onQueryChange = onSearchChange,
-            placeholder = "Search contacts",
-            onOpenSettings = onOpenSettings,
-            onClearCallHistory = onClearCallHistory,
-            onOpenHelpFeedback = onOpenHelpFeedback,
-            onVoiceUnavailable = onMessageToast
-        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+        ) {
+            GoogleSearchTopBar(
+                query = state.contactSearchQuery,
+                onQueryChange = onSearchChange,
+                placeholder = "Search contacts",
+                onOpenSettings = onOpenSettings,
+                onClearCallHistory = onClearCallHistory,
+                onOpenHelpFeedback = onOpenHelpFeedback,
+                onVoiceUnavailable = onMessageToast
+            )
+        }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 2.dp),
+                .padding(horizontal = 20.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -156,6 +161,7 @@ fun KeypadScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 4.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(state.simSlots, key = { it.subscriptionId }) { slot ->
@@ -185,7 +191,8 @@ fun KeypadScreen(
         Box(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
             contentAlignment = Alignment.BottomCenter
         ) {
             if (matches.isNotEmpty()) {
@@ -281,7 +288,7 @@ fun KeypadScreen(
                 .fillMaxWidth()
                 .padding(top = 4.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp, bottomStart = 24.dp, bottomEnd = 24.dp)
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
         ) {
             Column(
                 modifier = Modifier
@@ -431,7 +438,6 @@ fun KeypadScreen(
                 }
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
     }
 }
 
@@ -521,7 +527,7 @@ private fun DialMatchRow(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AvatarCircle(name = contact.displayName, size = 40.dp)
+            AvatarCircle(name = contact.displayName, size = 40.dp, photoUri = contact.photoUri)
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(

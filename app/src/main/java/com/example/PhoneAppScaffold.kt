@@ -55,6 +55,7 @@ import androidx.navigation.compose.rememberNavController
 import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.telecom.CallPhase
 import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.findByPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.feature.dialer.ClearCallHistoryDialog
 import com.ska.phone.feature.dialer.ContactDetailScreen
@@ -709,8 +710,24 @@ fun PhoneAppScaffold(
         enter = fadeIn(),
         exit = fadeOut()
     ) {
+        val enrichedActiveCall = remember(activeCall, dialerState.contacts) {
+            val matched = dialerState.contacts.findByPhoneNumber(activeCall.remoteNumber)
+            if (matched == null) {
+                activeCall
+            } else {
+                val resolvedName = if (activeCall.remoteName.isBlank() || activeCall.remoteName == activeCall.remoteNumber) {
+                    matched.displayName
+                } else {
+                    activeCall.remoteName
+                }
+                activeCall.copy(
+                    remoteName = resolvedName,
+                    remotePhotoUri = activeCall.remotePhotoUri ?: matched.photoUri
+                )
+            }
+        }
         ActiveCallOverlay(
-            callState = activeCall,
+            callState = enrichedActiveCall,
             localVideoTrack = localVideoTrack,
             remoteVideoTrack = remoteVideoTrack,
             eglBaseContext = callViewModel.getEglBaseContext(),

@@ -1,11 +1,14 @@
 package com.ska.phone.feature.dialer
 
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +53,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,11 +61,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.ska.phone.core.telecom.ContactPhotoCache
 import com.ska.phone.core.telecom.ContactSaveRequest
 import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.telecom.DeviceContact
@@ -104,7 +111,21 @@ fun CreateEditContactScreen(
     }
     var showTargetSheet by remember { mutableStateOf(false) }
     var pickedPhotoBytes by remember { mutableStateOf<ByteArray?>(null) }
-    var hasPhotoPicked by remember { mutableStateOf(false) }
+    var existingPhotoBitmap by remember(initialContact?.photoUri) {
+        mutableStateOf(initialContact?.photoUri?.let { ContactPhotoCache.getCached(it) })
+    }
+    LaunchedEffect(initialContact?.photoUri) {
+        val uri = initialContact?.photoUri
+        if (!uri.isNullOrBlank() && existingPhotoBitmap == null) {
+            existingPhotoBitmap = ContactPhotoCache.load(context, uri)
+        }
+    }
+    val pickedPhotoBitmap = remember(pickedPhotoBytes) {
+        pickedPhotoBytes?.let { bytes ->
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+        }
+    }
+    val previewBitmap = pickedPhotoBitmap ?: existingPhotoBitmap
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -115,7 +136,6 @@ fun CreateEditContactScreen(
             }.getOrNull()
             if (bytes != null) {
                 pickedPhotoBytes = bytes
-                hasPhotoPicked = true
             }
         }
     }
@@ -240,9 +260,7 @@ fun CreateEditContactScreen(
         ) {
             Box(
                 modifier = Modifier
-                    .size(88.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primaryContainer)
+                    .size(92.dp)
                     .clickable {
                         photoPickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -251,16 +269,55 @@ fun CreateEditContactScreen(
                     .testTag("pick_contact_photo_button"),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = if (hasPhotoPicked) Icons.Filled.Check else Icons.Filled.AddAPhoto,
-                    contentDescription = "Add contact photo",
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(32.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(88.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (previewBitmap != null) {
+                        Image(
+                            bitmap = previewBitmap.asImageBitmap(),
+                            contentDescription = "Contact photo preview",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.AddAPhoto,
+                            contentDescription = "Add contact photo",
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+                }
+                if (previewBitmap != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary)
+                            .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AddAPhoto,
+                            contentDescription = "Change contact photo",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = if (hasPhotoPicked) "Photo selected" else "Add picture",
+                text = when {
+                    pickedPhotoBitmap != null -> "Photo updated"
+                    existingPhotoBitmap != null -> "Change photo"
+                    else -> "Add picture"
+                },
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary
             )

@@ -16,7 +16,9 @@ import com.ska.phone.core.telecom.SimManager
 import com.ska.phone.core.telecom.SimSlotInfo
 import com.ska.phone.core.telecom.SmsEventBus
 import com.ska.phone.core.telecom.SmsRepository
+import com.ska.phone.core.telecom.findByPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
+import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.LocalDataRepository
 import com.ska.phone.core.webrtc.WebRtcCoordinator
@@ -54,7 +56,8 @@ data class UnifiedThreadItem(
     val timestampMillis: Long,
     val unreadCount: Int,
     val channel: CallChannel,
-    val simLabel: String? = null
+    val simLabel: String? = null,
+    val photoUri: String? = null
 )
 
 data class UnifiedMessageItem(
@@ -75,6 +78,7 @@ data class MessagesUiState(
     val searchQuery: String = "",
     val activePeerAddress: String = "",
     val activePeerName: String = "",
+    val activePeerPhotoUri: String? = null,
     val activeMessages: List<UnifiedMessageItem> = emptyList(),
     val simSlots: List<SimSlotInfo> = emptyList(),
     val selectedSimId: Int? = null,
@@ -107,7 +111,6 @@ class MessagesViewModel @Inject constructor(
     private val smsThreadsFlow = MutableStateFlow<List<UnifiedThreadItem>>(emptyList())
     private val smsThreadMessagesFlow = MutableStateFlow<List<UnifiedMessageItem>>(emptyList())
     private val deviceContactsFlow = MutableStateFlow<List<DeviceContact>>(emptyList())
-    private val contactNameMap = MutableStateFlow<Map<String, String>>(emptyMap())
     private val activePeerFlow = MutableStateFlow("")
 
     init {
@@ -150,44 +153,9 @@ class MessagesViewModel @Inject constructor(
                 smsThreadsFlow,
                 localDataRepository.allWebRtcMessages,
                 localDataRepository.virtualContacts,
-                contactNameMap,
+                deviceContactsFlow,
                 webRtcCoordinator.connectionStatus
-            ) { smsThreads, webrtcMessages, virtualContacts, devNames, status ->
-                val virtNameMap = virtualContacts.associate { normalizePhoneNumber(it.phoneNumber) to it.displayName }
-                val allNames = devNames + virtNameMap
-
-                val webrtcGroups = webrtcMessages.groupBy { normalizePhoneNumber(it.peerNumber) }
-                val webrtcThreads = webrtcGroups.map { (_, list) ->
-                    val latest = list.maxByOrNull { it.timestampMillis } ?: list.first()
-                    val display = resolveName(latest.peerNumber, allNames)
-                    val snippetText = when {
-                        !latest.mediaUri.isNullOrBlank() && latest.body.isNotBlank() -> "Photo · ${latest.body}"
-                        !latest.mediaUri.isNullOrBlank() -> "Photo"
-                        else -> latest.body
-                    }
-                    UnifiedThreadItem(
-                        peerAddress = latest.peerNumber,
-                        displayName = display,
-                        snippet = snippetText,
-                        timestampMillis = latest.timestampMillis,
-                        unreadCount = list.count { !it.isOutgoing && !it.isRead },
-                        channel = CallChannel.VOIP
-                    )
-                }
-
-                val mergedMap = linkedMapOf<String, UnifiedThreadItem>()
-                (smsThreads + webrtcThreads)
-                    .sortedByDescending { it.timestampMillis }
-                    .forEach { item ->
-                        val normKey = normalizePhoneNumber(item.peerAddress).ifBlank { item.peerAddress }
-                        val resolved = item.copy(displayName = resolveName(item.peerAddress, allNames))
-                        val existing = mergedMap[normKey]
-                        if (existing == null || resolved.timestampMillis > existing.timestampMillis) {
-                            val totalUnread = (existing?.unreadCount ?: 0) + resolved.unreadCount
-                            mergedMap[normKey] = resolved.copy(unreadCount = totalUnread)
-                        }
-                    }
-
+            ) { smsThreads, webrtcMessages, virtualContacts, devContacts, status ->
                 val mappedVirtualContacts = virtualContacts.map { entity ->
                     DeviceContact(
                         id = entity.id,
@@ -202,23 +170,69 @@ class MessagesViewModel @Inject constructor(
                     )
                 }
 
-                val mergedContacts = (deviceContactsFlow.value + mappedVirtualContacts)
-                    .filter { it.numbers.isNotEmpty() }
+                val allContacts = (devContacts + mappedVirtualContacts)
                     .sortedBy { it.displayName.lowercase() }
+                val callableContacts = allContacts.filter { it.numbers.isNotEmpty() }
 
-                Quadruple(mergedMap.values.toList(), status, allNames, mergedContacts)
-            }.collect { (threads, status, allNames, mergedContacts) ->
+                val webrtcGroups = webrtcMessages.groupBy { normalizePhoneNumber(it.peerNumber) }
+                val webrtcThreads = webrtcGroups.map { (_, list) ->
+                    val latest = list.maxByOrNull { it.timestampMillis } ?: list.first()
+                    val matched = allContacts.findByPhoneNumber(latest.peerNumber)
+                    val snippetText = when {
+                        !latest.mediaUri.isNullOrBlank() && latest.body.isNotBlank() -> "Photo · ${latest.body}"
+                        !latest.mediaUri.isNullOrBlank() -> "Photo"
+                        else -> latest.body
+                    }
+                    UnifiedThreadItem(
+                        peerAddress = latest.peerNumber,
+                        displayName = matched?.displayName ?: latest.peerNumber,
+                        snippet = snippetText,
+                        timestampMillis = latest.timestampMillis,
+                        unreadCount = list.count { !it.isOutgoing && !it.isRead },
+                        channel = CallChannel.VOIP,
+                        photoUri = matched?.photoUri
+                    )
+                }
+
+                val mergedMap = linkedMapOf<String, UnifiedThreadItem>()
+                (smsThreads + webrtcThreads)
+                    .sortedByDescending { it.timestampMillis }
+                    .forEach { item ->
+                        val normKey = normalizePhoneNumber(item.peerAddress).ifBlank { item.peerAddress }
+                        val matched = allContacts.findByPhoneNumber(item.peerAddress)
+                        val resolved = item.copy(
+                            displayName = matched?.displayName ?: item.peerAddress,
+                            photoUri = matched?.photoUri ?: item.photoUri
+                        )
+                        val existing = mergedMap[normKey]
+                        if (existing == null || resolved.timestampMillis > existing.timestampMillis) {
+                            val totalUnread = (existing?.unreadCount ?: 0) + resolved.unreadCount
+                            mergedMap[normKey] = resolved.copy(unreadCount = totalUnread)
+                        }
+                    }
+
+                Quadruple(mergedMap.values.toList(), status, allContacts, callableContacts)
+            }.collect { (threads, status, allContacts, callableContacts) ->
                 _uiState.update { state ->
-                    val updatedPeerName = if (state.activePeerAddress.isNotBlank()) {
-                        resolveName(state.activePeerAddress, allNames)
+                    val activeMatched = if (state.activePeerAddress.isNotBlank()) {
+                        allContacts.findByPhoneNumber(state.activePeerAddress)
                     } else {
-                        state.activePeerName
+                        null
                     }
                     state.copy(
                         threads = threads,
-                        contacts = mergedContacts,
+                        contacts = callableContacts,
                         signalingStatus = status,
-                        activePeerName = updatedPeerName
+                        activePeerName = if (state.activePeerAddress.isNotBlank()) {
+                            activeMatched?.displayName ?: state.activePeerAddress
+                        } else {
+                            ""
+                        },
+                        activePeerPhotoUri = if (state.activePeerAddress.isNotBlank()) {
+                            activeMatched?.photoUri
+                        } else {
+                            null
+                        }
                     )
                 }
             }
@@ -232,10 +246,8 @@ class MessagesViewModel @Inject constructor(
                 if (peer.isBlank()) {
                     emptyList()
                 } else {
-                    val norm = normalizePhoneNumber(peer)
                     val matchingVoip = allVoip.filter {
-                        val vn = normalizePhoneNumber(it.peerNumber)
-                        vn == norm || (norm.length >= 7 && vn.endsWith(norm.takeLast(10)))
+                        phoneNumbersMatch(it.peerNumber, peer)
                     }.map { entity ->
                         UnifiedMessageItem(
                             id = entity.id,
@@ -263,24 +275,19 @@ class MessagesViewModel @Inject constructor(
             val sims = simManager.getActiveSimSlots()
             val devContacts = contactsRepository.getDeviceContacts()
             deviceContactsFlow.value = devContacts
-            val nameMap = mutableMapOf<String, String>()
-            devContacts.forEach { contact ->
-                contact.numbers.forEach { num ->
-                    nameMap[normalizePhoneNumber(num.number)] = contact.displayName
-                }
-            }
-            contactNameMap.value = nameMap
 
             val summaries = smsRepository.getThreadSummaries()
             smsThreadsFlow.value = summaries.map { summary ->
+                val matched = devContacts.findByPhoneNumber(summary.address)
                 UnifiedThreadItem(
                     peerAddress = summary.address,
-                    displayName = resolveName(summary.address, nameMap),
+                    displayName = matched?.displayName ?: summary.address,
                     snippet = summary.snippet,
                     timestampMillis = summary.timestampMillis,
                     unreadCount = summary.unreadCount,
                     channel = CallChannel.SIM,
-                    simLabel = simManager.getSlotLabel(sims, summary.subscriptionId)
+                    simLabel = simManager.getSlotLabel(sims, summary.subscriptionId),
+                    photoUri = matched?.photoUri
                 )
             }
 
@@ -310,19 +317,14 @@ class MessagesViewModel @Inject constructor(
         if (cleaned.isBlank()) return
         activePeerFlow.value = cleaned
         val existingThread = _uiState.value.threads.firstOrNull {
-            normalizePhoneNumber(it.peerAddress) == normalizePhoneNumber(cleaned)
+            phoneNumbersMatch(it.peerAddress, cleaned)
         }
-        val matchedContact = _uiState.value.contacts.firstOrNull { contact ->
-            contact.numbers.any { num ->
-                val cn = normalizePhoneNumber(num.number)
-                val target = normalizePhoneNumber(cleaned)
-                cn == target || (target.length >= 7 && cn.endsWith(target.takeLast(10)))
-            }
-        }
+        val matchedContact = _uiState.value.contacts.findByPhoneNumber(cleaned)
         _uiState.update { state ->
             state.copy(
                 activePeerAddress = cleaned,
-                activePeerName = existingThread?.displayName ?: matchedContact?.displayName ?: cleaned,
+                activePeerName = matchedContact?.displayName ?: existingThread?.displayName ?: cleaned,
+                activePeerPhotoUri = matchedContact?.photoUri ?: existingThread?.photoUri,
                 composerChannel = preferredChannel ?: existingThread?.channel ?: state.composerChannel
             )
         }
@@ -340,6 +342,7 @@ class MessagesViewModel @Inject constructor(
             it.copy(
                 activePeerAddress = "",
                 activePeerName = "",
+                activePeerPhotoUri = null,
                 pendingAttachment = null,
                 pendingFallbackBody = null,
                 pendingFallbackAttachment = null,
@@ -596,7 +599,7 @@ class MessagesViewModel @Inject constructor(
                 smsRepository.deleteThread(thread.peerAddress)
                 localDataRepository.deleteWebRtcConversation(thread.peerAddress)
             }
-            if (normalizePhoneNumber(_uiState.value.activePeerAddress) == normalizePhoneNumber(thread.peerAddress)) {
+            if (phoneNumbersMatch(_uiState.value.activePeerAddress, thread.peerAddress)) {
                 closeThread()
             }
             refreshInbox()
@@ -606,13 +609,6 @@ class MessagesViewModel @Inject constructor(
 
     fun clearStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
-    }
-
-    private fun resolveName(address: String, names: Map<String, String>): String {
-        val norm = normalizePhoneNumber(address)
-        return names[norm]
-            ?: names.entries.firstOrNull { norm.length >= 7 && it.key.endsWith(norm.takeLast(10)) }?.value
-            ?: address
     }
 
     private data class Quadruple<A, B, C, D>(

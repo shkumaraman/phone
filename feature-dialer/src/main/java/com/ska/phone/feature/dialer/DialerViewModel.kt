@@ -8,6 +8,7 @@ import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.telecom.CallDirection
 import com.ska.phone.core.telecom.CallLogEntry
 import com.ska.phone.core.telecom.CallLogRepository
+import com.ska.phone.core.telecom.ContactPhotoCache
 import com.ska.phone.core.telecom.ContactSaveRequest
 import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.telecom.ContactsRepository
@@ -18,6 +19,7 @@ import com.ska.phone.core.telecom.RoleAndPermissionManager
 import com.ska.phone.core.telecom.SimManager
 import com.ska.phone.core.telecom.SimSlotInfo
 import com.ska.phone.core.telecom.VCardHelper
+import com.ska.phone.core.telecom.findByPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.LocalDataRepository
@@ -168,15 +170,11 @@ class DialerViewModel @Inject constructor(
                     .map { entry ->
                         val norm = normalizePhoneNumber(entry.number)
                         val isBlocked = blockedSet.contains(norm)
-                        val matchedContact = mergedContacts.firstOrNull { contact ->
-                            contact.numbers.any { num ->
-                                val cn = normalizePhoneNumber(num.number)
-                                cn == norm || (norm.length >= 7 && cn.endsWith(norm.takeLast(10)))
-                            }
-                        }
+                        val matchedContact = mergedContacts.findByPhoneNumber(entry.number)
                         entry.copy(
                             name = matchedContact?.displayName ?: entry.name.ifBlank { entry.number },
-                            direction = if (isBlocked) CallDirection.BLOCKED else entry.direction
+                            direction = if (isBlocked) CallDirection.BLOCKED else entry.direction,
+                            photoUri = matchedContact?.photoUri
                         )
                     }
                     .sortedByDescending { it.timestampMillis }
@@ -336,6 +334,9 @@ class DialerViewModel @Inject constructor(
             }
             val result = contactsRepository.saveDeviceContact(request)
             result.onSuccess {
+                if (request.photoBytes != null) {
+                    ContactPhotoCache.invalidate()
+                }
                 refreshAll()
                 val msg = when (val target = request.target) {
                     is ContactStorageTarget.DevicePhone -> "Saved to Phone"

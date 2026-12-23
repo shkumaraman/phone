@@ -397,7 +397,7 @@ private fun RecentCallCard(
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    AvatarCircle(name = entry.name, size = 44.dp)
+                    AvatarCircle(name = entry.name, size = 44.dp, photoUri = entry.photoUri)
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Row(

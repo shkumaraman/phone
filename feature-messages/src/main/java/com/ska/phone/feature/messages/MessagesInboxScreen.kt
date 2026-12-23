@@ -63,7 +63,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.CallChannel
-import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -305,14 +304,6 @@ private fun ThreadRowCard(
     onRequestDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-
-    val palette = listOf(
-        Color(0xFF006B5E) to Color(0xFF9EF2E4),
-        Color(0xFF2B5EA7) to Color(0xFFD3E3FD),
-        Color(0xFF5D4C86) to Color(0xFFE7DEFF),
-        Color(0xFF3E6373) to Color(0xFFC2E8FA)
-    )
-    val (fg, bg) = palette[abs(thread.displayName.hashCode()) % palette.size]
     val timeText = remember(thread.timestampMillis) {
         DateUtils.getRelativeTimeSpanString(
             thread.timestampMillis,
@@ -339,20 +330,11 @@ private fun ThreadRowCard(
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(bg),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = thread.displayName.trim().firstOrNull()?.uppercase() ?: "#",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = fg,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
+                RecipientAvatar(
+                    name = thread.displayName,
+                    photoUri = thread.photoUri,
+                    size = 46.dp
+                )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(

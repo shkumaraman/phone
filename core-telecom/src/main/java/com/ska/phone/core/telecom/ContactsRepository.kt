@@ -229,7 +229,8 @@ class ContactsRepository @Inject constructor(
                     ContactsContract.CommonDataKinds.Phone.NUMBER,
                     ContactsContract.CommonDataKinds.Phone.TYPE,
                     ContactsContract.CommonDataKinds.Phone.LABEL,
-                    ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI
+                    ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI,
+                    ContactsContract.CommonDataKinds.Phone.PHOTO_URI
                 ),
                 null,
                 null,
@@ -240,7 +241,8 @@ class ContactsRepository @Inject constructor(
                 val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
                 val typeIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.TYPE)
                 val labelIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.LABEL)
-                val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
+                val thumbIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
+                val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_URI)
 
                 while (cursor.moveToNext()) {
                     val cid = if (cidIdx >= 0) cursor.getString(cidIdx).orEmpty() else continue
@@ -248,7 +250,9 @@ class ContactsRepository @Inject constructor(
                     val number = if (numIdx >= 0) cursor.getString(numIdx).orEmpty() else continue
                     val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
                     val customLabel = if (labelIdx >= 0) cursor.getString(labelIdx) else null
-                    val photoUri = if (photoIdx >= 0) cursor.getString(photoIdx) else null
+                    val thumbUri = if (thumbIdx >= 0) cursor.getString(thumbIdx)?.takeIf { it.isNotBlank() } else null
+                    val fullPhotoUri = if (photoIdx >= 0) cursor.getString(photoIdx)?.takeIf { it.isNotBlank() } else null
+                    val photoUri = thumbUri ?: fullPhotoUri
 
                     val label = ContactsContract.CommonDataKinds.Phone.getTypeLabel(
                         context.resources,
@@ -262,7 +266,8 @@ class ContactsRepository @Inject constructor(
                         list.add(LabeledPhoneNumber(number = number, label = label))
                     }
 
-                    if (!contactsMap.containsKey(cid)) {
+                    val existingContact = contactsMap[cid]
+                    if (existingContact == null) {
                         val rawInfo = rawInfoMap[cid]
                         val storageTarget = resolveStorageTarget(
                             rawInfo?.second,
@@ -282,6 +287,8 @@ class ContactsRepository @Inject constructor(
                             photoUri = photoUri,
                             storageTarget = storageTarget
                         )
+                    } else if (existingContact.photoUri.isNullOrBlank() && !photoUri.isNullOrBlank()) {
+                        contactsMap[cid] = existingContact.copy(photoUri = photoUri)
                     }
                 }
             }
