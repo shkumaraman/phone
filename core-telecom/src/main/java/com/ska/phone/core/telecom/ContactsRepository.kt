@@ -230,7 +230,8 @@ class ContactsRepository @Inject constructor(
                     ContactsContract.CommonDataKinds.Phone.TYPE,
                     ContactsContract.CommonDataKinds.Phone.LABEL,
                     ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI,
-                    ContactsContract.CommonDataKinds.Phone.PHOTO_URI
+                    ContactsContract.CommonDataKinds.Phone.PHOTO_URI,
+                    ContactsContract.CommonDataKinds.Phone.STARRED
                 ),
                 null,
                 null,
@@ -243,6 +244,7 @@ class ContactsRepository @Inject constructor(
                 val labelIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.LABEL)
                 val thumbIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
                 val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_URI)
+                val starredIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.STARRED)
 
                 while (cursor.moveToNext()) {
                     val cid = if (cidIdx >= 0) cursor.getString(cidIdx).orEmpty() else continue
@@ -253,6 +255,7 @@ class ContactsRepository @Inject constructor(
                     val thumbUri = if (thumbIdx >= 0) cursor.getString(thumbIdx)?.takeIf { it.isNotBlank() } else null
                     val fullPhotoUri = if (photoIdx >= 0) cursor.getString(photoIdx)?.takeIf { it.isNotBlank() } else null
                     val photoUri = thumbUri ?: fullPhotoUri
+                    val isStarred = starredIdx >= 0 && cursor.getInt(starredIdx) == 1
 
                     val label = ContactsContract.CommonDataKinds.Phone.getTypeLabel(
                         context.resources,
@@ -285,10 +288,16 @@ class ContactsRepository @Inject constructor(
                             email = emailMap[cid].orEmpty(),
                             note = noteMap[cid].orEmpty(),
                             photoUri = photoUri,
-                            storageTarget = storageTarget
+                            storageTarget = storageTarget,
+                            isFavorite = isStarred
                         )
                     } else if (existingContact.photoUri.isNullOrBlank() && !photoUri.isNullOrBlank()) {
-                        contactsMap[cid] = existingContact.copy(photoUri = photoUri)
+                        contactsMap[cid] = existingContact.copy(
+                            photoUri = photoUri,
+                            isFavorite = existingContact.isFavorite || isStarred
+                        )
+                    } else if (isStarred && !existingContact.isFavorite) {
+                        contactsMap[cid] = existingContact.copy(isFavorite = true)
                     }
                 }
             }
@@ -553,6 +562,20 @@ class ContactsRepository @Inject constructor(
             }
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    suspend fun setContactStarred(contactId: String, starred: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (!hasWriteContacts()) return@withContext false
+        return@withContext try {
+            val numericId = contactId.toLongOrNull() ?: return@withContext false
+            val uri = ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, numericId)
+            val values = ContentValues().apply {
+                put(ContactsContract.Contacts.STARRED, if (starred) 1 else 0)
+            }
+            context.contentResolver.update(uri, values, null, null) > 0
+        } catch (_: Exception) {
+            false
         }
     }
 

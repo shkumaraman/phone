@@ -14,7 +14,9 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
+import org.webrtc.AudioTrackSink
 import org.webrtc.Camera1Enumerator
+import org.webrtc.audio.JavaAudioDeviceModule
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
@@ -67,7 +69,8 @@ interface WebRtcCallEngine {
 
 @Singleton
 class StreamWebRtcCallEngine @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val callRecordingManager: CallRecordingManager
 ) : WebRtcCallEngine {
     private val _events = MutableSharedFlow<WebRtcEngineEvent>(extraBufferCapacity = 32)
     override val events: SharedFlow<WebRtcEngineEvent> = _events.asSharedFlow()
@@ -83,9 +86,14 @@ class StreamWebRtcCallEngine @Inject constructor(
 
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
+    private var audioDeviceModule: JavaAudioDeviceModule? = null
     private var peerConnection: PeerConnection? = null
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
+    private var remoteAudioTrack: AudioTrack? = null
+    private val remoteAudioSink = AudioTrackSink { audioData, bitsPerSample, sampleRate, channels, _, _ ->
+        callRecordingManager.pushRemotePcm(audioData, bitsPerSample, sampleRate, channels)
+    }
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
     private var videoCapturer: VideoCapturer? = null
@@ -131,7 +139,18 @@ class StreamWebRtcCallEngine @Inject constructor(
                 PeerConnectionFactory.InitializationOptions.builder(context)
                     .createInitializationOptions()
             )
+            val adm = JavaAudioDeviceModule.builder(context)
+                .setSamplesReadyCallback { samples ->
+                    callRecordingManager.pushLocalPcm(
+                        pcm16Le = samples.data,
+                        sampleRate = samples.sampleRate,
+                        channels = samples.channelCount
+                    )
+                }
+                .createAudioDeviceModule()
+            audioDeviceModule = adm
             val builder = PeerConnectionFactory.builder()
+                .setAudioDeviceModule(adm)
             if (eglCtx != null) {
                 builder.setVideoEncoderFactory(DefaultVideoEncoderFactory(eglCtx, true, true))
                 builder.setVideoDecoderFactory(DefaultVideoDecoderFactory(eglCtx))
@@ -199,8 +218,13 @@ class StreamWebRtcCallEngine @Inject constructor(
                 override fun onRenegotiationNeeded() = Unit
                 override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
                     val track = receiver?.track()
-                    if (track is VideoTrack) {
-                        _remoteVideoTrack.value = track
+                    when (track) {
+                        is VideoTrack -> _remoteVideoTrack.value = track
+                        is AudioTrack -> {
+                            runCatching { remoteAudioTrack?.removeSink(remoteAudioSink) }
+                            remoteAudioTrack = track
+                            runCatching { track.addSink(remoteAudioSink) }
+                        }
                     }
                 }
             }
@@ -433,6 +457,8 @@ class StreamWebRtcCallEngine @Inject constructor(
         surfaceTextureHelper = null
         runCatching { dataChannel?.dispose() }
         dataChannel = null
+        runCatching { remoteAudioTrack?.removeSink(remoteAudioSink) }
+        remoteAudioTrack = null
         runCatching { audioTrack?.dispose() }
         audioTrack = null
         runCatching { audioSource?.dispose() }

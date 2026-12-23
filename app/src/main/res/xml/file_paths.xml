@@ -9,6 +9,9 @@
     <files-path
         name="media_messages"
         path="media_messages/" />
+    <files-path
+        name="call_recordings"
+        path="call_recordings/" />
     <cache-path
         name="shared_vcards"
         path="shared_vcards/" />

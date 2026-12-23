@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SimCard
@@ -69,6 +70,7 @@ fun SettingsScreen(
     onOpenCallingAccounts: () -> Unit,
     onOpenSoundVibration: () -> Unit,
     onOpenVoicemail: () -> Unit,
+    onOpenCallRecording: () -> Unit,
     onOpenPermissionsManager: () -> Unit,
     onOpenBlockedNumbers: () -> Unit,
     onOpenHelpFeedback: () -> Unit,
@@ -280,6 +282,22 @@ fun SettingsScreen(
 
             item {
                 SettingsGroupHeader("Call Assist")
+            }
+
+            item {
+                val autoDeleteDays = state.preferences.callRecordingAutoDeleteDays
+                val recSummary = buildString {
+                    append("${state.callRecordings.size} saved")
+                    append(" · ")
+                    append(if (autoDeleteDays <= 0) "Auto-delete off" else "Auto-delete ${autoDeleteDays}d")
+                }
+                SettingsNavRowCard(
+                    icon = Icons.Filled.FiberManualRecord,
+                    title = "Call recording",
+                    subtitle = recSummary,
+                    testTag = "open_call_recording_row",
+                    onClick = onOpenCallRecording
+                )
             }
 
             item {

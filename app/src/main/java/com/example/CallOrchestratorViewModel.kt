@@ -7,11 +7,16 @@ import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.telecom.CallForegroundService
 import com.ska.phone.core.telecom.CallPhase
 import com.ska.phone.core.telecom.CallSessionBridge
+import com.ska.phone.core.telecom.ContactsRepository
 import com.ska.phone.core.telecom.SimManager
 import com.ska.phone.core.telecom.TelecomCallManager
 import com.ska.phone.core.telecom.UnifiedCallState
+import com.ska.phone.core.telecom.findByPhoneNumber
+import com.ska.phone.core.telecom.phoneNumbersMatch
+import com.ska.phone.core.webrtc.ActiveCallRecordingState
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.AppPreferencesState
+import com.ska.phone.core.webrtc.CallRecordingManager
 import com.ska.phone.core.webrtc.VoicemailAudioManager
 import com.ska.phone.core.webrtc.VoicemailPlaybackState
 import com.ska.phone.core.webrtc.VoicemailPromptEvent
@@ -25,6 +30,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.webrtc.EglBase
@@ -45,7 +51,9 @@ class CallOrchestratorViewModel @Inject constructor(
     private val simManager: SimManager,
     private val webRtcCoordinator: WebRtcCoordinator,
     private val preferencesDataStore: AppPreferencesDataStore,
-    val voicemailAudioManager: VoicemailAudioManager
+    private val contactsRepository: ContactsRepository,
+    val voicemailAudioManager: VoicemailAudioManager,
+    val callRecordingManager: CallRecordingManager
 ) : ViewModel() {
 
     val preferences: StateFlow<AppPreferencesState> = preferencesDataStore.preferencesFlow
@@ -54,6 +62,9 @@ class CallOrchestratorViewModel @Inject constructor(
     val localVideoTrack: StateFlow<VideoTrack?> = webRtcCoordinator.localVideoTrack
     val remoteVideoTrack: StateFlow<VideoTrack?> = webRtcCoordinator.remoteVideoTrack
     val voicemailPlaybackState: StateFlow<VoicemailPlaybackState> = voicemailAudioManager.playbackState
+    val recordingState: StateFlow<ActiveCallRecordingState> = callRecordingManager.recordingState
+
+    private var autoRecordAttemptedForCallKey: String = ""
 
     private val _pendingFallback = MutableStateFlow<PendingCallFallback?>(null)
     val pendingFallback: StateFlow<PendingCallFallback?> = _pendingFallback.asStateFlow()
@@ -107,6 +118,27 @@ class CallOrchestratorViewModel @Inject constructor(
         }
         viewModelScope.launch {
             preferencesDataStore.ensureProvisioned()
+            callRecordingManager.purgeExpiredRecordings()
+        }
+        viewModelScope.launch {
+            activeCall.collect { call ->
+                if (call.phase == CallPhase.IDLE || call.phase == CallPhase.ENDED) {
+                    autoRecordAttemptedForCallKey = ""
+                    if (callRecordingManager.recordingState.value.isRecording) {
+                        callRecordingManager.stopRecording { saved ->
+                            if (saved != null) {
+                                _messageFeedback.value = "Call recording saved"
+                            }
+                        }
+                    }
+                } else if (call.phase == CallPhase.ACTIVE && call.remoteNumber.isNotBlank()) {
+                    val callKey = "${call.channel.name}:${call.remoteNumber}:${call.startedAtMillis}"
+                    if (autoRecordAttemptedForCallKey != callKey) {
+                        autoRecordAttemptedForCallKey = callKey
+                        evaluateAutoRecordRule(call)
+                    }
+                }
+            }
         }
         viewModelScope.launch {
             webRtcCoordinator.callState.collect { voip ->
@@ -300,6 +332,52 @@ class CallOrchestratorViewModel @Inject constructor(
             _pendingVoicemailPrompt.value = null
         }.onFailure { err ->
             _messageFeedback.value = err.message ?: "Failed to send voicemail"
+        }
+    }
+
+    fun toggleCallRecording(peerNameOverride: String = "") {
+        val currentCall = activeCall.value
+        if (callRecordingManager.recordingState.value.isRecording) {
+            callRecordingManager.stopRecording { saved ->
+                if (saved != null) {
+                    _messageFeedback.value = "Call recording saved"
+                }
+            }
+            return
+        }
+        if (currentCall.phase != CallPhase.ACTIVE && currentCall.phase != CallPhase.HOLD) {
+            return
+        }
+        val peerNum = currentCall.remoteNumber
+        val peerName = peerNameOverride.ifBlank { currentCall.remoteName }.ifBlank { peerNum }
+        val result = if (currentCall.channel == CallChannel.VOIP) {
+            callRecordingManager.startVoipRecording(peerNum, peerName)
+        } else {
+            callRecordingManager.startSimRecording(peerNum, peerName)
+        }
+        result.onFailure {
+            _messageFeedback.value = "Unable to start call recording"
+        }
+    }
+
+    private suspend fun evaluateAutoRecordRule(call: UnifiedCallState) {
+        if (callRecordingManager.recordingState.value.isRecording) return
+        val prefs = preferencesDataStore.preferencesFlow.first()
+        val matchSelected = prefs.alwaysRecordNumbers.any { phoneNumbersMatch(it, call.remoteNumber) }
+        val shouldRecordUnknown = if (prefs.alwaysRecordUnknown) {
+            val contacts = runCatching { contactsRepository.getDeviceContacts() }.getOrDefault(emptyList())
+            contacts.findByPhoneNumber(call.remoteNumber) == null
+        } else {
+            false
+        }
+        if (!matchSelected && !shouldRecordUnknown) return
+        val res = if (call.channel == CallChannel.VOIP) {
+            callRecordingManager.startVoipRecording(call.remoteNumber, call.remoteName)
+        } else {
+            callRecordingManager.startSimRecording(call.remoteNumber, call.remoteName)
+        }
+        res.onFailure {
+            // Silently ignore if mic permission missing during auto-record trigger
         }
     }
 

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SimCard
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.Badge
@@ -125,6 +126,7 @@ fun ContactsScreen(
     }
 
     val groupedContacts = remember(filtered) {
+        val favorites = filtered.filter { it.isFavorite }
         val buckets = linkedMapOf<String, MutableList<DeviceContact>>()
         filtered.forEach { contact ->
             val firstChar = contact.displayName.trim().firstOrNull()
@@ -135,10 +137,15 @@ fun ContactsScreen(
             }
             buckets.getOrPut(key) { mutableListOf() }.add(contact)
         }
-        buckets.entries.sortedWith(
+        val alphaGroups = buckets.entries.sortedWith(
             compareBy<Map.Entry<String, MutableList<DeviceContact>>> { it.key == "#" }
                 .thenBy { it.key }
         ).map { it.key to it.value.toList() }
+        if (favorites.isNotEmpty()) {
+            listOf("Favorites" to favorites) + alphaGroups
+        } else {
+            alphaGroups
+        }
     }
 
     val isSearching = state.contactSearchQuery.isNotBlank()
@@ -422,7 +429,7 @@ fun ContactsScreen(
                         }
                         itemsIndexed(
                             items = group,
-                            key = { _, contact -> contact.id }
+                            key = { _, contact -> "${letter}_${contact.id}" }
                         ) { index, contact ->
                             val shape = groupedCardShape(index, group.size)
                             Surface(
@@ -467,6 +474,16 @@ fun ContactsScreen(
                                                 )
                                             }
                                         }
+                                    }
+                                    if (contact.isFavorite) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Star,
+                                            contentDescription = "Favorite contact",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .size(18.dp)
+                                                .padding(end = 4.dp)
+                                        )
                                     }
                                     if (contact.storageTarget !is ContactStorageTarget.DevicePhone) {
                                         Icon(

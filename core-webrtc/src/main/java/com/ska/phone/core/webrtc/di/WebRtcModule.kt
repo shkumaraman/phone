@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import com.ska.phone.core.webrtc.BlockedNumberDao
 import com.ska.phone.core.webrtc.CallNoteDao
+import com.ska.phone.core.webrtc.CallRecordingDao
 import com.ska.phone.core.webrtc.CallerFeedbackDao
 import com.ska.phone.core.webrtc.PhoneDatabase
 import com.ska.phone.core.webrtc.ScheduledMessageDao
@@ -104,11 +105,27 @@ object WebRtcProvidesModule {
                 )
             }
         }
+        val migration4To5 = object : androidx.room.migration.Migration(4, 5) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS call_recordings (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "peerNumber TEXT NOT NULL, " +
+                        "peerName TEXT NOT NULL, " +
+                        "channel TEXT NOT NULL, " +
+                        "filePath TEXT NOT NULL, " +
+                        "durationSeconds INTEGER NOT NULL, " +
+                        "fileSizeBytes INTEGER NOT NULL, " +
+                        "timestampMillis INTEGER NOT NULL, " +
+                        "isTwoWay INTEGER NOT NULL DEFAULT 0)"
+                )
+            }
+        }
         return Room.databaseBuilder(
             context,
             PhoneDatabase::class.java,
             "phone_local.db"
-        ).addMigrations(migration1To2, migration2To3, migration3To4)
+        ).addMigrations(migration1To2, migration2To3, migration3To4, migration4To5)
             .build()
     }
 
@@ -135,6 +152,9 @@ object WebRtcProvidesModule {
 
     @Provides
     fun provideVoicemailDao(db: PhoneDatabase): VoicemailDao = db.voicemailDao()
+
+    @Provides
+    fun provideCallRecordingDao(db: PhoneDatabase): CallRecordingDao = db.callRecordingDao()
 }
 
 @Module

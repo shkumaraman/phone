@@ -7,9 +7,13 @@ import com.ska.phone.core.telecom.RoleAndPermissionManager
 import com.ska.phone.core.telecom.RoleStatusState
 import com.ska.phone.core.telecom.SimManager
 import com.ska.phone.core.telecom.SimSlotInfo
+import android.content.Intent
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.AppPreferencesState
 import com.ska.phone.core.webrtc.BlockedNumberEntity
+import com.ska.phone.core.webrtc.CallRecordingEntity
+import com.ska.phone.core.webrtc.CallRecordingManager
+import com.ska.phone.core.webrtc.CallRecordingPlaybackState
 import com.ska.phone.core.webrtc.LocalDataRepository
 import com.ska.phone.core.webrtc.PreferredCallMode
 import com.ska.phone.core.webrtc.ThemeMode
@@ -39,6 +43,7 @@ data class SettingsUiState(
     val healthCheckResult: String? = null,
     val isTestingHealth: Boolean = false,
     val voicemails: List<VoicemailEntity> = emptyList(),
+    val callRecordings: List<CallRecordingEntity> = emptyList(),
     val isSyncingVoicemails: Boolean = false,
     val isUploadingGreeting: Boolean = false,
     val statusMessage: String? = null
@@ -51,10 +56,12 @@ class SettingsViewModel @Inject constructor(
     private val simManager: SimManager,
     val roleAndPermissionManager: RoleAndPermissionManager,
     private val webRtcCoordinator: WebRtcCoordinator,
-    val voicemailAudioManager: VoicemailAudioManager
+    val voicemailAudioManager: VoicemailAudioManager,
+    private val callRecordingManager: CallRecordingManager
 ) : ViewModel() {
 
     val voicemailPlaybackState: StateFlow<VoicemailPlaybackState> = voicemailAudioManager.playbackState
+    val callRecordingPlaybackState: StateFlow<CallRecordingPlaybackState> = callRecordingManager.playbackState
 
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
@@ -82,6 +89,11 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             localDataRepository.voicemails.collect { items ->
                 _uiState.update { it.copy(voicemails = items) }
+            }
+        }
+        viewModelScope.launch {
+            localDataRepository.callRecordings.collect { items ->
+                _uiState.update { it.copy(callRecordings = items) }
             }
         }
     }
@@ -252,9 +264,68 @@ class SettingsViewModel @Inject constructor(
         voicemailAudioManager.stopPlayback()
     }
 
+    fun setCallRecordingAutoDeleteDays(days: Int) {
+        viewModelScope.launch {
+            preferencesDataStore.setCallRecordingAutoDeleteDays(days)
+            if (days > 0) {
+                callRecordingManager.purgeExpiredRecordings()
+            }
+            val label = if (days <= 0) "Auto-delete turned off" else "Auto-delete set to $days days"
+            _uiState.update { it.copy(statusMessage = label) }
+        }
+    }
+
+    fun setAlwaysRecordUnknown(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesDataStore.setAlwaysRecordUnknown(enabled)
+        }
+    }
+
+    fun addAlwaysRecordNumber(number: String) {
+        val trimmed = number.trim()
+        if (trimmed.isBlank()) return
+        viewModelScope.launch {
+            preferencesDataStore.addAlwaysRecordNumber(trimmed)
+            _uiState.update { it.copy(statusMessage = "Added to Always record") }
+        }
+    }
+
+    fun removeAlwaysRecordNumber(number: String) {
+        viewModelScope.launch {
+            preferencesDataStore.removeAlwaysRecordNumber(number)
+        }
+    }
+
+    fun toggleCallRecordingPlayback(recording: CallRecordingEntity) {
+        callRecordingManager.togglePlayback(recording)
+    }
+
+    fun seekCallRecording(recordingId: String, positionMillis: Int) {
+        callRecordingManager.seekTo(recordingId, positionMillis)
+    }
+
+    fun stopCallRecordingPlayback() {
+        callRecordingManager.stopPlayback()
+    }
+
+    fun deleteCallRecording(recording: CallRecordingEntity) {
+        callRecordingManager.deleteRecording(recording)
+        _uiState.update { it.copy(statusMessage = "Recording deleted") }
+    }
+
+    fun deleteAllCallRecordings() {
+        callRecordingManager.deleteAllRecordings()
+        _uiState.update { it.copy(statusMessage = "All recordings deleted") }
+    }
+
+    fun createCallRecordingShareIntent(recording: CallRecordingEntity): Intent? {
+        return callRecordingManager.createShareIntent(recording)
+    }
+
     override fun onCleared() {
         voicemailAudioManager.stopPlayback()
         voicemailAudioManager.cancelRecording()
+        callRecordingManager.stopPlayback()
         super.onCleared()
     }
 

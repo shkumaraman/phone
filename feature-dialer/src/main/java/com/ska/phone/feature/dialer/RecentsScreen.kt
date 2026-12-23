@@ -1,5 +1,6 @@
 package com.ska.phone.feature.dialer
 
+import android.content.Intent
 import android.text.format.DateUtils
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -41,9 +42,13 @@ import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Report
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.AlertDialog
@@ -60,6 +65,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.SwipeToDismissBox
@@ -77,6 +83,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,6 +91,9 @@ import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.CallDirection
 import com.ska.phone.core.telecom.CallLogEntry
 import com.ska.phone.core.telecom.normalizePhoneNumber
+import com.ska.phone.core.telecom.phoneNumbersMatch
+import com.ska.phone.core.webrtc.CallRecordingEntity
+import com.ska.phone.core.webrtc.CallRecordingPlaybackState
 import kotlin.math.abs
 
 private val BusinessCategories = listOf(
@@ -108,6 +118,7 @@ fun RecentsScreen(
     onVideoCall: (String) -> Unit,
     onMessage: (String) -> Unit,
     onAddContact: (String) -> Unit,
+    onOpenContact: (CallLogEntry) -> Unit = {},
     onSaveNote: (String, String) -> Unit,
     onSaveCallerFeedback: (number: String, displayName: String, type: String, category: String, label: String, alsoBlock: Boolean) -> Unit,
     onClearCallerFeedback: (String) -> Unit,
@@ -118,14 +129,21 @@ fun RecentsScreen(
     onClearCallHistory: () -> Unit,
     onOpenHelpFeedback: () -> Unit,
     onMessageToast: (String) -> Unit,
+    recordingPlaybackState: CallRecordingPlaybackState = CallRecordingPlaybackState(),
+    onToggleRecordingPlayback: (CallRecordingEntity) -> Unit = {},
+    onSeekRecording: (String, Int) -> Unit = { _, _ -> },
+    onDeleteRecording: (CallRecordingEntity) -> Unit = {},
+    createRecordingShareIntent: (CallRecordingEntity) -> Intent? = { null },
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var expandedId by remember { mutableStateOf<String?>(null) }
     var noteTarget by remember { mutableStateOf<CallLogEntry?>(null) }
     var noteText by remember { mutableStateOf("") }
     var feedbackTarget by remember { mutableStateOf<CallLogEntry?>(null) }
     var feedbackInitialType by remember { mutableStateOf("BUSINESS") }
     var deleteConfirmTarget by remember { mutableStateOf<CallLogEntry?>(null) }
+    var deleteRecordingTarget by remember { mutableStateOf<CallRecordingEntity?>(null) }
 
     val filtered = remember(state.callLog, state.recentsFilter, state.contactSearchQuery) {
         val byFilter = when (state.recentsFilter) {
@@ -263,6 +281,15 @@ fun RecentsScreen(
                     val callerTag = state.callerTags[norm]
                     val isBlocked = state.blockedNumbers.contains(norm)
                     val isExpanded = expandedId == entry.id
+                    val matchedRecording = remember(entry.id, entry.number, entry.timestampMillis, entry.durationSeconds, state.callRecordings) {
+                        val windowMs = maxOf(entry.durationSeconds * 1000L, 120_000L) + 180_000L
+                        state.callRecordings
+                            .filter { rec ->
+                                phoneNumbersMatch(rec.peerNumber, entry.number) &&
+                                    abs(rec.timestampMillis - entry.timestampMillis) <= windowMs
+                            }
+                            .minByOrNull { abs(it.timestampMillis - entry.timestampMillis) }
+                    }
                     val dismissState = rememberSwipeToDismissBoxState()
                     LaunchedEffect(dismissState.currentValue) {
                         if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart) {
@@ -301,6 +328,25 @@ fun RecentsScreen(
                             entry = entry,
                             note = note,
                             callerTag = callerTag,
+                            recording = matchedRecording,
+                            recordingPlaybackState = recordingPlaybackState,
+                            onToggleRecordingPlayback = { matchedRecording?.let(onToggleRecordingPlayback) },
+                            onSeekRecording = { pos -> matchedRecording?.let { onSeekRecording(it.id, pos) } },
+                            onShareRecording = {
+                                matchedRecording?.let { rec ->
+                                    val shareIntent = createRecordingShareIntent(rec)
+                                    if (shareIntent != null) {
+                                        runCatching {
+                                            context.startActivity(Intent.createChooser(shareIntent, "Share call recording"))
+                                        }.onFailure {
+                                            onMessageToast("No app available to share audio")
+                                        }
+                                    } else {
+                                        onMessageToast("Recording file not found")
+                                    }
+                                }
+                            },
+                            onDeleteRecording = { deleteRecordingTarget = matchedRecording },
                             showFeedbackPrompt = showFeedbackPrompt,
                             promptIsSpam = promptIsSpam,
                             isBlocked = isBlocked,
@@ -311,6 +357,7 @@ fun RecentsScreen(
                             onVideoCall = { onVideoCall(entry.number) },
                             onMessage = { onMessage(entry.number) },
                             onAddContact = { onAddContact(entry.number) },
+                            onOpenContact = { onOpenContact(entry) },
                             onEditNote = {
                                 noteText = note.orEmpty()
                                 noteTarget = entry
@@ -400,6 +447,33 @@ fun RecentsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleteConfirmTarget = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    deleteRecordingTarget?.let { rec ->
+        AlertDialog(
+            onDismissRequest = { deleteRecordingTarget = null },
+            title = { Text("Delete call recording?") },
+            text = { Text("Permanently remove the recording with ${rec.peerName.ifBlank { rec.peerNumber }}?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deleteRecordingTarget = null
+                        onDeleteRecording(rec)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteRecordingTarget = null }) {
                     Text("Cancel")
                 }
             }
@@ -576,6 +650,12 @@ private fun RecentCallCard(
     entry: CallLogEntry,
     note: String?,
     callerTag: CallerFeedbackTag?,
+    recording: CallRecordingEntity?,
+    recordingPlaybackState: CallRecordingPlaybackState,
+    onToggleRecordingPlayback: () -> Unit,
+    onSeekRecording: (Int) -> Unit,
+    onShareRecording: () -> Unit,
+    onDeleteRecording: () -> Unit,
     showFeedbackPrompt: Boolean,
     promptIsSpam: Boolean,
     isBlocked: Boolean,
@@ -586,6 +666,7 @@ private fun RecentCallCard(
     onVideoCall: () -> Unit,
     onMessage: () -> Unit,
     onAddContact: () -> Unit,
+    onOpenContact: () -> Unit,
     onEditNote: () -> Unit,
     onOpenFeedback: (String) -> Unit,
     onToggleBlock: () -> Unit,
@@ -627,8 +708,17 @@ private fun RecentCallCard(
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    AvatarCircle(name = entry.name, size = 44.dp, photoUri = entry.photoUri)
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(androidx.compose.foundation.shape.CircleShape)
+                            .clickable(onClick = onOpenContact)
+                            .testTag("recent_avatar_${entry.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AvatarCircle(name = entry.name, size = 44.dp, photoUri = entry.photoUri)
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -666,6 +756,14 @@ private fun RecentCallCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (recording != null) {
+                                Icon(
+                                    imageVector = Icons.Filled.Mic,
+                                    contentDescription = "Has call recording",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
                         if (!badgeText.isNullOrBlank()) {
                             Spacer(modifier = Modifier.height(6.dp))
@@ -786,6 +884,17 @@ private fun RecentCallCard(
                 AnimatedVisibility(visible = isExpanded) {
                     Column(modifier = Modifier.padding(top = 12.dp)) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        if (recording != null) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            InlineRecordingPlayerCard(
+                                recording = recording,
+                                playbackState = recordingPlaybackState,
+                                onTogglePlay = onToggleRecordingPlayback,
+                                onSeek = onSeekRecording,
+                                onShare = onShareRecording,
+                                onDelete = onDeleteRecording
+                            )
+                        }
                         Spacer(modifier = Modifier.height(8.dp))
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             item {
@@ -907,6 +1016,101 @@ private fun QuickActionPill(
             Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
         }
     }
+}
+
+@Composable
+private fun InlineRecordingPlayerCard(
+    recording: CallRecordingEntity,
+    playbackState: CallRecordingPlaybackState,
+    onTogglePlay: () -> Unit,
+    onSeek: (Int) -> Unit,
+    onShare: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val isActive = playbackState.activeId == recording.id
+    val isPlaying = isActive && playbackState.isPlaying
+    val durationMs = if (isActive && playbackState.durationMillis > 0) {
+        playbackState.durationMillis
+    } else {
+        recording.durationSeconds * 1000
+    }
+    val positionMs = if (isActive) playbackState.positionMillis.coerceIn(0, durationMs.coerceAtLeast(1)) else 0
+
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("recent_recording_player_${recording.id}")
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                IconButton(
+                    onClick = onTogglePlay,
+                    modifier = Modifier.testTag("recent_recording_play_${recording.id}")
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause recording" else "Play recording",
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (recording.isTwoWay) "Recorded call · 2-way" else "Recorded call",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Text(
+                        text = "${formatMillis(positionMs)} / ${formatMillis(durationMs)}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                    )
+                }
+                IconButton(
+                    onClick = onShare,
+                    modifier = Modifier.testTag("recent_recording_share_${recording.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Share,
+                        contentDescription = "Share recording",
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.testTag("recent_recording_delete_${recording.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Delete,
+                        contentDescription = "Delete recording",
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+            Slider(
+                value = if (durationMs > 0) positionMs.toFloat() else 0f,
+                onValueChange = { newPos ->
+                    if (isActive) onSeek(newPos.toInt())
+                },
+                valueRange = 0f..durationMs.coerceAtLeast(1).toFloat(),
+                enabled = isActive,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp)
+            )
+        }
+    }
+}
+
+private fun formatMillis(millis: Int): String {
+    val totalSec = (millis / 1000).coerceAtLeast(0)
+    val mins = totalSec / 60
+    val secs = totalSec % 60
+    return "%d:%02d".format(mins, secs)
 }
 
 private fun formatDuration(seconds: Long): String {

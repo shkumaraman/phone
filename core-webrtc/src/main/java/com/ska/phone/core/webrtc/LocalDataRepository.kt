@@ -14,7 +14,8 @@ class LocalDataRepository @Inject constructor(
     private val blockedNumberDao: BlockedNumberDao,
     private val callerFeedbackDao: CallerFeedbackDao,
     private val scheduledMessageDao: ScheduledMessageDao,
-    private val voicemailDao: VoicemailDao
+    private val voicemailDao: VoicemailDao,
+    private val callRecordingDao: CallRecordingDao
 ) {
     val callNotes: Flow<List<CallNoteEntity>> = callNoteDao.observeAll()
     val virtualContacts: Flow<List<VirtualContactEntity>> = virtualContactDao.observeAll()
@@ -24,6 +25,7 @@ class LocalDataRepository @Inject constructor(
     val callerFeedback: Flow<List<CallerFeedbackEntity>> = callerFeedbackDao.observeAll()
     val scheduledMessages: Flow<List<ScheduledMessageEntity>> = scheduledMessageDao.observeAll()
     val voicemails: Flow<List<VoicemailEntity>> = voicemailDao.observeAll()
+    val callRecordings: Flow<List<CallRecordingEntity>> = callRecordingDao.observeAll()
 
     fun observeWebRtcConversation(peerNumber: String): Flow<List<WebRtcMessageEntity>> {
         val normalized = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
@@ -236,6 +238,22 @@ class LocalDataRepository @Inject constructor(
 
     suspend fun deleteVoicemail(id: String) {
         voicemailDao.deleteById(id)
+    }
+
+    suspend fun saveCallRecording(entity: CallRecordingEntity) {
+        callRecordingDao.upsert(entity)
+    }
+
+    suspend fun deleteCallRecording(id: String) {
+        callRecordingDao.deleteById(id)
+    }
+
+    suspend fun clearAllCallRecordings() {
+        callRecordingDao.clearAll()
+    }
+
+    suspend fun getCallRecordingsOlderThan(cutoffMillis: Long): List<CallRecordingEntity> {
+        return callRecordingDao.getOlderThan(cutoffMillis)
     }
 
     private fun normalizeDigits(raw: String): String {

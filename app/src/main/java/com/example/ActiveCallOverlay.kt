@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreVert
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Report
 import androidx.compose.material.icons.filled.SimCard
+import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.SwapCalls
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
@@ -175,6 +177,7 @@ fun ActiveCallOverlay(
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
     onToggleHold: () -> Unit,
+    onToggleRecording: () -> Unit = {},
     onToggleCamera: () -> Unit,
     onSwitchCamera: () -> Unit,
     onSwap: () -> Unit,
@@ -188,6 +191,7 @@ fun ActiveCallOverlay(
     var showMoreMenu by remember(callState.phase) { mutableStateOf(false) }
     var showQuickReplySheet by remember(callState.phase) { mutableStateOf(false) }
     var elapsedSeconds by remember(callState.startedAtMillis, callState.phase) { mutableLongStateOf(0L) }
+    var recordingElapsedSeconds by remember(callState.recordingStartedAtMillis, callState.isRecording) { mutableLongStateOf(0L) }
     var remotePhotoBitmap by remember(callState.remotePhotoUri) {
         mutableStateOf(callState.remotePhotoUri?.let { ContactPhotoCache.getCached(it) })
     }
@@ -204,6 +208,17 @@ fun ActiveCallOverlay(
                 elapsedSeconds = ((System.currentTimeMillis() - callState.startedAtMillis) / 1000L).coerceAtLeast(0L)
                 delay(1000L)
             }
+        }
+    }
+
+    LaunchedEffect(callState.isRecording, callState.recordingStartedAtMillis) {
+        if (callState.isRecording && callState.recordingStartedAtMillis > 0L) {
+            while (true) {
+                recordingElapsedSeconds = ((System.currentTimeMillis() - callState.recordingStartedAtMillis) / 1000L).coerceAtLeast(0L)
+                delay(1000L)
+            }
+        } else {
+            recordingElapsedSeconds = 0L
         }
     }
 
@@ -531,7 +546,15 @@ fun ActiveCallOverlay(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (isVoip || !callState.statusMessage.isNullOrBlank()) {
+                    if (callState.isRecording) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        RecordingIndicatorPill(
+                            elapsedSeconds = recordingElapsedSeconds,
+                            isTwoWay = callState.isRecordingTwoWay,
+                            overVideo = showRemoteVideo
+                        )
+                    }
+                    if (isVoip || !callState.statusMessage.isNullOrBlank() || callState.isSpamWarning) {
                         Spacer(modifier = Modifier.height(10.dp))
                         if (isVoip) {
                             ChannelBadge(
@@ -646,6 +669,20 @@ fun ActiveCallOverlay(
                                     testTag = "call_hold_button",
                                     onClick = {
                                         onToggleHold()
+                                        showMoreMenu = false
+                                    }
+                                )
+
+                                MoreActionRow(
+                                    icon = if (callState.isRecording) Icons.Filled.StopCircle else Icons.Filled.FiberManualRecord,
+                                    label = if (callState.isRecording) "Stop recording" else "Record",
+                                    active = callState.isRecording,
+                                    destructiveAccent = callState.isRecording,
+                                    enabled = callState.phase == CallPhase.ACTIVE || callState.phase == CallPhase.HOLD,
+                                    overVideo = showRemoteVideo,
+                                    testTag = "call_record_button",
+                                    onClick = {
+                                        onToggleRecording()
                                         showMoreMenu = false
                                     }
                                 )
@@ -1215,30 +1252,91 @@ private fun ExpressiveCallButton(
 }
 
 @Composable
+private fun RecordingIndicatorPill(
+    elapsedSeconds: Long,
+    isTwoWay: Boolean,
+    overVideo: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val transition = rememberInfiniteTransition(label = "rec_pulse")
+    val dotAlpha by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.25f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 700),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "rec_dot_alpha"
+    )
+    val bgColor = if (overVideo) EndCallRed.copy(alpha = 0.88f) else MaterialTheme.colorScheme.errorContainer
+    val fgColor = if (overVideo) Color.White else MaterialTheme.colorScheme.onErrorContainer
+    val dotColor = if (overVideo) Color.White else EndCallRed
+
+    Surface(
+        color = bgColor,
+        shape = RoundedCornerShape(50),
+        modifier = modifier.testTag("recording_indicator_pill")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .clip(CircleShape)
+                    .background(dotColor.copy(alpha = dotAlpha))
+            )
+            Text(
+                text = buildString {
+                    append("REC ")
+                    append(formatTimer(elapsedSeconds))
+                    if (isTwoWay) append(" · 2-way")
+                },
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontFeatureSettings = "tnum",
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = fgColor,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 private fun MoreActionRow(
     icon: ImageVector,
     label: String,
     active: Boolean = false,
+    destructiveAccent: Boolean = false,
     enabled: Boolean = true,
     overVideo: Boolean,
     testTag: String,
     onClick: () -> Unit
 ) {
     val rowBg = when {
+        overVideo && active && destructiveAccent -> EndCallRed
         overVideo && active -> Color.White.copy(alpha = 0.92f)
         overVideo -> Color.White.copy(alpha = 0.16f)
+        active && destructiveAccent -> MaterialTheme.colorScheme.errorContainer
         active -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.surfaceContainerLowest
     }
     val contentColor = when {
+        overVideo && active && destructiveAccent -> Color.White
         overVideo && active -> Color.Black
         overVideo -> Color.White.copy(alpha = if (enabled) 1f else 0.45f)
+        active && destructiveAccent -> MaterialTheme.colorScheme.onErrorContainer
         active -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.4f)
     }
     val badgeBg = when {
+        overVideo && active && destructiveAccent -> Color.White.copy(alpha = 0.2f)
         overVideo && active -> Color.Black.copy(alpha = 0.1f)
         overVideo -> Color.White.copy(alpha = 0.16f)
+        active && destructiveAccent -> MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.12f)
         active -> MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.12f)
         else -> MaterialTheme.colorScheme.surfaceContainer
     }

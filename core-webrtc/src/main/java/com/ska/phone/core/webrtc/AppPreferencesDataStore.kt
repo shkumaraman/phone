@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
@@ -46,7 +47,11 @@ data class AppPreferencesState(
     val callVibrationEnabled: Boolean = true,
     val fcmToken: String = "",
     val customVoicemailGreetingPath: String = "",
-    val customVoicemailGreetingDurationSec: Int = 0
+    val customVoicemailGreetingDurationSec: Int = 0,
+    val callRecordingAutoDeleteDays: Int = 0, // 0 = Never (OFF by default)
+    val alwaysRecordUnknown: Boolean = false,
+    val alwaysRecordNumbers: Set<String> = emptySet(),
+    val favoriteNumbers: Set<String> = emptySet()
 )
 
 @Singleton
@@ -71,6 +76,10 @@ class AppPreferencesDataStore @Inject constructor(
         val FCM_TOKEN = stringPreferencesKey("fcm_token")
         val CUSTOM_VM_GREETING_PATH = stringPreferencesKey("custom_vm_greeting_path")
         val CUSTOM_VM_GREETING_DURATION = intPreferencesKey("custom_vm_greeting_duration")
+        val CALL_REC_AUTO_DELETE_DAYS = intPreferencesKey("call_rec_auto_delete_days")
+        val ALWAYS_RECORD_UNKNOWN = booleanPreferencesKey("always_record_unknown")
+        val ALWAYS_RECORD_NUMBERS = stringSetPreferencesKey("always_record_numbers")
+        val FAVORITE_NUMBERS = stringSetPreferencesKey("favorite_numbers")
     }
 
     val preferencesFlow: Flow<AppPreferencesState> = context.phoneDataStore.data.map { prefs ->
@@ -99,7 +108,11 @@ class AppPreferencesDataStore @Inject constructor(
             callVibrationEnabled = prefs[Keys.CALL_VIBRATION] ?: true,
             fcmToken = prefs[Keys.FCM_TOKEN].orEmpty(),
             customVoicemailGreetingPath = prefs[Keys.CUSTOM_VM_GREETING_PATH].orEmpty(),
-            customVoicemailGreetingDurationSec = prefs[Keys.CUSTOM_VM_GREETING_DURATION] ?: 0
+            customVoicemailGreetingDurationSec = prefs[Keys.CUSTOM_VM_GREETING_DURATION] ?: 0,
+            callRecordingAutoDeleteDays = prefs[Keys.CALL_REC_AUTO_DELETE_DAYS] ?: 0,
+            alwaysRecordUnknown = prefs[Keys.ALWAYS_RECORD_UNKNOWN] ?: false,
+            alwaysRecordNumbers = prefs[Keys.ALWAYS_RECORD_NUMBERS] ?: emptySet(),
+            favoriteNumbers = prefs[Keys.FAVORITE_NUMBERS] ?: emptySet()
         )
     }
 
@@ -195,6 +208,47 @@ class AppPreferencesDataStore @Inject constructor(
         context.phoneDataStore.edit {
             it[Keys.CUSTOM_VM_GREETING_PATH] = path.trim()
             it[Keys.CUSTOM_VM_GREETING_DURATION] = durationSeconds.coerceAtLeast(0)
+        }
+    }
+
+    suspend fun setCallRecordingAutoDeleteDays(days: Int) {
+        context.phoneDataStore.edit {
+            it[Keys.CALL_REC_AUTO_DELETE_DAYS] = days.coerceAtLeast(0)
+        }
+    }
+
+    suspend fun setAlwaysRecordUnknown(enabled: Boolean) {
+        context.phoneDataStore.edit {
+            it[Keys.ALWAYS_RECORD_UNKNOWN] = enabled
+        }
+    }
+
+    suspend fun addAlwaysRecordNumber(number: String) {
+        val cleaned = number.trim()
+        if (cleaned.isEmpty()) return
+        context.phoneDataStore.edit { prefs ->
+            val current = prefs[Keys.ALWAYS_RECORD_NUMBERS] ?: emptySet()
+            prefs[Keys.ALWAYS_RECORD_NUMBERS] = current + cleaned
+        }
+    }
+
+    suspend fun removeAlwaysRecordNumber(number: String) {
+        context.phoneDataStore.edit { prefs ->
+            val current = prefs[Keys.ALWAYS_RECORD_NUMBERS] ?: emptySet()
+            prefs[Keys.ALWAYS_RECORD_NUMBERS] = current.filterNot { it == number }.toSet()
+        }
+    }
+
+    suspend fun setFavoriteNumber(normalizedNumber: String, favorite: Boolean) {
+        val cleaned = normalizedNumber.trim()
+        if (cleaned.isEmpty()) return
+        context.phoneDataStore.edit { prefs ->
+            val current = prefs[Keys.FAVORITE_NUMBERS] ?: emptySet()
+            prefs[Keys.FAVORITE_NUMBERS] = if (favorite) {
+                current + cleaned
+            } else {
+                current.filterNot { it == cleaned }.toSet()
+            }
         }
     }
 }

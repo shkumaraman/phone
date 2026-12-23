@@ -244,6 +244,37 @@ interface VoicemailDao {
     suspend fun deleteById(id: String)
 }
 
+@Entity(tableName = "call_recordings")
+data class CallRecordingEntity(
+    @PrimaryKey val id: String,
+    val peerNumber: String,
+    val peerName: String,
+    val channel: String,
+    val filePath: String,
+    val durationSeconds: Int,
+    val fileSizeBytes: Long,
+    val timestampMillis: Long,
+    val isTwoWay: Boolean = false
+)
+
+@Dao
+interface CallRecordingDao {
+    @Query("SELECT * FROM call_recordings ORDER BY timestampMillis DESC")
+    fun observeAll(): Flow<List<CallRecordingEntity>>
+
+    @Query("SELECT * FROM call_recordings WHERE timestampMillis < :cutoffMillis")
+    suspend fun getOlderThan(cutoffMillis: Long): List<CallRecordingEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: CallRecordingEntity)
+
+    @Query("DELETE FROM call_recordings WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM call_recordings")
+    suspend fun clearAll()
+}
+
 @Database(
     entities = [
         CallNoteEntity::class,
@@ -253,9 +284,10 @@ interface VoicemailDao {
         BlockedNumberEntity::class,
         CallerFeedbackEntity::class,
         ScheduledMessageEntity::class,
-        VoicemailEntity::class
+        VoicemailEntity::class,
+        CallRecordingEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class PhoneDatabase : RoomDatabase() {
@@ -267,4 +299,5 @@ abstract class PhoneDatabase : RoomDatabase() {
     abstract fun callerFeedbackDao(): CallerFeedbackDao
     abstract fun scheduledMessageDao(): ScheduledMessageDao
     abstract fun voicemailDao(): VoicemailDao
+    abstract fun callRecordingDao(): CallRecordingDao
 }

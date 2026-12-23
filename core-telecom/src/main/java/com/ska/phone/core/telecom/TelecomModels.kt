@@ -53,7 +53,10 @@ data class UnifiedCallState(
     val startedAtMillis: Long = 0L,
     val statusMessage: String? = null,
     val isSpamWarning: Boolean = false,
-    val spamDetail: String? = null
+    val spamDetail: String? = null,
+    val isRecording: Boolean = false,
+    val isRecordingTwoWay: Boolean = false,
+    val recordingStartedAtMillis: Long = 0L
 )
 
 data class CallLogEntry(
@@ -118,7 +121,9 @@ data class DeviceContact(
     val email: String = "",
     val note: String = "",
     val photoUri: String? = null,
-    val storageTarget: ContactStorageTarget = ContactStorageTarget.DevicePhone
+    val storageTarget: ContactStorageTarget = ContactStorageTarget.DevicePhone,
+    val isFavorite: Boolean = false,
+    val isSaved: Boolean = true
 )
 
 data class LabeledPhoneNumber(

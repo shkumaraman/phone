@@ -68,8 +68,10 @@ import androidx.navigation.compose.rememberNavController
 import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.telecom.CallPhase
 import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.LabeledPhoneNumber
 import com.ska.phone.core.telecom.findByPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
+import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.feature.dialer.ClearCallHistoryDialog
 import com.ska.phone.feature.dialer.ContactDetailScreen
 import com.ska.phone.feature.dialer.ContactsScreen
@@ -85,6 +87,7 @@ import com.ska.phone.feature.messages.MessagesViewModel
 import com.ska.phone.feature.messages.NewChatScreen
 import com.ska.phone.feature.settings.AdvancedSignalingScreen
 import com.ska.phone.feature.settings.BlockedNumbersScreen
+import com.ska.phone.feature.settings.CallRecordingSettingsScreen
 import com.ska.phone.feature.settings.CallingAccountsScreen
 import com.ska.phone.feature.settings.PermissionsManagerScreen
 import com.ska.phone.feature.settings.SettingsScreen
@@ -106,6 +109,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object RouteCallingAccounts
 @Serializable data object RouteSoundVibration
 @Serializable data object RouteVoicemail
+@Serializable data object RouteCallRecording
 @Serializable data object RouteBlockedNumbers
 @Serializable data object RoutePermissionsManager
 @Serializable data object RouteAdvancedSignaling
@@ -151,6 +155,10 @@ fun PhoneAppScaffold(
     val pendingVoicemailPrompt by callViewModel.pendingVoicemailPrompt.collectAsStateWithLifecycle()
     val callVoicemailPlayback by callViewModel.voicemailPlaybackState.collectAsStateWithLifecycle()
     val settingsVoicemailPlayback by settingsViewModel.voicemailPlaybackState.collectAsStateWithLifecycle()
+    val callRecordingState by callViewModel.recordingState.collectAsStateWithLifecycle()
+    val recentsRecordingPlayback by dialerViewModel.recordingPlaybackState.collectAsStateWithLifecycle()
+    val settingsRecordingPlayback by settingsViewModel.callRecordingPlaybackState.collectAsStateWithLifecycle()
+    val contactDetailContext by dialerViewModel.contactDetailContext.collectAsStateWithLifecycle()
     val callFeedback by callViewModel.messageFeedback.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -207,6 +215,20 @@ fun PhoneAppScaffold(
             pendingVideoToggleInCall = false
             coroutineScope.launch {
                 snackbarHostState.showSnackbar("Camera permission is needed for video calling")
+            }
+        }
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        settingsViewModel.refreshSystemState()
+        dialerViewModel.refreshAll()
+        if (granted) {
+            callViewModel.toggleCallRecording()
+        } else {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Microphone permission is needed to record calls")
             }
         }
     }
@@ -407,6 +429,27 @@ fun PhoneAppScaffold(
                                     prefillContactNumber = number
                                     navController.navigate(RouteCreateEditContact)
                                 },
+                                onOpenContact = { entry ->
+                                    val saved = dialerState.contacts.findByPhoneNumber(entry.number)
+                                    val target = saved ?: DeviceContact(
+                                        id = "unsaved:${normalizePhoneNumber(entry.number)}",
+                                        rawContactId = null,
+                                        firstName = "",
+                                        lastName = "",
+                                        displayName = entry.name.ifBlank { entry.number },
+                                        numbers = listOf(
+                                            LabeledPhoneNumber(
+                                                number = entry.number,
+                                                label = if (entry.channel == CallChannel.VOIP) "VoIP" else "Mobile"
+                                            )
+                                        ),
+                                        photoUri = entry.photoUri,
+                                        isFavorite = dialerState.favoriteNumbers.any { phoneNumbersMatch(it, entry.number) },
+                                        isSaved = false
+                                    )
+                                    selectedContact = target
+                                    navController.navigate(RouteContactDetail)
+                                },
                                 onSaveNote = dialerViewModel::saveCallNote,
                                 onSaveCallerFeedback = dialerViewModel::saveCallerFeedback,
                                 onClearCallerFeedback = dialerViewModel::clearCallerFeedback,
@@ -422,7 +465,12 @@ fun PhoneAppScaffold(
                                     dialerViewModel.refreshAll()
                                     showHelpFeedbackSheet = true
                                 },
-                                onMessageToast = toastMessage
+                                onMessageToast = toastMessage,
+                                recordingPlaybackState = recentsRecordingPlayback,
+                                onToggleRecordingPlayback = dialerViewModel::toggleRecordingPlayback,
+                                onSeekRecording = dialerViewModel::seekRecording,
+                                onDeleteRecording = dialerViewModel::deleteRecording,
+                                createRecordingShareIntent = dialerViewModel::createRecordingShareIntent
                             )
                         }
 
@@ -464,20 +512,44 @@ fun PhoneAppScaffold(
 
                         composable<RouteContactDetail> {
                             val current = selectedContact?.let { sel ->
-                                dialerState.contacts.firstOrNull { it.id == sel.id } ?: sel
+                                val matchedSaved = if (sel.isSaved) {
+                                    dialerState.contacts.firstOrNull { it.id == sel.id }
+                                } else {
+                                    sel.numbers.firstOrNull()?.number?.let { num ->
+                                        dialerState.contacts.findByPhoneNumber(num)
+                                    }
+                                }
+                                matchedSaved ?: sel.copy(
+                                    isFavorite = sel.numbers.any { num ->
+                                        dialerState.favoriteNumbers.any { fav -> phoneNumbersMatch(fav, num.number) }
+                                    }
+                                )
                             }
                             if (current != null) {
                                 val primaryNum = current.numbers.firstOrNull()?.number.orEmpty()
                                 val isBlocked = dialerState.blockedNumbers.contains(normalizePhoneNumber(primaryNum))
+                                LaunchedEffect(current.id, primaryNum, current.isSaved, dialerState.hasReadContacts) {
+                                    dialerViewModel.loadContactDetailContext(current)
+                                }
                                 ContactDetailScreen(
                                     contact = current,
                                     isBlocked = isBlocked,
                                     selectedSimId = dialerState.selectedSimId,
                                     storageTargets = dialerState.storageTargets,
+                                    callHistory = dialerState.callLog,
+                                    recordings = dialerState.callRecordings,
+                                    detailContext = contactDetailContext,
+                                    recordingPlaybackState = recentsRecordingPlayback,
                                     onBack = { navController.popBackStack() },
+                                    onToggleFavorite = { dialerViewModel.toggleFavorite(current) },
                                     onEdit = {
                                         editingContact = current
                                         prefillContactNumber = ""
+                                        navController.navigate(RouteCreateEditContact)
+                                    },
+                                    onSaveUnsavedContact = {
+                                        editingContact = null
+                                        prefillContactNumber = primaryNum
                                         navController.navigate(RouteCreateEditContact)
                                     },
                                     onDelete = {
@@ -504,6 +576,13 @@ fun PhoneAppScaffold(
                                         messagesViewModel.openThread(number)
                                         navController.navigate(RouteMessageThread)
                                     },
+                                    onRequestSmsPermission = {
+                                        permissionsLauncher.launch(arrayOf(Manifest.permission.READ_SMS))
+                                    },
+                                    onToggleRecordingPlayback = dialerViewModel::toggleRecordingPlayback,
+                                    onSeekRecording = dialerViewModel::seekRecording,
+                                    onDeleteRecording = dialerViewModel::deleteRecording,
+                                    createRecordingShareIntent = dialerViewModel::createRecordingShareIntent,
                                     onMessageToast = toastMessage
                                 )
                             } else {
@@ -620,6 +699,9 @@ fun PhoneAppScaffold(
                                 onOpenVoicemail = {
                                     navController.navigate(RouteVoicemail)
                                 },
+                                onOpenCallRecording = {
+                                    navController.navigate(RouteCallRecording)
+                                },
                                 onOpenPermissionsManager = {
                                     settingsViewModel.refreshSystemState()
                                     navController.navigate(RoutePermissionsManager)
@@ -679,6 +761,25 @@ fun PhoneAppScaffold(
                                 onDeleteVoicemail = settingsViewModel::deleteVoicemail,
                                 onStopPlayback = settingsViewModel::stopVoicemailPlayback,
                                 onVoipCall = { number -> callViewModel.placeVoipCall(number, dialerState.selectedSimId) },
+                                onMessageToast = toastMessage,
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
+
+                        composable<RouteCallRecording> {
+                            CallRecordingSettingsScreen(
+                                state = settingsState,
+                                playbackState = settingsRecordingPlayback,
+                                onSetAutoDeleteDays = settingsViewModel::setCallRecordingAutoDeleteDays,
+                                onSetAlwaysRecordUnknown = settingsViewModel::setAlwaysRecordUnknown,
+                                onAddAlwaysRecordNumber = settingsViewModel::addAlwaysRecordNumber,
+                                onRemoveAlwaysRecordNumber = settingsViewModel::removeAlwaysRecordNumber,
+                                onTogglePlayback = settingsViewModel::toggleCallRecordingPlayback,
+                                onSeek = settingsViewModel::seekCallRecording,
+                                onStopPlayback = settingsViewModel::stopCallRecordingPlayback,
+                                onDeleteRecording = settingsViewModel::deleteCallRecording,
+                                onDeleteAllRecordings = settingsViewModel::deleteAllCallRecordings,
+                                createShareIntent = settingsViewModel::createCallRecordingShareIntent,
                                 onMessageToast = toastMessage,
                                 onBack = { navController.popBackStack() }
                             )
@@ -755,7 +856,7 @@ fun PhoneAppScaffold(
     }
 
     val hasActiveCall = activeCall.phase != CallPhase.IDLE && activeCall.phase != CallPhase.ENDED
-    val enrichedActiveCall = remember(activeCall, dialerState.contacts, dialerState.callerTags) {
+    val enrichedActiveCall = remember(activeCall, callRecordingState, dialerState.contacts, dialerState.callerTags) {
         val matched = dialerState.contacts.findByPhoneNumber(activeCall.remoteNumber)
         val matchedTag = if (activeCall.remoteNumber.isNotBlank()) {
             dialerState.callerTags.values.firstOrNull { tag ->
@@ -784,7 +885,10 @@ fun PhoneAppScaffold(
             remotePhotoUri = activeCall.remotePhotoUri ?: matched?.photoUri,
             remoteLabel = activeCall.remoteLabel ?: tagBadge,
             isSpamWarning = isSpam,
-            spamDetail = spamDetail
+            spamDetail = spamDetail,
+            isRecording = callRecordingState.isRecording,
+            isRecordingTwoWay = callRecordingState.isTwoWay,
+            recordingStartedAtMillis = callRecordingState.startedAtMillis
         )
     }
 
@@ -873,6 +977,21 @@ fun PhoneAppScaffold(
             onToggleMute = callViewModel::toggleMute,
             onToggleSpeaker = callViewModel::toggleSpeaker,
             onToggleHold = callViewModel::toggleHold,
+            onToggleRecording = {
+                if (callRecordingState.isRecording) {
+                    callViewModel.toggleCallRecording(overlayCallState.remoteName)
+                } else {
+                    val hasMic = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasMic) {
+                        callViewModel.toggleCallRecording(overlayCallState.remoteName)
+                    } else {
+                        recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            },
             onToggleCamera = callViewModel::toggleCamera,
             onSwitchCamera = callViewModel::switchCamera,
             onSwap = callViewModel::swapCalls,

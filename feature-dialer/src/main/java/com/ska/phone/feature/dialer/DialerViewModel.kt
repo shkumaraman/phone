@@ -11,6 +11,8 @@ import com.ska.phone.core.telecom.CallLogRepository
 import com.ska.phone.core.telecom.ContactPhotoCache
 import com.ska.phone.core.telecom.ContactSaveRequest
 import com.ska.phone.core.telecom.ContactStorageTarget
+import com.ska.phone.core.telecom.ConnectedAppInfo
+import com.ska.phone.core.telecom.ConnectedAppsHelper
 import com.ska.phone.core.telecom.ContactsRepository
 import com.ska.phone.core.telecom.DeviceContact
 import com.ska.phone.core.telecom.LabeledPhoneNumber
@@ -18,10 +20,15 @@ import com.ska.phone.core.telecom.ParsedVCardContact
 import com.ska.phone.core.telecom.RoleAndPermissionManager
 import com.ska.phone.core.telecom.SimManager
 import com.ska.phone.core.telecom.SimSlotInfo
+import com.ska.phone.core.telecom.SmsRepository
 import com.ska.phone.core.telecom.VCardHelper
 import com.ska.phone.core.telecom.findByPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
+import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
+import com.ska.phone.core.webrtc.CallRecordingEntity
+import com.ska.phone.core.webrtc.CallRecordingManager
+import com.ska.phone.core.webrtc.CallRecordingPlaybackState
 import com.ska.phone.core.webrtc.LocalDataRepository
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
@@ -32,6 +39,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,6 +80,23 @@ data class CallerFeedbackTag(
     }
 }
 
+data class ContactActivityMessage(
+    val id: String,
+    val address: String,
+    val body: String,
+    val timestampMillis: Long,
+    val isOutgoing: Boolean,
+    val isVoip: Boolean
+)
+
+data class ContactDetailContext(
+    val contactKey: String = "",
+    val hasReadSms: Boolean = false,
+    val recentMessages: List<ContactActivityMessage> = emptyList(),
+    val connectedApps: List<ConnectedAppInfo> = emptyList(),
+    val isLoading: Boolean = false
+)
+
 data class DialerUiState(
     val dialNumber: String = "",
     val simSlots: List<SimSlotInfo> = emptyList(),
@@ -82,8 +107,10 @@ data class DialerUiState(
     val recentsFilter: RecentsFilter = RecentsFilter.ALL,
     val callLog: List<CallLogEntry> = emptyList(),
     val callNotes: Map<String, String> = emptyMap(),
+    val callRecordings: List<CallRecordingEntity> = emptyList(),
     val callerTags: Map<String, CallerFeedbackTag> = emptyMap(),
     val blockedNumbers: Set<String> = emptySet(),
+    val favoriteNumbers: Set<String> = emptySet(),
     val contacts: List<DeviceContact> = emptyList(),
     val contactAccountFilter: ContactStorageTarget? = null,
     val duplicateGroups: List<DuplicateContactGroup> = emptyList(),
@@ -114,11 +141,18 @@ class DialerViewModel @Inject constructor(
     private val roleAndPermissionManager: RoleAndPermissionManager,
     private val localDataRepository: LocalDataRepository,
     private val preferencesDataStore: AppPreferencesDataStore,
-    private val webRtcCoordinator: WebRtcCoordinator
+    private val webRtcCoordinator: WebRtcCoordinator,
+    private val callRecordingManager: CallRecordingManager,
+    private val smsRepository: SmsRepository
 ) : ViewModel() {
+
+    val recordingPlaybackState: StateFlow<CallRecordingPlaybackState> = callRecordingManager.playbackState
 
     private val _uiState = MutableStateFlow(DialerUiState())
     val uiState: StateFlow<DialerUiState> = _uiState.asStateFlow()
+
+    private val _contactDetailContext = MutableStateFlow(ContactDetailContext())
+    val contactDetailContext: StateFlow<ContactDetailContext> = _contactDetailContext.asStateFlow()
 
     private val deviceCallsFlow = MutableStateFlow<List<CallLogEntry>>(emptyList())
     private val deviceContactsFlow = MutableStateFlow<List<DeviceContact>>(emptyList())
@@ -127,6 +161,11 @@ class DialerViewModel @Inject constructor(
         viewModelScope.launch {
             preferencesDataStore.ensureProvisioned()
             refreshAll()
+        }
+        viewModelScope.launch {
+            localDataRepository.callRecordings.collect { recordings ->
+                _uiState.update { it.copy(callRecordings = recordings) }
+            }
         }
         viewModelScope.launch {
             combine(
@@ -194,7 +233,14 @@ class DialerViewModel @Inject constructor(
                     )
                 }
 
+                val favNumbers = prefs.favoriteNumbers
                 val mergedContacts = (devContacts + mappedVirtualContacts)
+                    .map { contact ->
+                        val favLocal = contact.numbers.any { num ->
+                            favNumbers.any { fav -> phoneNumbersMatch(fav, num.number) }
+                        }
+                        contact.copy(isFavorite = contact.isFavorite || favLocal)
+                    }
                     .sortedBy { it.displayName.lowercase() }
 
                 val mergedCalls = (devCalls + mappedVirtualCalls)
@@ -225,6 +271,7 @@ class DialerViewModel @Inject constructor(
                         callNotes = noteMap,
                         callerTags = callerTagMap,
                         blockedNumbers = blockedSet,
+                        favoriteNumbers = favNumbers,
                         contacts = mergedContacts,
                         duplicateGroups = computedDuplicates,
                         dialpadTonesEnabled = prefs.dialpadTonesEnabled,
@@ -306,6 +353,104 @@ class DialerViewModel @Inject constructor(
         viewModelScope.launch {
             localDataRepository.saveCallNote(number, note)
             _uiState.update { it.copy(statusMessage = "Call note saved") }
+        }
+    }
+
+    fun toggleRecordingPlayback(recording: CallRecordingEntity) {
+        callRecordingManager.togglePlayback(recording)
+    }
+
+    fun seekRecording(recordingId: String, positionMillis: Int) {
+        callRecordingManager.seekTo(recordingId, positionMillis)
+    }
+
+    fun deleteRecording(recording: CallRecordingEntity) {
+        callRecordingManager.deleteRecording(recording)
+        _uiState.update { it.copy(statusMessage = "Recording deleted") }
+    }
+
+    fun createRecordingShareIntent(recording: CallRecordingEntity): android.content.Intent? {
+        return callRecordingManager.createShareIntent(recording)
+    }
+
+    fun loadContactDetailContext(contact: DeviceContact) {
+        val primaryNumber = contact.numbers.firstOrNull()?.number.orEmpty()
+        val key = "${contact.id}:$primaryNumber"
+        _contactDetailContext.value = ContactDetailContext(
+            contactKey = key,
+            hasReadSms = smsRepository.hasReadSms(),
+            isLoading = true
+        )
+        viewModelScope.launch {
+            val apps = ConnectedAppsHelper.resolveConnectedApps(context, contact, primaryNumber)
+            val canReadSms = smsRepository.hasReadSms()
+            val smsItems = if (canReadSms) {
+                contact.numbers.flatMap { num ->
+                    runCatching { smsRepository.getMessagesForAddress(num.number) }.getOrDefault(emptyList())
+                }.distinctBy { it.id }.map { sms ->
+                    ContactActivityMessage(
+                        id = "sms_${sms.id}",
+                        address = sms.address,
+                        body = sms.body.ifBlank { if (!sms.mediaUri.isNullOrBlank()) "Media message" else "" },
+                        timestampMillis = sms.timestampMillis,
+                        isOutgoing = sms.isOutgoing,
+                        isVoip = false
+                    )
+                }
+            } else {
+                emptyList()
+            }
+            val voipItems = runCatching {
+                localDataRepository.allWebRtcMessages.first()
+            }.getOrDefault(emptyList()).filter { msg ->
+                contact.numbers.any { num -> phoneNumbersMatch(num.number, msg.peerNumber) }
+            }.map { msg ->
+                ContactActivityMessage(
+                    id = "voip_${msg.id}",
+                    address = msg.peerNumber,
+                    body = msg.body.ifBlank { if (!msg.mediaUri.isNullOrBlank()) "Media message" else "" },
+                    timestampMillis = msg.timestampMillis,
+                    isOutgoing = msg.isOutgoing,
+                    isVoip = true
+                )
+            }
+            val mergedMsgs = (smsItems + voipItems)
+                .filter { it.body.isNotBlank() }
+                .sortedByDescending { it.timestampMillis }
+                .take(20)
+
+            if (_contactDetailContext.value.contactKey == key) {
+                _contactDetailContext.value = ContactDetailContext(
+                    contactKey = key,
+                    hasReadSms = canReadSms,
+                    recentMessages = mergedMsgs,
+                    connectedApps = apps,
+                    isLoading = false
+                )
+            }
+        }
+    }
+
+    fun toggleFavorite(contact: DeviceContact) {
+        val nextFav = !contact.isFavorite
+        viewModelScope.launch {
+            contact.numbers.forEach { num ->
+                val norm = normalizePhoneNumber(num.number)
+                if (norm.isNotBlank()) {
+                    preferencesDataStore.setFavoriteNumber(norm, nextFav)
+                }
+            }
+            if (contact.isSaved && contact.storageTarget !is ContactStorageTarget.VoipVirtual) {
+                deviceContactsFlow.update { list ->
+                    list.map { existing ->
+                        if (existing.id == contact.id) existing.copy(isFavorite = nextFav) else existing
+                    }
+                }
+                contactsRepository.setContactStarred(contact.id, nextFav)
+            }
+            _uiState.update {
+                it.copy(statusMessage = if (nextFav) "Added to Favorites" else "Removed from Favorites")
+            }
         }
     }
 
