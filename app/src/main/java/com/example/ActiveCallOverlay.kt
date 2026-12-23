@@ -18,8 +18,10 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,10 +40,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.automirrored.outlined.Message
 import androidx.compose.material.icons.filled.AddIcCall
@@ -51,6 +57,7 @@ import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreVert
@@ -72,6 +79,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -94,11 +102,14 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -188,6 +199,7 @@ fun ActiveCallOverlay(
 ) {
     val context = LocalContext.current
     var showDtmfSheet by remember { mutableStateOf(false) }
+    var enteredDtmf by remember(callState.remoteNumber, callState.startedAtMillis) { mutableStateOf("") }
     var showMoreMenu by remember(callState.phase) { mutableStateOf(false) }
     var showQuickReplySheet by remember(callState.phase) { mutableStateOf(false) }
     var elapsedSeconds by remember(callState.startedAtMillis, callState.phase) { mutableLongStateOf(0L) }
@@ -884,40 +896,223 @@ fun ActiveCallOverlay(
     }
 
     if (showDtmfSheet) {
-        val rows = listOf(listOf('1', '2', '3'), listOf('4', '5', '6'), listOf('7', '8', '9'), listOf('*', '0', '#'))
+        val dtmfSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val haptics = LocalHapticFeedback.current
+        val digitScrollState = rememberScrollState()
+        val keyRows = listOf(
+            listOf('1' to "", '2' to "ABC", '3' to "DEF"),
+            listOf('4' to "GHI", '5' to "JKL", '6' to "MNO"),
+            listOf('7' to "PQRS", '8' to "TUV", '9' to "WXYZ"),
+            listOf('*' to "", '0' to "+", '#' to "")
+        )
+        LaunchedEffect(enteredDtmf) {
+            digitScrollState.animateScrollTo(digitScrollState.maxValue)
+        }
         ModalBottomSheet(
             onDismissRequest = { showDtmfSheet = false },
+            sheetState = dtmfSheetState,
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 12.dp)
+                    .widthIn(max = 460.dp)
+                    .align(Alignment.CenterHorizontally)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 12.dp)
                     .windowInsetsPadding(WindowInsets.navigationBars),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("Keypad", style = MaterialTheme.typography.titleMedium)
-                rows.forEach { row ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .padding(bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Spacer(modifier = Modifier.size(48.dp))
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(digitScrollState)
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        row.forEach { ch ->
-                            Surface(
-                                onClick = { onDtmfDigit(ch) },
-                                modifier = Modifier.size(64.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                shape = CircleShape
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(ch.toString(), fontSize = 22.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = if (enteredDtmf.isEmpty()) "Keypad" else enteredDtmf,
+                            style = MaterialTheme.typography.headlineMedium.copy(
+                                fontSize = if (enteredDtmf.isEmpty()) 22.sp else 28.sp,
+                                fontWeight = if (enteredDtmf.isEmpty()) FontWeight.Medium else FontWeight.SemiBold,
+                                letterSpacing = if (enteredDtmf.isEmpty()) 0.sp else 2.sp
+                            ),
+                            color = if (enteredDtmf.isEmpty()) {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.testTag("in_call_dtmf_display")
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .combinedClickable(
+                                role = Role.Button,
+                                enabled = enteredDtmf.isNotEmpty(),
+                                onClick = {
+                                    if (enteredDtmf.isNotEmpty()) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        enteredDtmf = enteredDtmf.dropLast(1)
+                                    }
+                                },
+                                onLongClick = {
+                                    if (enteredDtmf.isNotEmpty()) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        enteredDtmf = ""
+                                    }
+                                }
+                            )
+                            .testTag("in_call_dtmf_clear"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Backspace,
+                            contentDescription = "Clear entered digit. Hold to clear all",
+                            tint = if (enteredDtmf.isEmpty()) {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    keyRows.forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            row.forEach { (ch, letters) ->
+                                Surface(
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        enteredDtmf += ch
+                                        onDtmfDigit(ch)
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(56.dp)
+                                        .testTag("in_call_dtmf_key_$ch"),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(50)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text(
+                                            text = ch.toString(),
+                                            style = MaterialTheme.typography.headlineSmall.copy(
+                                                fontWeight = FontWeight.Medium,
+                                                fontSize = 23.sp
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        if (letters.isNotEmpty()) {
+                                            Text(
+                                                text = letters,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontSize = 9.sp,
+                                                    letterSpacing = 1.2.sp
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        onClick = { showDtmfSheet = false },
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp)
+                            .testTag("in_call_dtmf_hide")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Hide",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            showDtmfSheet = false
+                            onDeclineOrEnd()
+                        },
+                        shape = RoundedCornerShape(50),
+                        color = EndCallRed,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp)
+                            .testTag("in_call_dtmf_end_call")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CallEnd,
+                                contentDescription = "End call",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "End",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
             }
         }
     }

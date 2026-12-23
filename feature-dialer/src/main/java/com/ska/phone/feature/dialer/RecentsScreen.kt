@@ -1,5 +1,8 @@
 package com.ska.phone.feature.dialer
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.text.format.DateUtils
 import androidx.compose.animation.AnimatedVisibility
@@ -42,7 +45,9 @@ import androidx.compose.material.icons.outlined.Feedback
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
@@ -130,6 +135,7 @@ fun RecentsScreen(
     onVoipCall: (String) -> Unit,
     onVideoCall: (String) -> Unit,
     onMessage: (String) -> Unit,
+    onEditNumberBeforeCall: (String) -> Unit = {},
     onAddContact: (String) -> Unit,
     onOpenContact: (CallLogEntry) -> Unit = {},
     onOpenFavoriteContact: (DeviceContact) -> Unit = {},
@@ -456,6 +462,18 @@ fun RecentsScreen(
                             onVoipCall = { onVoipCall(entry.number) },
                             onVideoCall = { onVideoCall(entry.number) },
                             onMessage = { onMessage(entry.number) },
+                            onCopyNumber = {
+                                if (entry.number.isNotBlank()) {
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText("Phone number", entry.number))
+                                    onMessageToast("Number copied")
+                                }
+                            },
+                            onEditNumberBeforeCall = {
+                                if (entry.number.isNotBlank()) {
+                                    onEditNumberBeforeCall(entry.number)
+                                }
+                            },
                             onAddContact = { onAddContact(entry.number) },
                             onOpenContact = { onOpenContact(entry) },
                             onEditNote = {
@@ -825,6 +843,8 @@ private fun RecentCallCard(
     onVoipCall: () -> Unit,
     onVideoCall: () -> Unit,
     onMessage: () -> Unit,
+    onCopyNumber: () -> Unit,
+    onEditNumberBeforeCall: () -> Unit,
     onAddContact: () -> Unit,
     onOpenContact: () -> Unit,
     onEditNote: () -> Unit,
@@ -1131,6 +1151,24 @@ private fun RecentCallCard(
                 onClick = {
                     contextMenuExpanded = false
                     onMessage()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Copy number") },
+                leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
+                modifier = Modifier.testTag("recent_menu_copy_number"),
+                onClick = {
+                    contextMenuExpanded = false
+                    onCopyNumber()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Edit number before call") },
+                leadingIcon = { Icon(Icons.Filled.Dialpad, null) },
+                modifier = Modifier.testTag("recent_menu_edit_number"),
+                onClick = {
+                    contextMenuExpanded = false
+                    onEditNumberBeforeCall()
                 }
             )
             DropdownMenuItem(

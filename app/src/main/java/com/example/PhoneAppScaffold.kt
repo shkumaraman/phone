@@ -424,6 +424,13 @@ fun PhoneAppScaffold(
                                     messagesViewModel.openThread(number)
                                     navController.navigate(RouteMessageThread)
                                 },
+                                onEditNumberBeforeCall = { number ->
+                                    dialerViewModel.setDialNumber(number)
+                                    navController.navigate(RouteKeypad) {
+                                        popUpTo(RouteKeypad) { saveState = true }
+                                        launchSingleTop = true
+                                    }
+                                },
                                 onAddContact = { number ->
                                     editingContact = null
                                     prefillContactNumber = number
