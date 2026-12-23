@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,11 +18,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.AccountCircle
@@ -55,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -298,6 +303,8 @@ fun HelpFeedbackSheet(
     ) {
         buildString {
             appendLine("Phone App v$APP_VERSION_NAME")
+            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             appendLine("Virtual number: $formattedVirtual")
             appendLine("Device ID: $formattedDeviceId")
             appendLine("Signaling status: $signalingLabel")
@@ -308,13 +315,17 @@ fun HelpFeedbackSheet(
         }
     }
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -435,16 +446,26 @@ fun HelpFeedbackSheet(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     Button(
                         onClick = {
-                            val mailIntent = Intent(Intent.ACTION_SENDTO).apply {
-                                data = Uri.parse("mailto:$SUPPORT_EMAIL")
-                                putExtra(Intent.EXTRA_SUBJECT, "Phone App Feedback (v$APP_VERSION_NAME)")
-                                putExtra(Intent.EXTRA_TEXT, "\n\n---\n$diagnosticsText")
+                            val subject = "Phone App Feedback (v$APP_VERSION_NAME)"
+                            val body = "\n\n---\nDiagnostics\n$diagnosticsText"
+                            val mailtoUri = Uri.parse(
+                                "mailto:$SUPPORT_EMAIL?subject=${Uri.encode(subject)}&body=${Uri.encode(body)}"
+                            )
+                            val mailIntent = Intent(Intent.ACTION_SENDTO, mailtoUri).apply {
+                                putExtra(Intent.EXTRA_EMAIL, arrayOf(SUPPORT_EMAIL))
+                                putExtra(Intent.EXTRA_SUBJECT, subject)
+                                putExtra(Intent.EXTRA_TEXT, body)
                             }
                             try {
                                 context.startActivity(mailIntent)
                             } catch (_: Exception) {
-                                clipboard?.setPrimaryClip(ClipData.newPlainText("support_email", SUPPORT_EMAIL))
-                                onCopyMessage("Email app unavailable · address copied")
+                                clipboard?.setPrimaryClip(
+                                    ClipData.newPlainText(
+                                        "feedback_diagnostics",
+                                        "$SUPPORT_EMAIL\n\n$diagnosticsText"
+                                    )
+                                )
+                                onCopyMessage("Email app unavailable · diagnostics copied")
                             }
                         },
                         shape = RoundedCornerShape(50),
@@ -696,6 +717,7 @@ fun SimCallFallbackSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {

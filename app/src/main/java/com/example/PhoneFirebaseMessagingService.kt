@@ -11,6 +11,8 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import com.ska.phone.core.telecom.OtpCopyActionReceiver
+import com.ska.phone.core.telecom.SmartMessageParser
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import dagger.hilt.android.AndroidEntryPoint
@@ -67,7 +69,21 @@ class PhoneFirebaseMessagingService : FirebaseMessagingService() {
                     !mediaBase64.isNullOrBlank() -> "Photo"
                     else -> body.ifBlank { "New SMSIP message" }
                 }
-                postMessageNotification(from, preview)
+                postMessageNotification(from, preview, body)
+            }
+            "voicemail" -> {
+                val from = data["from"].orEmpty().ifBlank { data["from_number"].orEmpty() }
+                val duration = data["duration_seconds"]?.toIntOrNull() ?: 0
+                serviceScope.launch {
+                    webRtcCoordinator.syncVoicemailInbox()
+                }
+                val displayFrom = if (from.isNotBlank()) {
+                    IndianVirtualNumberGenerator.formatDisplay(from)
+                } else {
+                    "VoIP caller"
+                }
+                val label = if (duration > 0) "New voicemail (${duration}s) from $displayFrom" else "New voicemail from $displayFrom"
+                postGenericNotification("VoIP Voicemail", label)
             }
             else -> {
                 val title = message.notification?.title ?: data["title"].orEmpty().ifBlank { getString(R.string.app_name) }
@@ -123,7 +139,7 @@ class PhoneFirebaseMessagingService : FirebaseMessagingService() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun postMessageNotification(fromNumber: String, preview: String) {
+    private fun postMessageNotification(fromNumber: String, preview: String, rawBody: String = preview) {
         if (!canPostNotifications()) return
         val displayFrom = if (fromNumber.isNotBlank()) {
             IndianVirtualNumberGenerator.formatDisplay(fromNumber)
@@ -142,16 +158,32 @@ class PhoneFirebaseMessagingService : FirebaseMessagingService() {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification = NotificationCompat.Builder(this, "phone_messages")
+        val builder = NotificationCompat.Builder(this, "phone_messages")
             .setSmallIcon(android.R.drawable.sym_action_chat)
             .setContentTitle(displayFrom)
             .setContentText(preview)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
-            .build()
-        NotificationManagerCompat.from(this).notify(requestCode, notification)
+
+        val otp = SmartMessageParser.extractOtp(rawBody)
+        if (!otp.isNullOrBlank()) {
+            val copyIntent = Intent(this, OtpCopyActionReceiver::class.java).apply {
+                action = OtpCopyActionReceiver.ACTION_COPY_OTP
+                putExtra(OtpCopyActionReceiver.EXTRA_OTP, otp)
+            }
+            val copyPendingIntent = PendingIntent.getBroadcast(
+                this,
+                (requestCode * 31) xor otp.hashCode(),
+                copyIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, "Copy $otp", copyPendingIntent)
+        }
+
+        NotificationManagerCompat.from(this).notify(requestCode, builder.build())
     }
 
     @SuppressLint("MissingPermission")

@@ -123,3 +123,70 @@ data class IceServerDto(
 data class IceServersResponse(
     @Json(name = "ice_servers") val iceServers: List<IceServerDto> = emptyList()
 )
+
+@JsonClass(generateAdapter = true)
+data class UploadGreetingRequest(
+    @Json(name = "owner_number") val ownerNumber: String,
+    @Json(name = "audio_base64") val audioBase64: String,
+    @Json(name = "mime_type") val mimeType: String = "audio/mp4",
+    @Json(name = "duration_seconds") val durationSeconds: Int = 0
+)
+
+@JsonClass(generateAdapter = true)
+data class VoicemailGreetingDto(
+    @Json(name = "owner_number") val ownerNumber: String,
+    @Json(name = "audio_base64") val audioBase64: String,
+    @Json(name = "mime_type") val mimeType: String = "audio/mp4",
+    @Json(name = "duration_seconds") val durationSeconds: Int = 0,
+    @Json(name = "updated_at") val updatedAt: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class UploadGreetingResponse(
+    val status: String = "ok",
+    @Json(name = "owner_number") val ownerNumber: String = "",
+    @Json(name = "duration_seconds") val durationSeconds: Int = 0,
+    @Json(name = "updated_at") val updatedAt: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class LeaveVoicemailRequest(
+    val id: String,
+    @Json(name = "from_number") val fromNumber: String,
+    @Json(name = "to_number") val toNumber: String,
+    @Json(name = "audio_base64") val audioBase64: String,
+    @Json(name = "mime_type") val mimeType: String = "audio/mp4",
+    @Json(name = "duration_seconds") val durationSeconds: Int = 0,
+    val timestamp: Long
+)
+
+@JsonClass(generateAdapter = true)
+data class VoicemailDto(
+    val id: String,
+    @Json(name = "from_number") val fromNumber: String,
+    @Json(name = "to_number") val toNumber: String,
+    @Json(name = "audio_base64") val audioBase64: String,
+    @Json(name = "mime_type") val mimeType: String = "audio/mp4",
+    @Json(name = "duration_seconds") val durationSeconds: Int = 0,
+    @Json(name = "created_at") val createdAt: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class ReceiptAckRequest(
+    @Json(name = "receipt_type") val receiptType: String,
+    @Json(name = "message_id") val messageId: String,
+    @Json(name = "from_number") val fromNumber: String,
+    @Json(name = "to_number") val toNumber: String,
+    val status: String,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+@JsonClass(generateAdapter = true)
+data class PendingReceiptDto(
+    val type: String,
+    val id: String,
+    val from: String,
+    val to: String,
+    val status: String,
+    val timestamp: Long = 0L
+)

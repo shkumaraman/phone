@@ -16,15 +16,23 @@ import com.ska.phone.core.telecom.SimManager
 import com.ska.phone.core.telecom.SimSlotInfo
 import com.ska.phone.core.telecom.SmsEventBus
 import com.ska.phone.core.telecom.SmsRepository
+import android.graphics.Bitmap
+import com.ska.phone.core.telecom.SmartMessageParser
 import com.ska.phone.core.telecom.findByPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
+import com.ska.phone.core.webrtc.LinkPreviewData
+import com.ska.phone.core.webrtc.LinkPreviewFetcher
 import com.ska.phone.core.webrtc.LocalDataRepository
+import com.ska.phone.core.webrtc.ScheduledMessageEntity
+import com.ska.phone.core.webrtc.ScheduledMessageScheduler
+import com.ska.phone.core.webrtc.ScheduledMessageStatus
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import com.ska.phone.core.webrtc.WebRtcMessageStatus
 import com.ska.phone.core.webrtc.network.PeerAvailability
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
+import java.util.UUID
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
@@ -94,6 +102,10 @@ data class MessagesUiState(
     val pendingFallbackBody: String? = null,
     val pendingFallbackAttachment: PendingMediaAttachment? = null,
     val pendingMmsFallback: PendingMmsFallback? = null,
+    val isReadOnlyThread: Boolean = false,
+    val isCallableThread: Boolean = true,
+    val linkPreviews: Map<String, LinkPreviewData> = emptyMap(),
+    val scheduledMessages: List<ScheduledMessageEntity> = emptyList(),
     val statusMessage: String? = null
 )
 
@@ -105,7 +117,9 @@ class MessagesViewModel @Inject constructor(
     private val contactsRepository: ContactsRepository,
     private val localDataRepository: LocalDataRepository,
     private val preferencesDataStore: AppPreferencesDataStore,
-    private val webRtcCoordinator: WebRtcCoordinator
+    private val webRtcCoordinator: WebRtcCoordinator,
+    private val linkPreviewFetcher: LinkPreviewFetcher,
+    private val scheduledMessageScheduler: ScheduledMessageScheduler
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MessagesUiState())
@@ -116,9 +130,15 @@ class MessagesViewModel @Inject constructor(
     private val deviceContactsFlow = MutableStateFlow<List<DeviceContact>>(emptyList())
     private val activePeerFlow = MutableStateFlow("")
     private var peerLookupJob: Job? = null
+    private val requestedPreviewUrls = mutableSetOf<String>()
 
     init {
         refreshInbox()
+        viewModelScope.launch {
+            localDataRepository.scheduledMessages.collect { items ->
+                _uiState.update { it.copy(scheduledMessages = items) }
+            }
+        }
         viewModelScope.launch {
             webRtcCoordinator.peerStatusEvents.collect { (peer, availability) ->
                 val active = _uiState.value.activePeerAddress
@@ -276,8 +296,36 @@ class MessagesViewModel @Inject constructor(
                 }
             }.collect { merged ->
                 _uiState.update { it.copy(activeMessages = merged) }
+                requestLinkPreviewsFor(merged)
             }
         }
+    }
+
+    private fun requestLinkPreviewsFor(messages: List<UnifiedMessageItem>) {
+        val urlsToFetch = messages
+            .flatMap { SmartMessageParser.extractUrls(it.body) }
+            .map { it.value }
+            .distinct()
+            .filter { url ->
+                synchronized(requestedPreviewUrls) {
+                    requestedPreviewUrls.add(url)
+                }
+            }
+        if (urlsToFetch.isEmpty()) return
+        urlsToFetch.forEach { url ->
+            viewModelScope.launch {
+                val preview = linkPreviewFetcher.fetchPreview(url)
+                if (preview != null) {
+                    _uiState.update { state ->
+                        state.copy(linkPreviews = state.linkPreviews + (url to preview))
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun loadPreviewBitmap(imageUrl: String): Bitmap? {
+        return linkPreviewFetcher.fetchPreviewBitmap(imageUrl)
     }
 
     fun refreshInbox() {
@@ -332,26 +380,38 @@ class MessagesViewModel @Inject constructor(
             phoneNumbersMatch(it.peerAddress, cleaned)
         }
         val matchedContact = _uiState.value.contacts.findByPhoneNumber(cleaned)
+        val isReadOnly = SmartMessageParser.isReadOnlySender(cleaned)
+        val isCallable = SmartMessageParser.isCallableSender(cleaned)
         _uiState.update { state ->
             state.copy(
                 activePeerAddress = cleaned,
                 activePeerName = matchedContact?.displayName ?: existingThread?.displayName ?: cleaned,
                 activePeerPhotoUri = matchedContact?.photoUri ?: existingThread?.photoUri,
-                activePeerAvailability = PeerAvailability.CHECKING,
-                composerChannel = preferredChannel ?: existingThread?.channel ?: state.composerChannel
+                activePeerAvailability = if (isReadOnly) PeerAvailability.UNREGISTERED else PeerAvailability.CHECKING,
+                composerChannel = if (isReadOnly) CallChannel.SIM else (preferredChannel ?: existingThread?.channel ?: state.composerChannel),
+                isReadOnlyThread = isReadOnly,
+                isCallableThread = isCallable
             )
         }
         peerLookupJob?.cancel()
-        peerLookupJob = viewModelScope.launch {
-            val availability = webRtcCoordinator.checkPeerAvailability(cleaned)
-            if (phoneNumbersMatch(activePeerFlow.value, cleaned)) {
-                applyPeerAvailability(availability, notifyIfDisabled = false)
+        if (!isReadOnly) {
+            peerLookupJob = viewModelScope.launch {
+                val availability = webRtcCoordinator.checkPeerAvailability(cleaned)
+                if (phoneNumbersMatch(activePeerFlow.value, cleaned)) {
+                    applyPeerAvailability(availability, notifyIfDisabled = false)
+                }
             }
         }
         viewModelScope.launch {
             loadSmsThread(cleaned)
             smsRepository.markThreadRead(cleaned)
-            localDataRepository.markWebRtcConversationRead(cleaned)
+            if (!isReadOnly) {
+                webRtcCoordinator.setActiveOpenChatPeer(cleaned)
+                webRtcCoordinator.markConversationReadAndNotify(cleaned)
+            } else {
+                webRtcCoordinator.setActiveOpenChatPeer("")
+                localDataRepository.markWebRtcConversationRead(cleaned)
+            }
         }
     }
 
@@ -359,6 +419,7 @@ class MessagesViewModel @Inject constructor(
         peerLookupJob?.cancel()
         peerLookupJob = null
         activePeerFlow.value = ""
+        webRtcCoordinator.setActiveOpenChatPeer("")
         smsThreadMessagesFlow.value = emptyList()
         _uiState.update {
             it.copy(
@@ -366,6 +427,8 @@ class MessagesViewModel @Inject constructor(
                 activePeerName = "",
                 activePeerPhotoUri = null,
                 activePeerAvailability = PeerAvailability.UNKNOWN,
+                isReadOnlyThread = false,
+                isCallableThread = true,
                 pendingAttachment = null,
                 pendingFallbackBody = null,
                 pendingFallbackAttachment = null,
@@ -473,6 +536,10 @@ class MessagesViewModel @Inject constructor(
         val peer = _uiState.value.activePeerAddress
         val attachment = _uiState.value.pendingAttachment
         if ((trimmed.isEmpty() && attachment == null) || peer.isBlank()) return
+        if (_uiState.value.isReadOnlyThread || SmartMessageParser.isReadOnlySender(peer)) {
+            _uiState.update { it.copy(statusMessage = "You can't reply to this sender") }
+            return
+        }
 
         _uiState.update { it.copy(pendingAttachment = null) }
 
@@ -673,8 +740,115 @@ class MessagesViewModel @Inject constructor(
         }
     }
 
+    fun scheduleMessage(body: String, scheduledAtMillis: Long) {
+        val trimmed = body.trim()
+        val peer = _uiState.value.activePeerAddress
+        val peerName = _uiState.value.activePeerName.ifBlank { peer }
+        if (trimmed.isEmpty() || peer.isBlank()) return
+        if (_uiState.value.isReadOnlyThread || SmartMessageParser.isReadOnlySender(peer)) {
+            _uiState.update { it.copy(statusMessage = "You can't schedule messages to this sender") }
+            return
+        }
+        val channel = _uiState.value.composerChannel
+        val simId = if (channel == CallChannel.SIM) _uiState.value.selectedSimId else null
+        val id = "sched_${UUID.randomUUID()}"
+        val entity = ScheduledMessageEntity(
+            id = id,
+            peerAddress = peer,
+            peerName = peerName,
+            body = trimmed,
+            channel = channel.name,
+            simSubscriptionId = simId,
+            scheduledAtMillis = scheduledAtMillis,
+            status = ScheduledMessageStatus.SCHEDULED.name
+        )
+        viewModelScope.launch {
+            localDataRepository.saveScheduledMessage(entity)
+            scheduledMessageScheduler.schedule(id, scheduledAtMillis)
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Message scheduled via ${if (channel == CallChannel.VOIP) "SMSIP" else "SIM SMS"}"
+                )
+            }
+        }
+    }
+
+    fun rescheduleMessage(id: String, newTimeMillis: Long) {
+        viewModelScope.launch {
+            val existing = localDataRepository.getScheduledMessageById(id) ?: return@launch
+            val updated = existing.copy(
+                scheduledAtMillis = newTimeMillis,
+                status = ScheduledMessageStatus.SCHEDULED.name,
+                errorMessage = null
+            )
+            localDataRepository.saveScheduledMessage(updated)
+            scheduledMessageScheduler.schedule(id, newTimeMillis)
+            _uiState.update { it.copy(statusMessage = "Message rescheduled") }
+        }
+    }
+
+    fun cancelScheduledMessage(id: String) {
+        viewModelScope.launch {
+            scheduledMessageScheduler.cancel(id)
+            localDataRepository.updateScheduledMessageStatus(id, ScheduledMessageStatus.CANCELLED)
+            _uiState.update { it.copy(statusMessage = "Scheduled message cancelled") }
+        }
+    }
+
+    fun deleteScheduledMessage(id: String) {
+        viewModelScope.launch {
+            scheduledMessageScheduler.cancel(id)
+            localDataRepository.deleteScheduledMessage(id)
+            _uiState.update { it.copy(statusMessage = "Removed from queue") }
+        }
+    }
+
+    fun sendScheduledMessageNow(id: String) {
+        viewModelScope.launch {
+            val item = localDataRepository.getScheduledMessageById(id) ?: return@launch
+            scheduledMessageScheduler.cancel(id)
+            val isVoip = item.channel.equals(CallChannel.VOIP.name, ignoreCase = true)
+            if (isVoip) {
+                val res = webRtcCoordinator.sendVoipMessage(peerNumber = item.peerAddress, body = item.body)
+                if (res.status == WebRtcMessageStatus.FAILED) {
+                    localDataRepository.updateScheduledMessageStatus(
+                        id,
+                        ScheduledMessageStatus.FAILED,
+                        "Failed to send via SMSIP"
+                    )
+                    _uiState.update { it.copy(statusMessage = "Failed to send via SMSIP") }
+                } else {
+                    localDataRepository.updateScheduledMessageStatus(id, ScheduledMessageStatus.SENT)
+                    _uiState.update { it.copy(statusMessage = "Sent via SMSIP") }
+                }
+            } else {
+                val res = smsRepository.sendSms(item.peerAddress, item.body, item.simSubscriptionId)
+                res.onSuccess {
+                    localDataRepository.updateScheduledMessageStatus(id, ScheduledMessageStatus.SENT)
+                    if (phoneNumbersMatch(_uiState.value.activePeerAddress, item.peerAddress)) {
+                        loadSmsThread(item.peerAddress)
+                    }
+                    refreshInbox()
+                    _uiState.update { it.copy(statusMessage = "Sent via SIM SMS") }
+                }.onFailure { err ->
+                    localDataRepository.updateScheduledMessageStatus(
+                        id,
+                        ScheduledMessageStatus.FAILED,
+                        err.message ?: "Unable to send SMS"
+                    )
+                    _uiState.update { it.copy(statusMessage = err.message ?: "Unable to send SMS") }
+                }
+            }
+        }
+    }
+
     fun clearStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    override fun onCleared() {
+        webRtcCoordinator.setActiveOpenChatPeer("")
+        super.onCleared()
     }
 
     private data class Quadruple<A, B, C, D>(

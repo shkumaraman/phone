@@ -44,7 +44,9 @@ data class AppPreferencesState(
     val visualVoicemailEnabled: Boolean = false,
     val dialpadTonesEnabled: Boolean = true,
     val callVibrationEnabled: Boolean = true,
-    val fcmToken: String = ""
+    val fcmToken: String = "",
+    val customVoicemailGreetingPath: String = "",
+    val customVoicemailGreetingDurationSec: Int = 0
 )
 
 @Singleton
@@ -67,6 +69,8 @@ class AppPreferencesDataStore @Inject constructor(
         val DIALPAD_TONES = booleanPreferencesKey("dialpad_tones")
         val CALL_VIBRATION = booleanPreferencesKey("call_vibration")
         val FCM_TOKEN = stringPreferencesKey("fcm_token")
+        val CUSTOM_VM_GREETING_PATH = stringPreferencesKey("custom_vm_greeting_path")
+        val CUSTOM_VM_GREETING_DURATION = intPreferencesKey("custom_vm_greeting_duration")
     }
 
     val preferencesFlow: Flow<AppPreferencesState> = context.phoneDataStore.data.map { prefs ->
@@ -93,7 +97,9 @@ class AppPreferencesDataStore @Inject constructor(
             visualVoicemailEnabled = prefs[Keys.VISUAL_VOICEMAIL] ?: false,
             dialpadTonesEnabled = prefs[Keys.DIALPAD_TONES] ?: true,
             callVibrationEnabled = prefs[Keys.CALL_VIBRATION] ?: true,
-            fcmToken = prefs[Keys.FCM_TOKEN].orEmpty()
+            fcmToken = prefs[Keys.FCM_TOKEN].orEmpty(),
+            customVoicemailGreetingPath = prefs[Keys.CUSTOM_VM_GREETING_PATH].orEmpty(),
+            customVoicemailGreetingDurationSec = prefs[Keys.CUSTOM_VM_GREETING_DURATION] ?: 0
         )
     }
 
@@ -183,5 +189,12 @@ class AppPreferencesDataStore @Inject constructor(
 
     suspend fun setFcmToken(token: String) {
         context.phoneDataStore.edit { it[Keys.FCM_TOKEN] = token.trim() }
+    }
+
+    suspend fun setCustomVoicemailGreeting(path: String, durationSeconds: Int) {
+        context.phoneDataStore.edit {
+            it[Keys.CUSTOM_VM_GREETING_PATH] = path.trim()
+            it[Keys.CUSTOM_VM_GREETING_DURATION] = durationSeconds.coerceAtLeast(0)
+        }
     }
 }

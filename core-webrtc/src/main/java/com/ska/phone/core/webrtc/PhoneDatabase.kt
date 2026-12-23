@@ -34,6 +34,7 @@ enum class WebRtcMessageStatus {
     SENDING,
     SENT,
     DELIVERED,
+    READ,
     FAILED
 }
 
@@ -113,6 +114,12 @@ interface WebRtcMessageDao {
     @Query("SELECT * FROM webrtc_messages WHERE status = :status ORDER BY timestampMillis ASC")
     suspend fun getByStatus(status: String): List<WebRtcMessageEntity>
 
+    @Query("SELECT * FROM webrtc_messages WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): WebRtcMessageEntity?
+
+    @Query("SELECT id FROM webrtc_messages WHERE peerNumber = :peerNumber AND isOutgoing = 0 AND isRead = 0")
+    suspend fun getUnreadIncomingIds(peerNumber: String): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: WebRtcMessageEntity)
 
@@ -168,6 +175,75 @@ interface CallerFeedbackDao {
     suspend fun deleteByNumber(number: String)
 }
 
+enum class ScheduledMessageStatus {
+    SCHEDULED,
+    SENT,
+    FAILED,
+    CANCELLED
+}
+
+@Entity(tableName = "scheduled_messages")
+data class ScheduledMessageEntity(
+    @PrimaryKey val id: String,
+    val peerAddress: String,
+    val peerName: String,
+    val body: String,
+    val channel: String,
+    val simSubscriptionId: Int? = null,
+    val scheduledAtMillis: Long,
+    val status: String = ScheduledMessageStatus.SCHEDULED.name,
+    val errorMessage: String? = null,
+    val createdAtMillis: Long = System.currentTimeMillis()
+)
+
+@Dao
+interface ScheduledMessageDao {
+    @Query("SELECT * FROM scheduled_messages ORDER BY scheduledAtMillis ASC")
+    fun observeAll(): Flow<List<ScheduledMessageEntity>>
+
+    @Query("SELECT * FROM scheduled_messages WHERE status = :status ORDER BY scheduledAtMillis ASC")
+    suspend fun getByStatus(status: String): List<ScheduledMessageEntity>
+
+    @Query("SELECT * FROM scheduled_messages WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): ScheduledMessageEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: ScheduledMessageEntity)
+
+    @Query("UPDATE scheduled_messages SET status = :status, errorMessage = :errorMessage WHERE id = :id")
+    suspend fun updateStatus(id: String, status: String, errorMessage: String? = null)
+
+    @Query("DELETE FROM scheduled_messages WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Entity(tableName = "voicemails")
+data class VoicemailEntity(
+    @PrimaryKey val id: String,
+    val peerNumber: String,
+    val peerName: String,
+    val audioUri: String,
+    val durationSeconds: Int,
+    val timestampMillis: Long,
+    val isRead: Boolean = false,
+    val isOutgoing: Boolean = false
+)
+
+@Dao
+interface VoicemailDao {
+    @Query("SELECT * FROM voicemails ORDER BY timestampMillis DESC")
+    fun observeAll(): Flow<List<VoicemailEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: VoicemailEntity)
+
+    @Query("UPDATE voicemails SET isRead = 1 WHERE id = :id")
+    suspend fun markRead(id: String)
+
+    @Query("DELETE FROM voicemails WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
 @Database(
     entities = [
         CallNoteEntity::class,
@@ -175,9 +251,11 @@ interface CallerFeedbackDao {
         WebRtcMessageEntity::class,
         VirtualCallRecordEntity::class,
         BlockedNumberEntity::class,
-        CallerFeedbackEntity::class
+        CallerFeedbackEntity::class,
+        ScheduledMessageEntity::class,
+        VoicemailEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class PhoneDatabase : RoomDatabase() {
@@ -187,4 +265,6 @@ abstract class PhoneDatabase : RoomDatabase() {
     abstract fun virtualCallRecordDao(): VirtualCallRecordDao
     abstract fun blockedNumberDao(): BlockedNumberDao
     abstract fun callerFeedbackDao(): CallerFeedbackDao
+    abstract fun scheduledMessageDao(): ScheduledMessageDao
+    abstract fun voicemailDao(): VoicemailDao
 }

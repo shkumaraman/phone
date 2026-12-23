@@ -54,7 +54,9 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Report
 import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.SwapCalls
 import androidx.compose.material.icons.filled.Videocam
@@ -209,7 +211,14 @@ fun ActiveCallOverlay(
     val isVoip = callState.channel == CallChannel.VOIP
     val showRemoteVideo = isVoip && callState.isVideoCall && remoteVideoTrack != null && eglBaseContext != null
     val showLocalPip = isVoip && callState.isCameraEnabled && localVideoTrack != null && eglBaseContext != null
-    val displayName = callState.remoteName.ifBlank { callState.remoteNumber }.ifBlank { "Unknown" }
+    val displayName = callState.remoteName.ifBlank { callState.remoteNumber }.ifBlank {
+        when {
+            callState.phase == CallPhase.RINGING_INCOMING -> "Incoming call"
+            isVoip -> "VoIP Call"
+            callState.phase == CallPhase.ENDED -> "Call ended"
+            else -> "Calling..."
+        }
+    }
     val showSubNumber = callState.remoteNumber.isNotBlank() && callState.remoteNumber != displayName
 
     BackHandler(enabled = !isInPipMode) {
@@ -257,7 +266,8 @@ fun ActiveCallOverlay(
                     ScallopedCallerAvatar(
                         name = displayName,
                         photoBitmap = remotePhotoBitmap,
-                        size = 88.dp
+                        size = 88.dp,
+                        isSpamWarning = callState.isSpamWarning
                     )
                 }
             }
@@ -348,6 +358,10 @@ fun ActiveCallOverlay(
                         simLabel = callState.simSlotLabel,
                         overVideo = showRemoteVideo
                     )
+                    if (callState.isSpamWarning) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        SpamWarningBanner(detail = callState.spamDetail)
+                    }
                     Spacer(modifier = Modifier.height(18.dp))
                     Text(
                         text = displayName,
@@ -407,6 +421,7 @@ fun ActiveCallOverlay(
                             name = displayName,
                             photoBitmap = remotePhotoBitmap,
                             size = 200.dp,
+                            isSpamWarning = callState.isSpamWarning,
                             modifier = Modifier.scale(pulseScale)
                         )
                     }
@@ -526,6 +541,10 @@ fun ActiveCallOverlay(
                                 overVideo = showRemoteVideo
                             )
                         }
+                        if (callState.isSpamWarning) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            SpamWarningBanner(detail = callState.spamDetail)
+                        }
                         val note = callState.statusMessage
                         if (!note.isNullOrBlank() && callState.phase != CallPhase.ACTIVE) {
                             Spacer(modifier = Modifier.height(6.dp))
@@ -549,7 +568,8 @@ fun ActiveCallOverlay(
                         ScallopedCallerAvatar(
                             name = displayName,
                             photoBitmap = remotePhotoBitmap,
-                            size = 168.dp
+                            size = 168.dp,
+                            isSpamWarning = callState.isSpamWarning
                         )
                     }
                 } else {
@@ -996,34 +1016,106 @@ private fun IncomingCallSliderBar(
 }
 
 @Composable
+private fun SpamWarningBanner(
+    detail: String?,
+    modifier: Modifier = Modifier
+) {
+    val labelText = if (!detail.isNullOrBlank()) {
+        "Suspected Spam · $detail"
+    } else {
+        "Suspected Spam"
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        shape = RoundedCornerShape(50),
+        modifier = modifier.testTag("spam_warning_banner")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Report,
+                contentDescription = "Spam warning",
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = labelText,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun ScallopedCallerAvatar(
     name: String,
     photoBitmap: android.graphics.Bitmap?,
     size: Dp,
+    isSpamWarning: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val shape = remember { ScallopedCircleShape(lobes = 10, amplitudeRatio = 0.045f) }
+    val bgColor = if (isSpamWarning) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.primaryContainer
+    }
+    val fgColor = if (isSpamWarning) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    }
     Box(
         modifier = modifier
             .size(size)
             .clip(shape)
-            .background(MaterialTheme.colorScheme.primaryContainer),
+            .background(bgColor),
         contentAlignment = Alignment.Center
     ) {
-        if (photoBitmap != null) {
+        if (photoBitmap != null && !isSpamWarning) {
             Image(
                 bitmap = photoBitmap.asImageBitmap(),
                 contentDescription = name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
-        } else {
-            Text(
-                text = name.trim().firstOrNull()?.uppercase() ?: "?",
-                fontSize = (size.value * 0.34f).sp,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
+        } else if (isSpamWarning) {
+            Icon(
+                imageVector = Icons.Filled.Report,
+                contentDescription = "Suspected spam caller",
+                tint = fgColor,
+                modifier = Modifier.size(size * 0.44f)
             )
+        } else {
+            val letterInitial = remember(name) {
+                val firstChar = name.trim().firstOrNull()
+                if (firstChar != null && firstChar.isLetter()) {
+                    firstChar.uppercase()
+                } else {
+                    null
+                }
+            }
+            if (letterInitial != null) {
+                Text(
+                    text = letterInitial,
+                    fontSize = (size.value * 0.34f).sp,
+                    fontWeight = FontWeight.Medium,
+                    color = fgColor
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Filled.Person,
+                    contentDescription = name,
+                    tint = fgColor,
+                    modifier = Modifier.size(size * 0.48f)
+                )
+            }
         }
     }
 }

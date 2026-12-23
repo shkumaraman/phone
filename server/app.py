@@ -36,6 +36,8 @@ CALL_AUDIO_FILES: Dict[str, str] = {
 APP_VERSION = "1.1.0"
 MAX_PENDING_PER_USER = 200
 MAX_MEDIA_BASE64_CHARS = 900_000
+MAX_GREETING_BASE64_CHARS = 1_500_000
+MAX_VOICEMAIL_BASE64_CHARS = 2_800_000
 INACTIVE_RETENTION_DAYS = max(1, int(os.getenv("INACTIVE_RETENTION_DAYS", "90")))
 PENDING_TTL_DAYS = max(1, int(os.getenv("PENDING_TTL_DAYS", "30")))
 CLEANUP_INTERVAL_SECONDS = max(60, int(os.getenv("CLEANUP_INTERVAL_SECONDS", "21600")))
@@ -120,6 +122,49 @@ def init_db() -> None:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_pending_to ON pending_messages(to_number, timestamp)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS voicemail_greetings (
+                    owner_number TEXT PRIMARY KEY,
+                    audio_base64 TEXT NOT NULL,
+                    mime_type TEXT NOT NULL DEFAULT 'audio/mp4',
+                    duration_seconds INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS voicemails (
+                    id TEXT PRIMARY KEY,
+                    from_number TEXT NOT NULL,
+                    to_number TEXT NOT NULL,
+                    audio_base64 TEXT NOT NULL,
+                    mime_type TEXT NOT NULL DEFAULT 'audio/mp4',
+                    duration_seconds INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_voicemails_to ON voicemails(to_number, created_at)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_receipts (
+                    id TEXT PRIMARY KEY,
+                    receipt_type TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    from_number TEXT NOT NULL,
+                    to_number TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_receipts_to ON pending_receipts(to_number, timestamp)"
             )
             conn.commit()
         finally:
@@ -333,10 +378,19 @@ def cleanup_stale_records() -> dict:
                 """,
                 (pending_cutoff,),
             )
+            cur_receipts = conn.execute(
+                """
+                DELETE FROM pending_receipts
+                WHERE timestamp < ?
+                   OR to_number NOT IN (SELECT virtual_number FROM devices WHERE is_active = 1)
+                """,
+                (pending_cutoff,),
+            )
             conn.commit()
             return {
                 "deleted_devices": cur_devices.rowcount or 0,
                 "deleted_pending_messages": cur_pending.rowcount or 0,
+                "deleted_pending_receipts": cur_receipts.rowcount or 0,
             }
         finally:
             conn.close()
@@ -562,6 +616,23 @@ class SendMessageRequest(BaseModel):
     media_mime_type: Optional[str] = None
 
 
+class UploadGreetingRequest(BaseModel):
+    owner_number: str
+    audio_base64: str
+    mime_type: str = "audio/mp4"
+    duration_seconds: int = 0
+
+
+class LeaveVoicemailRequest(BaseModel):
+    id: str
+    from_number: str
+    to_number: str
+    audio_base64: str
+    mime_type: str = "audio/mp4"
+    duration_seconds: int = 0
+    timestamp: int
+
+
 @app.get("/")
 async def root():
     return {"status": "ok", "service": "phone-signaling", "version": APP_VERSION}
@@ -715,13 +786,296 @@ async def send_message(request: SendMessageRequest):
     return {"status": "queued"}
 
 
+@app.put("/api/v1/voicemail/greeting")
+async def upload_voicemail_greeting(request: UploadGreetingRequest):
+    owner = normalize_number(request.owner_number)
+    if not owner or not request.audio_base64.strip():
+        raise HTTPException(status_code=400, detail="owner_number and audio_base64 are required")
+    if len(request.audio_base64) > MAX_GREETING_BASE64_CHARS:
+        raise HTTPException(status_code=413, detail="Greeting audio exceeds size limit")
+    updated = now_millis()
+    duration = max(0, min(60, int(request.duration_seconds)))
+    mime = request.mime_type.strip() or "audio/mp4"
+    with db_lock:
+        conn = get_db()
+        try:
+            conn.execute(
+                """
+                INSERT INTO voicemail_greetings(owner_number, audio_base64, mime_type, duration_seconds, updated_at)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(owner_number) DO UPDATE SET
+                    audio_base64 = excluded.audio_base64,
+                    mime_type = excluded.mime_type,
+                    duration_seconds = excluded.duration_seconds,
+                    updated_at = excluded.updated_at
+                """,
+                (owner, request.audio_base64.strip(), mime, duration, updated),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return {"status": "ok", "owner_number": owner, "duration_seconds": duration, "updated_at": updated}
+
+
+@app.get("/api/v1/voicemail/greeting/{virtual_number}")
+async def get_voicemail_greeting(virtual_number: str):
+    owner = normalize_number(virtual_number)
+    if not owner:
+        raise HTTPException(status_code=400, detail="Invalid virtual number")
+    with db_lock:
+        conn = get_db()
+        try:
+            row = conn.execute(
+                """
+                SELECT owner_number, audio_base64, mime_type, duration_seconds, updated_at
+                FROM voicemail_greetings
+                WHERE owner_number = ?
+                """,
+                (owner,),
+            ).fetchone()
+        finally:
+            conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="No custom greeting uploaded")
+    return dict(row)
+
+
+@app.delete("/api/v1/voicemail/greeting/{virtual_number}")
+async def delete_voicemail_greeting(virtual_number: str):
+    owner = normalize_number(virtual_number)
+    if not owner:
+        raise HTTPException(status_code=400, detail="Invalid virtual number")
+    with db_lock:
+        conn = get_db()
+        try:
+            conn.execute("DELETE FROM voicemail_greetings WHERE owner_number = ?", (owner,))
+            conn.commit()
+        finally:
+            conn.close()
+    return {"status": "ok"}
+
+
+@app.post("/api/v1/voicemail/leave")
+async def leave_voicemail(request: LeaveVoicemailRequest):
+    from_num = normalize_number(request.from_number)
+    to_num = normalize_number(request.to_number)
+    vm_id = request.id.strip() or f"vm_{now_millis()}"
+    if not from_num or not to_num or not request.audio_base64.strip():
+        raise HTTPException(status_code=400, detail="from_number, to_number, and audio_base64 are required")
+    if len(request.audio_base64) > MAX_VOICEMAIL_BASE64_CHARS:
+        raise HTTPException(status_code=413, detail="Voicemail audio exceeds size limit")
+    peer = resolve_peer_status(to_num)
+    if not peer["registered"] or not peer["active"]:
+        raise HTTPException(status_code=404, detail="Recipient is not registered or active")
+    duration = max(0, min(120, int(request.duration_seconds)))
+    mime = request.mime_type.strip() or "audio/mp4"
+    created_at = request.timestamp if request.timestamp > 0 else now_millis()
+
+    envelope = {
+        "type": "voicemail",
+        "id": vm_id,
+        "from": from_num,
+        "to": to_num,
+        "body": str(duration),
+        "media_base64": request.audio_base64.strip(),
+        "media_mime_type": mime,
+        "timestamp": created_at,
+    }
+    delivered = await manager.send_json(to_num, envelope)
+    if not delivered:
+        with db_lock:
+            conn = get_db()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO voicemails(id, from_number, to_number, audio_base64, mime_type, duration_seconds, created_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (vm_id, from_num, to_num, request.audio_base64.strip(), mime, duration, created_at),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM voicemails
+                    WHERE to_number = ? AND id NOT IN (
+                        SELECT id FROM voicemails WHERE to_number = ? ORDER BY created_at DESC LIMIT ?
+                    )
+                    """,
+                    (to_num, to_num, MAX_PENDING_PER_USER),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        send_fcm_data(
+            to_num,
+            {
+                "type": "voicemail",
+                "id": vm_id,
+                "from": from_num,
+                "duration_seconds": str(duration),
+                "mime_type": mime,
+                "timestamp": str(created_at),
+            },
+            high_priority=True,
+        )
+        return {"status": "queued", "id": vm_id}
+    return {"status": "delivered", "id": vm_id}
+
+
+@app.get("/api/v1/voicemail/inbox/{virtual_number}")
+async def get_voicemail_inbox(virtual_number: str):
+    owner = normalize_number(virtual_number)
+    if not owner:
+        raise HTTPException(status_code=400, detail="Invalid virtual number")
+    with db_lock:
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, from_number, to_number, audio_base64, mime_type, duration_seconds, created_at
+                FROM voicemails
+                WHERE to_number = ?
+                ORDER BY created_at DESC
+                LIMIT 50
+                """,
+                (owner,),
+            ).fetchall()
+        finally:
+            conn.close()
+    return [dict(r) for r in rows]
+
+
+@app.delete("/api/v1/voicemail/{voicemail_id}")
+async def delete_voicemail(voicemail_id: str):
+    vid = voicemail_id.strip()
+    if not vid:
+        raise HTTPException(status_code=400, detail="Invalid voicemail id")
+    with db_lock:
+        conn = get_db()
+        try:
+            conn.execute("DELETE FROM voicemails WHERE id = ?", (vid,))
+            conn.commit()
+        finally:
+            conn.close()
+    return {"status": "ok"}
+
+
+DEFAULT_STUN_URLS = (
+    "stun:stun.l.google.com:19302,"
+    "stun:stun1.l.google.com:19302,"
+    "stun:stun2.l.google.com:19302,"
+    "stun:stun3.l.google.com:19302,"
+    "stun:stun4.l.google.com:19302,"
+    "stun:stun.cloudflare.com:3478,"
+    "stun:global.stun.twilio.com:3478"
+)
+
+
+class ReceiptAckRequest(BaseModel):
+    receipt_type: str = "delivery_ack"
+    message_id: str
+    from_number: str
+    to_number: str
+    status: str = "DELIVERED"
+    timestamp: Optional[int] = None
+
+
+def store_pending_receipt(
+    receipt_type: str,
+    message_id: str,
+    from_number: str,
+    to_number: str,
+    status: str,
+    timestamp: int,
+) -> None:
+    safe_type = "read_receipt" if receipt_type == "read_receipt" else "delivery_ack"
+    rec_id = f"{safe_type}:{message_id}:{to_number}"
+    with db_lock:
+        conn = get_db()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO pending_receipts
+                (id, receipt_type, message_id, from_number, to_number, status, timestamp)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (rec_id, safe_type, message_id, from_number, to_number, status, timestamp),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def pop_pending_receipts(to_number: str) -> List[dict]:
+    with db_lock:
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                """
+                SELECT receipt_type, message_id, from_number, to_number, status, timestamp
+                FROM pending_receipts
+                WHERE to_number = ?
+                ORDER BY timestamp ASC
+                """,
+                (to_number,),
+            ).fetchall()
+            if rows:
+                conn.execute("DELETE FROM pending_receipts WHERE to_number = ?", (to_number,))
+                conn.commit()
+            return [
+                {
+                    "type": r["receipt_type"],
+                    "id": r["message_id"],
+                    "from": r["from_number"],
+                    "to": r["to_number"],
+                    "status": r["status"],
+                    "timestamp": int(r["timestamp"]),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+
+@app.post("/api/v1/receipts/ack")
+async def post_receipt_ack(request: ReceiptAckRequest):
+    from_num = normalize_number(request.from_number)
+    to_num = normalize_number(request.to_number)
+    msg_id = request.message_id.strip()
+    if not from_num or not to_num or not msg_id:
+        raise HTTPException(status_code=400, detail="from_number, to_number, and message_id are required")
+    safe_type = "read_receipt" if request.receipt_type == "read_receipt" else "delivery_ack"
+    safe_status = "READ" if safe_type == "read_receipt" else (request.status.strip().upper() or "DELIVERED")
+    ts = int(request.timestamp or now_millis())
+    envelope = {
+        "type": safe_type,
+        "id": msg_id,
+        "from": from_num,
+        "to": to_num,
+        "status": safe_status,
+        "timestamp": ts,
+    }
+    delivered = await manager.send_json(to_num, envelope)
+    if not delivered:
+        store_pending_receipt(safe_type, msg_id, from_num, to_num, safe_status, ts)
+    return {"status": "delivered" if delivered else "queued"}
+
+
+@app.get("/api/v1/receipts/pending")
+async def get_pending_receipts(number: str = Query(...)):
+    normalized = normalize_number(number)
+    if not normalized:
+        raise HTTPException(status_code=400, detail="Invalid virtual number")
+    return pop_pending_receipts(normalized)
+
+
 @app.get("/api/v1/ice-servers")
 async def ice_servers():
-    raw_stun = os.getenv(
-        "STUN_URLS",
-        "stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302",
-    )
+    raw_stun = os.getenv("STUN_URLS", "").strip()
+    if not raw_stun:
+        raw_stun = DEFAULT_STUN_URLS
     stun_urls = [u.strip() for u in raw_stun.split(",") if u.strip()]
+    if not stun_urls:
+        stun_urls = [u.strip() for u in DEFAULT_STUN_URLS.split(",") if u.strip()]
     servers = []
     if stun_urls:
         servers.append({"urls": stun_urls, "username": None, "credential": None})
@@ -754,6 +1108,8 @@ async def signaling_ws(websocket: WebSocket, virtual_number: str):
 
     await manager.connect(owner, websocket)
     try:
+        for receipt in pop_pending_receipts(owner):
+            await manager.send_json(owner, receipt)
         while True:
             raw_text = await websocket.receive_text()
             try:
@@ -829,7 +1185,35 @@ async def signaling_ws(websocket: WebSocket, virtual_number: str):
                     send_fcm_data(to_num, fcm_payload, high_priority=True)
                 continue
 
+            if msg_type == "offer" and to_num == from_num:
+                await manager.send_json(
+                    owner,
+                    {
+                        "type": "delivery_error",
+                        "id": str(envelope.get("id") or f"{now_millis()}"),
+                        "from": to_num,
+                        "to": owner,
+                        "status": "FAILED",
+                        "body": "self_call",
+                        "timestamp": now_millis(),
+                    },
+                )
+                continue
+
             delivered = await manager.send_json(to_num, envelope)
+            if not delivered and msg_type in ("delivery_ack", "read_receipt"):
+                rec_msg_id = str(envelope.get("id") or "").strip()
+                if rec_msg_id:
+                    rec_status = "READ" if msg_type == "read_receipt" else str(envelope.get("status") or "DELIVERED")
+                    store_pending_receipt(
+                        receipt_type=msg_type,
+                        message_id=rec_msg_id,
+                        from_number=from_num,
+                        to_number=to_num,
+                        status=rec_status,
+                        timestamp=int(envelope.get("timestamp") or now_millis()),
+                    )
+                continue
             if not delivered and msg_type == "offer":
                 send_fcm_data(
                     to_num,

@@ -39,6 +39,14 @@ interface SignalingRepository {
     suspend fun fetchPendingMessages(restBaseUrl: String, virtualNumber: String): Result<List<PendingMessageDto>>
     suspend fun sendRestMessage(restBaseUrl: String, request: SendMessageRestRequest): RestSendOutcome
     suspend fun fetchIceServers(restBaseUrl: String): Result<List<IceServerDto>>
+    suspend fun uploadVoicemailGreeting(restBaseUrl: String, request: UploadGreetingRequest): Result<Unit>
+    suspend fun fetchVoicemailGreeting(restBaseUrl: String, virtualNumber: String): Result<VoicemailGreetingDto>
+    suspend fun deleteVoicemailGreeting(restBaseUrl: String, virtualNumber: String): Result<Unit>
+    suspend fun leaveVoicemail(restBaseUrl: String, request: LeaveVoicemailRequest): Result<String>
+    suspend fun fetchVoicemailInbox(restBaseUrl: String, virtualNumber: String): Result<List<VoicemailDto>>
+    suspend fun deleteRemoteVoicemail(restBaseUrl: String, voicemailId: String): Result<Unit>
+    suspend fun sendReceiptAck(restBaseUrl: String, request: ReceiptAckRequest): Result<Unit>
+    suspend fun fetchPendingReceipts(restBaseUrl: String, virtualNumber: String): Result<List<PendingReceiptDto>>
 }
 
 @Singleton
@@ -143,5 +151,75 @@ class DefaultSignalingRepository @Inject constructor(
 
     override suspend fun fetchIceServers(restBaseUrl: String): Result<List<IceServerDto>> {
         return runCatching { apiFor(restBaseUrl).getIceServers().iceServers }
+    }
+
+    override suspend fun uploadVoicemailGreeting(
+        restBaseUrl: String,
+        request: UploadGreetingRequest
+    ): Result<Unit> {
+        return runCatching {
+            apiFor(restBaseUrl).uploadVoicemailGreeting(request)
+            Unit
+        }
+    }
+
+    override suspend fun fetchVoicemailGreeting(
+        restBaseUrl: String,
+        virtualNumber: String
+    ): Result<VoicemailGreetingDto> {
+        return runCatching { apiFor(restBaseUrl).getVoicemailGreeting(virtualNumber) }
+    }
+
+    override suspend fun deleteVoicemailGreeting(
+        restBaseUrl: String,
+        virtualNumber: String
+    ): Result<Unit> {
+        return runCatching {
+            apiFor(restBaseUrl).deleteVoicemailGreeting(virtualNumber)
+            Unit
+        }
+    }
+
+    override suspend fun leaveVoicemail(
+        restBaseUrl: String,
+        request: LeaveVoicemailRequest
+    ): Result<String> {
+        return runCatching {
+            apiFor(restBaseUrl).leaveVoicemail(request)["status"].orEmpty().ifBlank { "queued" }
+        }
+    }
+
+    override suspend fun fetchVoicemailInbox(
+        restBaseUrl: String,
+        virtualNumber: String
+    ): Result<List<VoicemailDto>> {
+        return runCatching { apiFor(restBaseUrl).getVoicemailInbox(virtualNumber) }
+    }
+
+    override suspend fun deleteRemoteVoicemail(
+        restBaseUrl: String,
+        voicemailId: String
+    ): Result<Unit> {
+        return runCatching {
+            apiFor(restBaseUrl).deleteVoicemail(voicemailId)
+            Unit
+        }
+    }
+
+    override suspend fun sendReceiptAck(
+        restBaseUrl: String,
+        request: ReceiptAckRequest
+    ): Result<Unit> {
+        return runCatching {
+            apiFor(restBaseUrl).postReceiptAck(request)
+            Unit
+        }
+    }
+
+    override suspend fun fetchPendingReceipts(
+        restBaseUrl: String,
+        virtualNumber: String
+    ): Result<List<PendingReceiptDto>> {
+        return runCatching { apiFor(restBaseUrl).getPendingReceipts(virtualNumber) }
     }
 }

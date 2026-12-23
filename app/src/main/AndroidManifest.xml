@@ -39,6 +39,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:name=".PhoneApplication"
@@ -118,6 +119,19 @@
         <receiver
             android:name="com.ska.phone.core.telecom.IncomingCallActionReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name="com.ska.phone.core.telecom.OtpCopyActionReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".ScheduledMessageReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.ska.phone.action.SEND_SCHEDULED_MESSAGE" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name="com.ska.phone.core.telecom.SmsDeliverReceiver"

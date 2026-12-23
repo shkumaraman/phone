@@ -148,6 +148,9 @@ fun PhoneAppScaffold(
     val localVideoTrack by callViewModel.localVideoTrack.collectAsStateWithLifecycle()
     val remoteVideoTrack by callViewModel.remoteVideoTrack.collectAsStateWithLifecycle()
     val pendingFallback by callViewModel.pendingFallback.collectAsStateWithLifecycle()
+    val pendingVoicemailPrompt by callViewModel.pendingVoicemailPrompt.collectAsStateWithLifecycle()
+    val callVoicemailPlayback by callViewModel.voicemailPlaybackState.collectAsStateWithLifecycle()
+    val settingsVoicemailPlayback by settingsViewModel.voicemailPlaybackState.collectAsStateWithLifecycle()
     val callFeedback by callViewModel.messageFeedback.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -361,6 +364,7 @@ fun PhoneAppScaffold(
                                 state = dialerState,
                                 onSearchChange = dialerViewModel::updateContactSearch,
                                 onDigit = dialerViewModel::appendDigit,
+                                onSetDialNumber = dialerViewModel::setDialNumber,
                                 onBackspace = dialerViewModel::backspace,
                                 onClear = dialerViewModel::clearDialNumber,
                                 onSelectSim = dialerViewModel::selectSim,
@@ -546,6 +550,10 @@ fun PhoneAppScaffold(
                                     settingsViewModel.refreshSystemState()
                                     navController.navigate(RouteSettings)
                                 },
+                                onSendScheduledNow = messagesViewModel::sendScheduledMessageNow,
+                                onCancelScheduled = messagesViewModel::cancelScheduledMessage,
+                                onRescheduleMessage = messagesViewModel::rescheduleMessage,
+                                onDeleteScheduled = messagesViewModel::deleteScheduledMessage,
                                 onVoiceUnavailable = toastMessage
                             )
                         }
@@ -585,6 +593,12 @@ fun PhoneAppScaffold(
                                 onCreateMmsFallbackIntent = messagesViewModel::createMmsFallbackIntent,
                                 onSendMmsViaSmsip = messagesViewModel::sendMmsFallbackViaSmsip,
                                 onDismissMmsFallback = messagesViewModel::dismissMmsFallback,
+                                loadPreviewBitmap = messagesViewModel::loadPreviewBitmap,
+                                onScheduleMessage = messagesViewModel::scheduleMessage,
+                                onSendScheduledNow = messagesViewModel::sendScheduledMessageNow,
+                                onCancelScheduled = messagesViewModel::cancelScheduledMessage,
+                                onRescheduleMessage = messagesViewModel::rescheduleMessage,
+                                onDeleteScheduled = messagesViewModel::deleteScheduledMessage,
                                 onCopyMessage = toastMessage
                             )
                         }
@@ -653,9 +667,19 @@ fun PhoneAppScaffold(
                         composable<RouteVoicemail> {
                             VoicemailSettingsScreen(
                                 state = settingsState,
+                                playbackState = settingsVoicemailPlayback,
+                                audioManager = settingsViewModel.voicemailAudioManager,
                                 onSaveVoicemailNumber = settingsViewModel::setVoicemailNumber,
                                 onSetVoicemailNotifications = settingsViewModel::setVoicemailNotificationsEnabled,
                                 onSetVisualVoicemail = settingsViewModel::setVisualVoicemailEnabled,
+                                onUploadCustomGreeting = settingsViewModel::uploadCustomGreeting,
+                                onDeleteCustomGreeting = settingsViewModel::deleteCustomGreeting,
+                                onSyncVoicemails = settingsViewModel::syncVoicemails,
+                                onToggleVoicemailPlayback = settingsViewModel::toggleVoicemailPlayback,
+                                onDeleteVoicemail = settingsViewModel::deleteVoicemail,
+                                onStopPlayback = settingsViewModel::stopVoicemailPlayback,
+                                onVoipCall = { number -> callViewModel.placeVoipCall(number, dialerState.selectedSimId) },
+                                onMessageToast = toastMessage,
                                 onBack = { navController.popBackStack() }
                             )
                         }
@@ -733,7 +757,23 @@ fun PhoneAppScaffold(
     val hasActiveCall = activeCall.phase != CallPhase.IDLE && activeCall.phase != CallPhase.ENDED
     val enrichedActiveCall = remember(activeCall, dialerState.contacts, dialerState.callerTags) {
         val matched = dialerState.contacts.findByPhoneNumber(activeCall.remoteNumber)
-        val tagBadge = dialerState.callerTags[normalizePhoneNumber(activeCall.remoteNumber)]?.displayBadge()
+        val matchedTag = if (activeCall.remoteNumber.isNotBlank()) {
+            dialerState.callerTags.values.firstOrNull { tag ->
+                com.ska.phone.core.telecom.phoneNumbersMatch(tag.normalizedNumber, activeCall.remoteNumber)
+            }
+        } else {
+            null
+        }
+        val isSpam = matchedTag?.type.equals("SPAM", ignoreCase = true)
+        val spamDetail = if (isSpam) {
+            listOf(matchedTag?.category.orEmpty(), matchedTag?.label.orEmpty())
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+                .ifBlank { null }
+        } else {
+            null
+        }
+        val tagBadge = matchedTag?.displayBadge()
         val resolvedName = if (matched != null && (activeCall.remoteName.isBlank() || activeCall.remoteName == activeCall.remoteNumber)) {
             matched.displayName
         } else {
@@ -742,9 +782,21 @@ fun PhoneAppScaffold(
         activeCall.copy(
             remoteName = resolvedName,
             remotePhotoUri = activeCall.remotePhotoUri ?: matched?.photoUri,
-            remoteLabel = activeCall.remoteLabel ?: tagBadge
+            remoteLabel = activeCall.remoteLabel ?: tagBadge,
+            isSpamWarning = isSpam,
+            spamDetail = spamDetail
         )
     }
+
+    var lastVisibleCallState by remember { mutableStateOf(enrichedActiveCall) }
+    LaunchedEffect(hasActiveCall, enrichedActiveCall) {
+        if (hasActiveCall && (enrichedActiveCall.remoteNumber.isNotBlank() || enrichedActiveCall.remoteName.isNotBlank())) {
+            lastVisibleCallState = enrichedActiveCall
+        } else if (hasActiveCall && lastVisibleCallState.phase == CallPhase.IDLE) {
+            lastVisibleCallState = enrichedActiveCall
+        }
+    }
+    val overlayCallState = if (hasActiveCall) enrichedActiveCall else lastVisibleCallState
 
     AnimatedVisibility(
         visible = hasActiveCall && isCallMinimized && !isInPipMode,
@@ -780,7 +832,7 @@ fun PhoneAppScaffold(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Tap to return to call · ${enrichedActiveCall.remoteName.ifBlank { enrichedActiveCall.remoteNumber }}",
+                        text = "Tap to return to call · ${overlayCallState.remoteName.ifBlank { overlayCallState.remoteNumber }.ifBlank { "Call" }}",
                         style = MaterialTheme.typography.labelLarge,
                         maxLines = 1
                     )
@@ -795,7 +847,7 @@ fun PhoneAppScaffold(
         exit = fadeOut()
     ) {
         ActiveCallOverlay(
-            callState = enrichedActiveCall,
+            callState = overlayCallState,
             localVideoTrack = localVideoTrack,
             remoteVideoTrack = remoteVideoTrack,
             eglBaseContext = callViewModel.getEglBaseContext(),
@@ -807,14 +859,10 @@ fun PhoneAppScaffold(
             onAnswer = callViewModel::answer,
             onDeclineOrEnd = callViewModel::declineOrEnd,
             onDeclineWithMessage = { reply ->
-                val targetNumber = enrichedActiveCall.remoteNumber
-                val isVoipCall = enrichedActiveCall.channel == CallChannel.VOIP
-                callViewModel.declineWithMessage(reply)
-                if (isVoipCall && targetNumber.isNotBlank()) {
-                    messagesViewModel.openThread(targetNumber, CallChannel.VOIP)
-                    navController.navigate(RouteMessageThread) { launchSingleTop = true }
-                    toastMessage("Reply ready to send")
-                } else {
+                val targetNumber = overlayCallState.remoteNumber
+                val isVoipCall = overlayCallState.channel == CallChannel.VOIP
+                callViewModel.declineWithMessage(reply, targetNumberOverride = targetNumber)
+                if (!isVoipCall) {
                     toastMessage("Declined with message")
                 }
             },
@@ -833,5 +881,26 @@ fun PhoneAppScaffold(
             onEnterPip = onEnterPip,
             onMinimize = { isCallMinimized = true }
         )
+    }
+
+    if (!hasActiveCall) {
+        pendingVoicemailPrompt?.let { prompt ->
+            LeaveVoicemailSheet(
+                prompt = prompt,
+                audioManager = callViewModel.voicemailAudioManager,
+                playbackState = callVoicemailPlayback,
+                fetchGreeting = callViewModel::fetchCalleeGreeting,
+                onSendVoicemail = { file, durationSec ->
+                    callViewModel.sendVoicemailNote(
+                        peerNumber = prompt.peerNumber,
+                        peerName = prompt.peerName,
+                        audioFile = file,
+                        durationSeconds = durationSec
+                    )
+                },
+                onMessageToast = toastMessage,
+                onDismiss = callViewModel::dismissVoicemailPrompt
+            )
+        }
     }
 }

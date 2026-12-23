@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -83,8 +84,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import android.graphics.Bitmap
 import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.telecom.MediaCompressionHelper
+import com.ska.phone.core.telecom.SmartMessageParser
+import com.ska.phone.core.telecom.phoneNumbersMatch
+import com.ska.phone.core.webrtc.LinkPreviewData
+import com.ska.phone.core.webrtc.ScheduledMessageStatus
 import com.ska.phone.core.webrtc.network.PeerAvailability
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -110,6 +116,12 @@ fun MessageThreadScreen(
     onCreateMmsFallbackIntent: () -> Intent?,
     onSendMmsViaSmsip: () -> Unit,
     onDismissMmsFallback: () -> Unit,
+    loadPreviewBitmap: suspend (String) -> Bitmap? = { null },
+    onScheduleMessage: (String, Long) -> Unit = { _, _ -> },
+    onSendScheduledNow: (String) -> Unit = {},
+    onCancelScheduled: (String) -> Unit = {},
+    onRescheduleMessage: (String, Long) -> Unit = { _, _ -> },
+    onDeleteScheduled: (String) -> Unit = {},
     onCopyMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -121,7 +133,20 @@ fun MessageThreadScreen(
     var showMediaPickerSheet by remember { mutableStateOf(false) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var viewerItem by remember { mutableStateOf<UnifiedMessageItem?>(null) }
+    var selectedPhoneNumber by remember { mutableStateOf<String?>(null) }
+    var showScheduleSheet by remember { mutableStateOf(false) }
+    var showScheduledQueueSheet by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val pendingForThread = remember(state.scheduledMessages, state.activePeerAddress) {
+        if (state.activePeerAddress.isBlank()) {
+            0
+        } else {
+            state.scheduledMessages.count {
+                it.status == ScheduledMessageStatus.SCHEDULED.name &&
+                    phoneNumbersMatch(it.peerAddress, state.activePeerAddress)
+            }
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -216,23 +241,29 @@ fun MessageThreadScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(
-                    onClick = { onVideoCall(state.activePeerAddress) },
-                    modifier = Modifier.testTag("thread_video_call_button")
-                ) {
-                    Icon(Icons.Filled.Videocam, contentDescription = "Video call", tint = MaterialTheme.colorScheme.primary)
-                }
-                IconButton(
-                    onClick = { onSimCall(state.activePeerAddress, state.selectedSimId) },
-                    modifier = Modifier.testTag("thread_sim_call_button")
-                ) {
-                    Icon(Icons.Filled.Call, contentDescription = "Call", tint = MaterialTheme.colorScheme.secondary)
-                }
-                IconButton(
-                    onClick = { onVoipCall(state.activePeerAddress) },
-                    modifier = Modifier.testTag("thread_voip_call_button")
-                ) {
-                    Icon(Icons.Filled.WifiCalling3, contentDescription = "VoIP Call", tint = MaterialTheme.colorScheme.primary)
+                if (state.isCallableThread) {
+                    if (!state.isReadOnlyThread) {
+                        IconButton(
+                            onClick = { onVideoCall(state.activePeerAddress) },
+                            modifier = Modifier.testTag("thread_video_call_button")
+                        ) {
+                            Icon(Icons.Filled.Videocam, contentDescription = "Video call", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                    IconButton(
+                        onClick = { onSimCall(state.activePeerAddress, state.selectedSimId) },
+                        modifier = Modifier.testTag("thread_sim_call_button")
+                    ) {
+                        Icon(Icons.Filled.Call, contentDescription = "Call", tint = MaterialTheme.colorScheme.secondary)
+                    }
+                    if (!state.isReadOnlyThread) {
+                        IconButton(
+                            onClick = { onVoipCall(state.activePeerAddress) },
+                            modifier = Modifier.testTag("thread_voip_call_button")
+                        ) {
+                            Icon(Icons.Filled.WifiCalling3, contentDescription = "VoIP Call", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
                 }
             }
         }
@@ -249,7 +280,22 @@ fun MessageThreadScreen(
             items(state.activeMessages, key = { it.id }) { msg ->
                 MessageBubble(
                     item = msg,
+                    linkPreviews = state.linkPreviews,
+                    loadPreviewBitmap = loadPreviewBitmap,
                     onImageClick = { viewerItem = msg },
+                    onOtpCopy = { otp ->
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("OTP", otp))
+                        onCopyMessage("OTP copied: $otp")
+                    },
+                    onPhoneClick = { number -> selectedPhoneNumber = number },
+                    onUrlClick = { url ->
+                        runCatching {
+                            val browseIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                            context.startActivity(browseIntent)
+                        }.onFailure {
+                            onCopyMessage("Unable to open link")
+                        }
+                    },
                     onCopy = {
                         if (msg.body.isNotBlank()) {
                             clipboard?.setPrimaryClip(ClipData.newPlainText("message", msg.body))
@@ -261,6 +307,18 @@ fun MessageThreadScreen(
             }
         }
 
+        if (pendingForThread > 0) {
+            ScheduledMessagesBanner(
+                count = pendingForThread,
+                label = if (pendingForThread == 1) "1 scheduled message in this chat" else "$pendingForThread scheduled messages in this chat",
+                onClick = { showScheduledQueueSheet = true },
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+        }
+
+        if (state.isReadOnlyThread) {
+            ReadOnlySenderBanner(senderAddress = state.activePeerAddress)
+        } else {
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             tonalElevation = 2.dp
@@ -407,6 +465,18 @@ fun MessageThreadScreen(
                                 .testTag("message_composer_input")
                         )
                     }
+                    if (draft.isNotBlank()) {
+                        IconButton(
+                            onClick = { showScheduleSheet = true },
+                            modifier = Modifier.testTag("schedule_message_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Schedule,
+                                contentDescription = "Schedule message",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                     Surface(
                         onClick = {
                             if (canSend) {
@@ -441,6 +511,47 @@ fun MessageThreadScreen(
                 }
             }
         }
+        }
+    }
+
+    selectedPhoneNumber?.let { phone ->
+        PhoneNumberActionSheet(
+            phoneNumber = phone,
+            onCopy = {
+                clipboard?.setPrimaryClip(ClipData.newPlainText("Phone number", phone))
+                onCopyMessage("Number copied")
+            },
+            onSimCall = { onSimCall(phone, state.selectedSimId) },
+            onVoipCall = { onVoipCall(phone) },
+            onDismiss = { selectedPhoneNumber = null }
+        )
+    }
+
+    if (showScheduleSheet && draft.isNotBlank()) {
+        val isVoip = state.composerChannel == CallChannel.VOIP
+        val activeSimLabel = state.simSlots.firstOrNull { it.subscriptionId == state.selectedSimId }?.shortLabel
+        ScheduleMessageSheet(
+            messagePreview = draft.trim(),
+            channelLabel = if (isVoip) "SMSIP" else (activeSimLabel ?: "SIM SMS"),
+            isVoip = isVoip,
+            onConfirm = { scheduledAt ->
+                onScheduleMessage(draft, scheduledAt)
+                draft = ""
+            },
+            onDismiss = { showScheduleSheet = false }
+        )
+    }
+
+    if (showScheduledQueueSheet) {
+        ScheduledMessagesQueueSheet(
+            scheduledMessages = state.scheduledMessages,
+            filterPeerAddress = state.activePeerAddress,
+            onSendNow = onSendScheduledNow,
+            onCancel = onCancelScheduled,
+            onReschedule = onRescheduleMessage,
+            onDelete = onDeleteScheduled,
+            onDismiss = { showScheduledQueueSheet = false }
+        )
     }
 
     if (showMediaPickerSheet) {
@@ -506,6 +617,7 @@ fun MessageThreadScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 24.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -582,6 +694,7 @@ fun MessageThreadScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 24.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -659,11 +772,25 @@ fun MessageThreadScreen(
 @Composable
 private fun MessageBubble(
     item: UnifiedMessageItem,
+    linkPreviews: Map<String, LinkPreviewData>,
+    loadPreviewBitmap: suspend (String) -> Bitmap?,
     onImageClick: () -> Unit,
+    onOtpCopy: (String) -> Unit,
+    onPhoneClick: (String) -> Unit,
+    onUrlClick: (String) -> Unit,
     onCopy: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val detectedOtp = remember(item.id, item.body, item.isOutgoing) {
+        if (!item.isOutgoing) SmartMessageParser.extractOtp(item.body) else null
+    }
+    val urlSpans = remember(item.id, item.body) {
+        SmartMessageParser.extractUrls(item.body)
+    }
+    val previewData = remember(urlSpans, linkPreviews) {
+        urlSpans.firstNotNullOfOrNull { span -> linkPreviews[span.value] }
+    }
     val alignment = if (item.isOutgoing) Alignment.End else Alignment.Start
     val containerColor = when {
         item.isOutgoing && item.channel == CallChannel.VOIP -> MaterialTheme.colorScheme.primary
@@ -717,10 +844,16 @@ private fun MessageBubble(
                         }
                     }
                     if (item.body.isNotBlank()) {
-                        Text(
+                        SmartMessageText(
                             text = item.body,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = contentColor,
+                            detectedOtp = detectedOtp,
+                            urlSpans = urlSpans,
+                            contentColor = contentColor,
+                            isOutgoing = item.isOutgoing,
+                            onOtpClick = onOtpCopy,
+                            onPhoneClick = onPhoneClick,
+                            onUrlClick = onUrlClick,
+                            onLongPress = { menuExpanded = true },
                             modifier = Modifier.padding(horizontal = if (item.mediaUri != null) 6.dp else 0.dp)
                         )
                     }
@@ -730,6 +863,16 @@ private fun MessageBubble(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false }
             ) {
+                if (!detectedOtp.isNullOrBlank()) {
+                    DropdownMenuItem(
+                        text = { Text("Copy OTP ($detectedOtp)") },
+                        leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onOtpCopy(detectedOtp)
+                        }
+                    )
+                }
                 if (item.body.isNotBlank()) {
                     DropdownMenuItem(
                         text = { Text("Copy text") },
@@ -749,6 +892,19 @@ private fun MessageBubble(
                     }
                 )
             }
+        }
+        if (previewData != null) {
+            OpenGraphLinkPreviewCard(
+                preview = previewData,
+                loadBitmap = loadPreviewBitmap,
+                onOpenUrl = onUrlClick
+            )
+        }
+        if (!detectedOtp.isNullOrBlank()) {
+            OtpQuickCopyChip(
+                otp = detectedOtp,
+                onCopy = { onOtpCopy(detectedOtp) }
+            )
         }
         Spacer(modifier = Modifier.height(3.dp))
         Row(
@@ -772,21 +928,32 @@ private fun MessageBubble(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             if (item.isOutgoing) {
-                val icon = when (item.status.uppercase()) {
-                    "QUEUED" -> Icons.Filled.Schedule
-                    "DELIVERED" -> Icons.Filled.DoneAll
+                val statusKey = item.status.uppercase()
+                val icon = when (statusKey) {
+                    "QUEUED", "SENDING" -> Icons.Filled.Schedule
+                    "DELIVERED", "READ" -> Icons.Filled.DoneAll
                     "FAILED" -> Icons.Filled.ErrorOutline
                     else -> Icons.Filled.Done
                 }
+                val tint = when (statusKey) {
+                    "FAILED" -> MaterialTheme.colorScheme.error
+                    "READ" -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                val desc = when (statusKey) {
+                    "QUEUED" -> "Queued"
+                    "SENDING" -> "Sending"
+                    "SENT" -> "Sent"
+                    "DELIVERED" -> "Delivered"
+                    "READ" -> "Read"
+                    "FAILED" -> "Failed"
+                    else -> item.status
+                }
                 Icon(
                     imageVector = icon,
-                    contentDescription = item.status,
-                    tint = if (item.status.equals("FAILED", true)) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    modifier = Modifier.size(13.dp)
+                    contentDescription = desc,
+                    tint = tint,
+                    modifier = Modifier.size(14.dp)
                 )
             }
         }

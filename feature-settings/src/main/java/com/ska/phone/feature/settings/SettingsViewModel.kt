@@ -13,6 +13,9 @@ import com.ska.phone.core.webrtc.BlockedNumberEntity
 import com.ska.phone.core.webrtc.LocalDataRepository
 import com.ska.phone.core.webrtc.PreferredCallMode
 import com.ska.phone.core.webrtc.ThemeMode
+import com.ska.phone.core.webrtc.VoicemailAudioManager
+import com.ska.phone.core.webrtc.VoicemailEntity
+import com.ska.phone.core.webrtc.VoicemailPlaybackState
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -22,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import javax.inject.Inject
 
 data class SettingsUiState(
@@ -34,6 +38,9 @@ data class SettingsUiState(
     val signalingError: String? = null,
     val healthCheckResult: String? = null,
     val isTestingHealth: Boolean = false,
+    val voicemails: List<VoicemailEntity> = emptyList(),
+    val isSyncingVoicemails: Boolean = false,
+    val isUploadingGreeting: Boolean = false,
     val statusMessage: String? = null
 )
 
@@ -43,8 +50,11 @@ class SettingsViewModel @Inject constructor(
     private val localDataRepository: LocalDataRepository,
     private val simManager: SimManager,
     val roleAndPermissionManager: RoleAndPermissionManager,
-    private val webRtcCoordinator: WebRtcCoordinator
+    private val webRtcCoordinator: WebRtcCoordinator,
+    val voicemailAudioManager: VoicemailAudioManager
 ) : ViewModel() {
+
+    val voicemailPlaybackState: StateFlow<VoicemailPlaybackState> = voicemailAudioManager.playbackState
 
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
@@ -68,6 +78,11 @@ class SettingsViewModel @Inject constructor(
                     )
                 }
             }.collect { }
+        }
+        viewModelScope.launch {
+            localDataRepository.voicemails.collect { items ->
+                _uiState.update { it.copy(voicemails = items) }
+            }
         }
     }
 
@@ -172,6 +187,75 @@ class SettingsViewModel @Inject constructor(
 
     fun setCallVibrationEnabled(enabled: Boolean) {
         viewModelScope.launch { preferencesDataStore.setCallVibrationEnabled(enabled) }
+    }
+
+    fun syncVoicemails() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingVoicemails = true) }
+            webRtcCoordinator.syncVoicemailInbox()
+            _uiState.update { it.copy(isSyncingVoicemails = false) }
+        }
+    }
+
+    fun uploadCustomGreeting(file: File, durationSeconds: Int) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUploadingGreeting = true) }
+            val result = webRtcCoordinator.uploadCustomGreeting(file, durationSeconds)
+            _uiState.update {
+                it.copy(
+                    isUploadingGreeting = false,
+                    statusMessage = result.fold(
+                        onSuccess = { "Custom voicemail greeting saved" },
+                        onFailure = { err -> err.message ?: "Failed to upload greeting" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun deleteCustomGreeting() {
+        viewModelScope.launch {
+            voicemailAudioManager.stopPlayback()
+            val result = webRtcCoordinator.deleteCustomGreeting()
+            _uiState.update {
+                it.copy(
+                    statusMessage = result.fold(
+                        onSuccess = { "Custom greeting removed" },
+                        onFailure = { "Removed locally; couldn't sync with server" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun toggleVoicemailPlayback(item: VoicemailEntity) {
+        voicemailAudioManager.togglePlayback(item.audioUri)
+        if (!item.isRead) {
+            viewModelScope.launch {
+                localDataRepository.markVoicemailRead(item.id)
+            }
+        }
+    }
+
+    fun deleteVoicemail(item: VoicemailEntity) {
+        viewModelScope.launch {
+            if (voicemailAudioManager.playbackState.value.activeUri == item.audioUri) {
+                voicemailAudioManager.stopPlayback()
+            }
+            runCatching { File(item.audioUri).delete() }
+            localDataRepository.deleteVoicemail(item.id)
+            _uiState.update { it.copy(statusMessage = "Voicemail deleted") }
+        }
+    }
+
+    fun stopVoicemailPlayback() {
+        voicemailAudioManager.stopPlayback()
+    }
+
+    override fun onCleared() {
+        voicemailAudioManager.stopPlayback()
+        voicemailAudioManager.cancelRecording()
+        super.onCleared()
     }
 
     fun clearStatusMessage() {

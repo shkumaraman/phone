@@ -1,5 +1,7 @@
 package com.ska.phone.feature.dialer
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.media.AudioManager
 import android.media.ToneGenerator
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -24,11 +26,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,11 +43,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.SmartMessageParser
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 
@@ -61,11 +73,13 @@ private val KeypadRows = listOf(
     listOf(KeypadKey("*", ""), KeypadKey("0", "+"), KeypadKey("#", ""))
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun KeypadScreen(
     state: DialerUiState,
     onSearchChange: (String) -> Unit,
     onDigit: (String) -> Unit,
+    onSetDialNumber: (String) -> Unit,
     onBackspace: () -> Unit,
     onClear: () -> Unit,
     onSelectSim: (Int) -> Unit,
@@ -79,7 +93,20 @@ fun KeypadScreen(
     onMessageToast: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
     val haptics = LocalHapticFeedback.current
+    var showClipboardMenu by remember { mutableStateOf(false) }
+    var clipboardDialable by remember { mutableStateOf("") }
+    val readClipboardDialable: () -> String = {
+        val raw = clipboard?.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+            .orEmpty()
+        SmartMessageParser.extractDialableText(raw)
+    }
     val toneGenerator = remember {
         try {
             ToneGenerator(AudioManager.STREAM_DTMF, 65)
@@ -268,24 +295,101 @@ fun KeypadScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Spacer(modifier = Modifier.width(48.dp))
-                    Text(
-                        text = state.dialNumber.ifEmpty { "Enter number" },
+                    Box(
                         modifier = Modifier
                             .weight(1f)
+                            .height(54.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .combinedClickable(
+                                onClick = {},
+                                onLongClick = {
+                                    if (state.callVibrationEnabled) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
+                                    clipboardDialable = readClipboardDialable()
+                                    showClipboardMenu = true
+                                }
+                            )
                             .testTag("dialed_number_display"),
-                        textAlign = TextAlign.Center,
-                        style = MaterialTheme.typography.headlineMedium.copy(
-                            fontSize = if (state.dialNumber.length > 13) 20.sp else 28.sp,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        color = if (state.dialNumber.isEmpty()) {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = state.dialNumber.ifEmpty { "Enter number" },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.headlineMedium.copy(
+                                fontSize = if (state.dialNumber.length > 13) 20.sp else 28.sp,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = if (state.dialNumber.isEmpty()) {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        DropdownMenu(
+                            expanded = showClipboardMenu,
+                            onDismissRequest = { showClipboardMenu = false }
+                        ) {
+                            if (state.dialNumber.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Copy") },
+                                    leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+                                    modifier = Modifier.testTag("dialpad_copy_action"),
+                                    onClick = {
+                                        showClipboardMenu = false
+                                        clipboard?.setPrimaryClip(ClipData.newPlainText("Phone number", state.dialNumber))
+                                        onMessageToast("Number copied")
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Cut") },
+                                    leadingIcon = { Icon(Icons.Filled.ContentCut, contentDescription = null) },
+                                    modifier = Modifier.testTag("dialpad_cut_action"),
+                                    onClick = {
+                                        showClipboardMenu = false
+                                        clipboard?.setPrimaryClip(ClipData.newPlainText("Phone number", state.dialNumber))
+                                        onClear()
+                                        onMessageToast("Number cut")
+                                    }
+                                )
+                                if (clipboardDialable.isNotEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Paste") },
+                                        leadingIcon = { Icon(Icons.Filled.ContentPaste, contentDescription = null) },
+                                        modifier = Modifier.testTag("dialpad_paste_action"),
+                                        onClick = {
+                                            showClipboardMenu = false
+                                            onSetDialNumber(clipboardDialable)
+                                            onMessageToast("Number pasted")
+                                        }
+                                    )
+                                }
+                            } else {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(if (clipboardDialable.isNotEmpty()) "Paste" else "Paste (empty)")
+                                    },
+                                    enabled = clipboardDialable.isNotEmpty(),
+                                    leadingIcon = { Icon(Icons.Filled.ContentPaste, contentDescription = null) },
+                                    modifier = Modifier.testTag("dialpad_paste_action"),
+                                    onClick = {
+                                        showClipboardMenu = false
+                                        if (clipboardDialable.isNotEmpty()) {
+                                            onSetDialNumber(clipboardDialable)
+                                            onMessageToast("Number pasted")
+                                        } else {
+                                            onMessageToast("Nothing to paste")
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
                     IconButton(
                         onClick = {
                             if (state.callVibrationEnabled) {

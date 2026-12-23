@@ -69,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.CallChannel
+import com.ska.phone.core.webrtc.ScheduledMessageStatus
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -81,10 +82,18 @@ fun MessagesInboxScreen(
     onDeleteThread: (UnifiedThreadItem) -> Unit,
     onRequestPermissions: () -> Unit,
     onOpenSettings: () -> Unit,
+    onSendScheduledNow: (String) -> Unit = {},
+    onCancelScheduled: (String) -> Unit = {},
+    onRescheduleMessage: (String, Long) -> Unit = { _, _ -> },
+    onDeleteScheduled: (String) -> Unit = {},
     onVoiceUnavailable: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var deleteConfirmTarget by remember { mutableStateOf<UnifiedThreadItem?>(null) }
+    var showScheduledQueueSheet by remember { mutableStateOf(false) }
+    val pendingScheduledCount = remember(state.scheduledMessages) {
+        state.scheduledMessages.count { it.status == ScheduledMessageStatus.SCHEDULED.name }
+    }
 
     val voiceLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -228,6 +237,15 @@ fun MessagesInboxScreen(
                 }
             }
 
+            if (pendingScheduledCount > 0) {
+                ScheduledMessagesBanner(
+                    count = pendingScheduledCount,
+                    label = if (pendingScheduledCount == 1) "1 scheduled message" else "$pendingScheduledCount scheduled messages",
+                    onClick = { showScheduledQueueSheet = true },
+                    modifier = Modifier.padding(vertical = 6.dp)
+                )
+            }
+
             if (filtered.isEmpty()) {
                 Column(
                     modifier = Modifier
@@ -339,6 +357,18 @@ fun MessagesInboxScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+
+    if (showScheduledQueueSheet) {
+        ScheduledMessagesQueueSheet(
+            scheduledMessages = state.scheduledMessages,
+            filterPeerAddress = null,
+            onSendNow = onSendScheduledNow,
+            onCancel = onCancelScheduled,
+            onReschedule = onRescheduleMessage,
+            onDelete = onDeleteScheduled,
+            onDismiss = { showScheduledQueueSheet = false }
         )
     }
 }

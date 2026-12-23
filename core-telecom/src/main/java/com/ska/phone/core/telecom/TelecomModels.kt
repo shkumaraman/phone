@@ -51,7 +51,9 @@ data class UnifiedCallState(
     val isFrontCamera: Boolean = true,
     val canSwap: Boolean = false,
     val startedAtMillis: Long = 0L,
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val isSpamWarning: Boolean = false,
+    val spamDetail: String? = null
 )
 
 data class CallLogEntry(

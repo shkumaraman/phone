@@ -12,7 +12,11 @@ import com.ska.phone.core.telecom.TelecomCallManager
 import com.ska.phone.core.telecom.UnifiedCallState
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.AppPreferencesState
+import com.ska.phone.core.webrtc.VoicemailAudioManager
+import com.ska.phone.core.webrtc.VoicemailPlaybackState
+import com.ska.phone.core.webrtc.VoicemailPromptEvent
 import com.ska.phone.core.webrtc.VoipCallPhase
+import com.ska.phone.core.webrtc.VoipCallStartResult
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -25,6 +29,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.webrtc.EglBase
 import org.webrtc.VideoTrack
+import java.io.File
 import javax.inject.Inject
 
 data class PendingCallFallback(
@@ -39,7 +44,8 @@ class CallOrchestratorViewModel @Inject constructor(
     private val telecomCallManager: TelecomCallManager,
     private val simManager: SimManager,
     private val webRtcCoordinator: WebRtcCoordinator,
-    private val preferencesDataStore: AppPreferencesDataStore
+    private val preferencesDataStore: AppPreferencesDataStore,
+    val voicemailAudioManager: VoicemailAudioManager
 ) : ViewModel() {
 
     val preferences: StateFlow<AppPreferencesState> = preferencesDataStore.preferencesFlow
@@ -47,9 +53,13 @@ class CallOrchestratorViewModel @Inject constructor(
 
     val localVideoTrack: StateFlow<VideoTrack?> = webRtcCoordinator.localVideoTrack
     val remoteVideoTrack: StateFlow<VideoTrack?> = webRtcCoordinator.remoteVideoTrack
+    val voicemailPlaybackState: StateFlow<VoicemailPlaybackState> = voicemailAudioManager.playbackState
 
     private val _pendingFallback = MutableStateFlow<PendingCallFallback?>(null)
     val pendingFallback: StateFlow<PendingCallFallback?> = _pendingFallback.asStateFlow()
+
+    private val _pendingVoicemailPrompt = MutableStateFlow<VoicemailPromptEvent?>(null)
+    val pendingVoicemailPrompt: StateFlow<VoicemailPromptEvent?> = _pendingVoicemailPrompt.asStateFlow()
 
     private val _messageFeedback = MutableStateFlow<String?>(null)
     val messageFeedback: StateFlow<String?> = _messageFeedback.asStateFlow()
@@ -142,6 +152,11 @@ class CallOrchestratorViewModel @Inject constructor(
                 _messageFeedback.value = errorMsg
             }
         }
+        viewModelScope.launch {
+            webRtcCoordinator.voicemailPromptEvents.collect { event ->
+                _pendingVoicemailPrompt.value = event
+            }
+        }
     }
 
     override fun onCleared() {
@@ -165,16 +180,20 @@ class CallOrchestratorViewModel @Inject constructor(
         if (!webRtcCoordinator.isInternetAvailable()) {
             _messageFeedback.value = "No internet connection for VoIP calling."
         }
-        val started = webRtcCoordinator.startOutgoingCall(number, withVideo = withVideo)
-        if (!started) {
-            viewModelScope.launch {
-                val sims = simManager.getActiveSimSlots()
-                val label = simManager.getSlotLabel(sims, fallbackSimId) ?: "SIM"
-                _pendingFallback.value = PendingCallFallback(
-                    number = number,
-                    simSubscriptionId = fallbackSimId,
-                    simLabel = label
-                )
+        when (webRtcCoordinator.startOutgoingCall(number, withVideo = withVideo)) {
+            VoipCallStartResult.STARTED -> Unit
+            VoipCallStartResult.SELF_CALL_BLOCKED,
+            VoipCallStartResult.INVALID_NUMBER -> Unit
+            VoipCallStartResult.OFFLINE_OR_DISCONNECTED -> {
+                viewModelScope.launch {
+                    val sims = simManager.getActiveSimSlots()
+                    val label = simManager.getSlotLabel(sims, fallbackSimId) ?: "SIM"
+                    _pendingFallback.value = PendingCallFallback(
+                        number = number,
+                        simSubscriptionId = fallbackSimId,
+                        simLabel = label
+                    )
+                }
             }
         }
     }
@@ -205,9 +224,11 @@ class CallOrchestratorViewModel @Inject constructor(
         }
     }
 
-    fun declineWithMessage(message: String) {
-        if (activeCall.value.channel == CallChannel.VOIP) {
-            webRtcCoordinator.endOrDeclineCall()
+    fun declineWithMessage(message: String, targetNumberOverride: String = "") {
+        val current = activeCall.value
+        if (current.channel == CallChannel.VOIP) {
+            val targetNumber = targetNumberOverride.ifBlank { current.remoteNumber }
+            webRtcCoordinator.declineAndSendQuickReply(targetNumber, message)
         } else {
             CallSessionBridge.declineWithMessage(message)
         }
@@ -257,6 +278,35 @@ class CallOrchestratorViewModel @Inject constructor(
 
     fun swapCalls() {
         CallSessionBridge.swapCalls()
+    }
+
+    suspend fun fetchCalleeGreeting(peerNumber: String): File? {
+        return webRtcCoordinator.fetchCalleeGreeting(peerNumber)
+    }
+
+    suspend fun sendVoicemailNote(
+        peerNumber: String,
+        peerName: String,
+        audioFile: File,
+        durationSeconds: Int
+    ): Result<String> {
+        return webRtcCoordinator.sendVoicemailNote(
+            peerNumber = peerNumber,
+            peerName = peerName,
+            audioFile = audioFile,
+            durationSeconds = durationSeconds
+        ).onSuccess {
+            _messageFeedback.value = "Voicemail sent"
+            _pendingVoicemailPrompt.value = null
+        }.onFailure { err ->
+            _messageFeedback.value = err.message ?: "Failed to send voicemail"
+        }
+    }
+
+    fun dismissVoicemailPrompt() {
+        voicemailAudioManager.stopPlayback()
+        voicemailAudioManager.cancelRecording()
+        _pendingVoicemailPrompt.value = null
     }
 
     fun clearFeedback() {

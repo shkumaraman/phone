@@ -6,9 +6,11 @@ import com.ska.phone.core.webrtc.BlockedNumberDao
 import com.ska.phone.core.webrtc.CallNoteDao
 import com.ska.phone.core.webrtc.CallerFeedbackDao
 import com.ska.phone.core.webrtc.PhoneDatabase
+import com.ska.phone.core.webrtc.ScheduledMessageDao
 import com.ska.phone.core.webrtc.StreamWebRtcCallEngine
 import com.ska.phone.core.webrtc.VirtualCallRecordDao
 import com.ska.phone.core.webrtc.VirtualContactDao
+import com.ska.phone.core.webrtc.VoicemailDao
 import com.ska.phone.core.webrtc.WebRtcCallEngine
 import com.ska.phone.core.webrtc.WebRtcMessageDao
 import com.ska.phone.core.webrtc.network.DefaultSignalingRepository
@@ -74,11 +76,39 @@ object WebRtcProvidesModule {
                 )
             }
         }
+        val migration3To4 = object : androidx.room.migration.Migration(3, 4) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS scheduled_messages (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "peerAddress TEXT NOT NULL, " +
+                        "peerName TEXT NOT NULL, " +
+                        "body TEXT NOT NULL, " +
+                        "channel TEXT NOT NULL, " +
+                        "simSubscriptionId INTEGER, " +
+                        "scheduledAtMillis INTEGER NOT NULL, " +
+                        "status TEXT NOT NULL DEFAULT 'SCHEDULED', " +
+                        "errorMessage TEXT, " +
+                        "createdAtMillis INTEGER NOT NULL DEFAULT 0)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS voicemails (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "peerNumber TEXT NOT NULL, " +
+                        "peerName TEXT NOT NULL, " +
+                        "audioUri TEXT NOT NULL, " +
+                        "durationSeconds INTEGER NOT NULL, " +
+                        "timestampMillis INTEGER NOT NULL, " +
+                        "isRead INTEGER NOT NULL DEFAULT 0, " +
+                        "isOutgoing INTEGER NOT NULL DEFAULT 0)"
+                )
+            }
+        }
         return Room.databaseBuilder(
             context,
             PhoneDatabase::class.java,
             "phone_local.db"
-        ).addMigrations(migration1To2, migration2To3)
+        ).addMigrations(migration1To2, migration2To3, migration3To4)
             .build()
     }
 
@@ -99,6 +129,12 @@ object WebRtcProvidesModule {
 
     @Provides
     fun provideCallerFeedbackDao(db: PhoneDatabase): CallerFeedbackDao = db.callerFeedbackDao()
+
+    @Provides
+    fun provideScheduledMessageDao(db: PhoneDatabase): ScheduledMessageDao = db.scheduledMessageDao()
+
+    @Provides
+    fun provideVoicemailDao(db: PhoneDatabase): VoicemailDao = db.voicemailDao()
 }
 
 @Module

@@ -12,7 +12,9 @@ class LocalDataRepository @Inject constructor(
     private val webRtcMessageDao: WebRtcMessageDao,
     private val virtualCallRecordDao: VirtualCallRecordDao,
     private val blockedNumberDao: BlockedNumberDao,
-    private val callerFeedbackDao: CallerFeedbackDao
+    private val callerFeedbackDao: CallerFeedbackDao,
+    private val scheduledMessageDao: ScheduledMessageDao,
+    private val voicemailDao: VoicemailDao
 ) {
     val callNotes: Flow<List<CallNoteEntity>> = callNoteDao.observeAll()
     val virtualContacts: Flow<List<VirtualContactEntity>> = virtualContactDao.observeAll()
@@ -20,6 +22,8 @@ class LocalDataRepository @Inject constructor(
     val virtualCallRecords: Flow<List<VirtualCallRecordEntity>> = virtualCallRecordDao.observeAll()
     val blockedNumbers: Flow<List<BlockedNumberEntity>> = blockedNumberDao.observeAll()
     val callerFeedback: Flow<List<CallerFeedbackEntity>> = callerFeedbackDao.observeAll()
+    val scheduledMessages: Flow<List<ScheduledMessageEntity>> = scheduledMessageDao.observeAll()
+    val voicemails: Flow<List<VoicemailEntity>> = voicemailDao.observeAll()
 
     fun observeWebRtcConversation(peerNumber: String): Flow<List<WebRtcMessageEntity>> {
         val normalized = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
@@ -78,11 +82,41 @@ class LocalDataRepository @Inject constructor(
     }
 
     suspend fun updateWebRtcMessageStatus(id: String, status: WebRtcMessageStatus) {
+        val current = webRtcMessageDao.getById(id)?.status
+        if (current != null && !canAdvanceMessageStatus(current, status)) {
+            return
+        }
         webRtcMessageDao.updateStatus(id, status.name)
+    }
+
+    private fun canAdvanceMessageStatus(currentRaw: String, next: WebRtcMessageStatus): Boolean {
+        val current = runCatching { WebRtcMessageStatus.valueOf(currentRaw.uppercase()) }.getOrNull()
+            ?: return true
+        if (current == next) return false
+        if (current == WebRtcMessageStatus.READ) return false
+        if (next == WebRtcMessageStatus.FAILED) {
+            return current == WebRtcMessageStatus.QUEUED || current == WebRtcMessageStatus.SENDING
+        }
+        val rank = { s: WebRtcMessageStatus ->
+            when (s) {
+                WebRtcMessageStatus.FAILED -> 0
+                WebRtcMessageStatus.QUEUED -> 1
+                WebRtcMessageStatus.SENDING -> 2
+                WebRtcMessageStatus.SENT -> 3
+                WebRtcMessageStatus.DELIVERED -> 4
+                WebRtcMessageStatus.READ -> 5
+            }
+        }
+        return rank(next) >= rank(current)
     }
 
     suspend fun getQueuedMessages(): List<WebRtcMessageEntity> {
         return webRtcMessageDao.getByStatus(WebRtcMessageStatus.QUEUED.name)
+    }
+
+    suspend fun getUnreadIncomingIds(peerNumber: String): List<String> {
+        val normalized = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
+        return webRtcMessageDao.getUnreadIncomingIds(normalized)
     }
 
     suspend fun markWebRtcConversationRead(peerNumber: String) {
@@ -166,6 +200,42 @@ class LocalDataRepository @Inject constructor(
         val normalized = normalizeDigits(number)
         if (normalized.isBlank()) return
         callerFeedbackDao.deleteByNumber(normalized)
+    }
+
+    suspend fun saveScheduledMessage(entity: ScheduledMessageEntity) {
+        scheduledMessageDao.upsert(entity)
+    }
+
+    suspend fun getPendingScheduledMessages(): List<ScheduledMessageEntity> {
+        return scheduledMessageDao.getByStatus(ScheduledMessageStatus.SCHEDULED.name)
+    }
+
+    suspend fun getScheduledMessageById(id: String): ScheduledMessageEntity? {
+        return scheduledMessageDao.getById(id)
+    }
+
+    suspend fun updateScheduledMessageStatus(
+        id: String,
+        status: ScheduledMessageStatus,
+        errorMessage: String? = null
+    ) {
+        scheduledMessageDao.updateStatus(id, status.name, errorMessage)
+    }
+
+    suspend fun deleteScheduledMessage(id: String) {
+        scheduledMessageDao.deleteById(id)
+    }
+
+    suspend fun saveVoicemail(entity: VoicemailEntity) {
+        voicemailDao.upsert(entity)
+    }
+
+    suspend fun markVoicemailRead(id: String) {
+        voicemailDao.markRead(id)
+    }
+
+    suspend fun deleteVoicemail(id: String) {
+        voicemailDao.deleteById(id)
     }
 
     private fun normalizeDigits(raw: String): String {
