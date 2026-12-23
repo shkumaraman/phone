@@ -1,6 +1,8 @@
 package com.ska.phone.feature.messages
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -74,10 +76,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -112,8 +112,7 @@ fun MessageThreadScreen(
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
     var draft by remember { mutableStateOf("") }
     var deleteConfirmTarget by remember { mutableStateOf<UnifiedMessageItem?>(null) }
     var showMediaPickerSheet by remember { mutableStateOf(false) }
@@ -244,7 +243,7 @@ fun MessageThreadScreen(
                     onImageClick = { viewerItem = msg },
                     onCopy = {
                         if (msg.body.isNotBlank()) {
-                            clipboard.setText(AnnotatedString(msg.body))
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("message", msg.body))
                             onCopyMessage("Message copied")
                         }
                     },

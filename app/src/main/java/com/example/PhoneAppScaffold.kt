@@ -15,13 +15,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Message
+import androidx.compose.material.icons.automirrored.outlined.Message
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.outlined.Dialpad
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Message
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -109,7 +109,7 @@ private val TopDestinations = listOf(
     TopLevelDestination(RouteKeypad, RouteKeypad::class.qualifiedName.orEmpty(), "Keypad", Icons.Filled.Dialpad, Icons.Outlined.Dialpad, "nav_keypad"),
     TopLevelDestination(RouteRecents, RouteRecents::class.qualifiedName.orEmpty(), "Recents", Icons.Filled.History, Icons.Outlined.History, "nav_recents"),
     TopLevelDestination(RouteContacts, RouteContacts::class.qualifiedName.orEmpty(), "Contacts", Icons.Filled.People, Icons.Outlined.People, "nav_contacts"),
-    TopLevelDestination(RouteMessages, RouteMessages::class.qualifiedName.orEmpty(), "Messages", Icons.Filled.Message, Icons.Outlined.Message, "nav_messages")
+    TopLevelDestination(RouteMessages, RouteMessages::class.qualifiedName.orEmpty(), "Messages", Icons.AutoMirrored.Filled.Message, Icons.AutoMirrored.Outlined.Message, "nav_messages")
 )
 
 @Composable

@@ -15,9 +15,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Merge
@@ -106,7 +106,7 @@ fun OrganizeContactsSheet(
                 }
             )
             OrganizeActionRow(
-                icon = Icons.Filled.DriveFileMove,
+                icon = Icons.AutoMirrored.Filled.DriveFileMove,
                 title = "Copy or move between accounts",
                 subtitle = "Transfer contacts across Phone, SIM, Gmail, and VoIP Virtual",
                 testTag = "organize_copy_move",
@@ -273,7 +273,7 @@ fun BulkCopyMoveDialog(
                         selected = moveMode,
                         onClick = { moveMode = true },
                         label = { Text("Move") },
-                        leadingIcon = { Icon(Icons.Filled.DriveFileMove, null, Modifier.size(16.dp)) }
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, Modifier.size(16.dp)) }
                     )
                 }
                 Text("From account", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)

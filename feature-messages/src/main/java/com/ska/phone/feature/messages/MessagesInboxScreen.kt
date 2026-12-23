@@ -47,6 +47,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -215,16 +216,13 @@ fun MessagesInboxScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(filtered, key = { "${it.channel.name}_${it.peerAddress}" }) { thread ->
-                        val dismissState = rememberSwipeToDismissBoxState(
-                            confirmValueChange = { value ->
-                                if (value == SwipeToDismissBoxValue.EndToStart) {
-                                    deleteConfirmTarget = thread
-                                    false
-                                } else {
-                                    false
-                                }
+                        val dismissState = rememberSwipeToDismissBoxState()
+                        LaunchedEffect(dismissState.currentValue) {
+                            if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart) {
+                                deleteConfirmTarget = thread
+                                dismissState.snapTo(SwipeToDismissBoxValue.Settled)
                             }
-                        )
+                        }
                         SwipeToDismissBox(
                             state = dismissState,
                             enableDismissFromStartToEnd = false,

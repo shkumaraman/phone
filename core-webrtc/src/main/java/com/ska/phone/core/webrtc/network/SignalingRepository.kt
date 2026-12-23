@@ -112,8 +112,7 @@ class DefaultSignalingRepository @Inject constructor(
     ): Result<Unit> {
         return runCatching {
             apiFor(restBaseUrl).sendMessage(request)
-            Unit
-        }
+        }.map { }
     }
 
     override suspend fun fetchIceServers(restBaseUrl: String): Result<List<IceServerDto>> {

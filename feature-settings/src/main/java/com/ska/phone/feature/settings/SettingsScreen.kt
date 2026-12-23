@@ -1,5 +1,7 @@
 package com.ska.phone.feature.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -47,9 +49,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 import com.ska.phone.core.webrtc.ThemeMode
@@ -75,8 +76,8 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
 
     var showRegenConfirm by remember { mutableStateOf(false) }
 
@@ -141,7 +142,7 @@ fun SettingsScreen(
                         IconButton(
                             onClick = {
                                 if (displayVirtualNumber.isNotBlank()) {
-                                    clipboard.setText(AnnotatedString(displayVirtualNumber))
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText("virtual_number", displayVirtualNumber))
                                     onCopyMessage("Virtual number copied")
                                 }
                             },

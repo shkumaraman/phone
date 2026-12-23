@@ -1,5 +1,7 @@
 package com.ska.phone.feature.dialer
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
@@ -21,15 +23,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.Message
+import androidx.compose.material.icons.automirrored.filled.Notes
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
-import androidx.compose.material.icons.filled.Message
-import androidx.compose.material.icons.filled.Notes
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
@@ -54,10 +56,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.ContactStorageTarget
@@ -84,8 +84,7 @@ fun ContactDetailScreen(
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showShareMenu by remember { mutableStateOf(false) }
     var showCopyMoveDialog by remember { mutableStateOf(false) }
@@ -190,7 +189,7 @@ fun ContactDetailScreen(
                 onClick = { if (primaryNumber.isNotBlank()) onSimCall(primaryNumber, selectedSimId) }
             )
             DetailCircleAction(
-                icon = Icons.Filled.Message,
+                icon = Icons.AutoMirrored.Filled.Message,
                 label = "Message",
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                 contentColor = MaterialTheme.colorScheme.onSurface,
@@ -264,7 +263,7 @@ fun ContactDetailScreen(
                         }
                         IconButton(
                             onClick = {
-                                clipboard.setText(AnnotatedString(item.number))
+                                clipboard?.setPrimaryClip(ClipData.newPlainText("phone_number", item.number))
                                 onMessageToast("Number copied")
                             },
                             modifier = Modifier.testTag("contact_copy_number_$index")
@@ -285,7 +284,7 @@ fun ContactDetailScreen(
                         }
                         IconButton(onClick = { onMessage(item.number) }) {
                             Icon(
-                                imageVector = Icons.Filled.Message,
+                                imageVector = Icons.AutoMirrored.Filled.Message,
                                 contentDescription = "Message",
                                 tint = MaterialTheme.colorScheme.secondary
                             )
@@ -328,7 +327,7 @@ fun ContactDetailScreen(
                     )
                     Row(verticalAlignment = Alignment.Top) {
                         Icon(
-                            imageVector = Icons.Filled.Notes,
+                            imageVector = Icons.AutoMirrored.Filled.Notes,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(20.dp)
@@ -360,7 +359,7 @@ fun ContactDetailScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    imageVector = Icons.Filled.DriveFileMove,
+                    imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary
                 )

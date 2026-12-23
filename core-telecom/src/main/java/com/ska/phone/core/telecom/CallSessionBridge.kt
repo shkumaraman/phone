@@ -1,5 +1,6 @@
 package com.ska.phone.core.telecom
 
+import android.os.Build
 import android.telecom.Call
 import android.telecom.CallAudioState
 import android.telecom.InCallService
@@ -73,10 +74,19 @@ object CallSessionBridge {
         }
     }
 
+    private fun currentCallState(call: Call): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            call.details.state
+        } else {
+            @Suppress("DEPRECATION")
+            call.state
+        }
+    }
+
     private fun syncFromCalls(call: Call) {
         val handle = call.details?.handle?.schemeSpecificPart.orEmpty()
         val display = call.details?.callerDisplayName.orEmpty().ifBlank { handle }
-        val state = when (call.state) {
+        val state = when (currentCallState(call)) {
             Call.STATE_RINGING -> CallPhase.RINGING_INCOMING
             Call.STATE_DIALING, Call.STATE_SELECT_PHONE_ACCOUNT -> CallPhase.DIALING
             Call.STATE_CONNECTING -> CallPhase.CONNECTING
@@ -113,7 +123,7 @@ object CallSessionBridge {
 
     fun declineOrEnd() {
         val call = activeCall ?: return
-        if (call.state == Call.STATE_RINGING) {
+        if (currentCallState(call) == Call.STATE_RINGING) {
             call.reject(false, null)
         } else {
             call.disconnect()
@@ -122,7 +132,7 @@ object CallSessionBridge {
 
     fun toggleHold() {
         val call = activeCall ?: return
-        if (call.state == Call.STATE_HOLDING) {
+        if (currentCallState(call) == Call.STATE_HOLDING) {
             call.unhold()
         } else {
             call.hold()
@@ -134,6 +144,7 @@ object CallSessionBridge {
         _callState.update { it.copy(isMuted = muted) }
     }
 
+    @Suppress("DEPRECATION")
     fun toggleSpeaker(speaker: Boolean) {
         val route = if (speaker) CallAudioState.ROUTE_SPEAKER else CallAudioState.ROUTE_EARPIECE
         serviceRef?.get()?.setAudioRoute(route)

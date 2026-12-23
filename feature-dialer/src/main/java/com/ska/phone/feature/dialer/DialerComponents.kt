@@ -1,6 +1,8 @@
 package com.ska.phone.feature.dialer
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.speech.RecognizerIntent
@@ -65,10 +67,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -273,8 +273,7 @@ fun HelpFeedbackSheet(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
 
     val signalingLabel = when (state.signalingStatus) {
         SignalingConnectionStatus.CONNECTED -> "Online"
@@ -370,7 +369,7 @@ fun HelpFeedbackSheet(
                     Spacer(modifier = Modifier.height(6.dp))
                     OutlinedButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(diagnosticsText))
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("diagnostics", diagnosticsText))
                             onCopyMessage("Diagnostics copied")
                         },
                         shape = RoundedCornerShape(50),
@@ -421,7 +420,7 @@ fun HelpFeedbackSheet(
                         )
                         IconButton(
                             onClick = {
-                                clipboard.setText(AnnotatedString(SUPPORT_EMAIL))
+                                clipboard?.setPrimaryClip(ClipData.newPlainText("support_email", SUPPORT_EMAIL))
                                 onCopyMessage("Support email copied")
                             },
                             modifier = Modifier.testTag("copy_support_email_button")
@@ -440,7 +439,7 @@ fun HelpFeedbackSheet(
                             try {
                                 context.startActivity(mailIntent)
                             } catch (_: Exception) {
-                                clipboard.setText(AnnotatedString(SUPPORT_EMAIL))
+                                clipboard?.setPrimaryClip(ClipData.newPlainText("support_email", SUPPORT_EMAIL))
                                 onCopyMessage("Email app unavailable · address copied")
                             }
                         },

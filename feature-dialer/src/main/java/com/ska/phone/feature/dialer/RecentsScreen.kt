@@ -28,11 +28,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.automirrored.filled.CallMissed
 import androidx.compose.material.icons.automirrored.filled.CallReceived
+import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EditNote
-import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
@@ -55,10 +55,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,7 +71,6 @@ import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.CallDirection
 import com.ska.phone.core.telecom.CallLogEntry
 import com.ska.phone.core.telecom.normalizePhoneNumber
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -235,18 +234,13 @@ fun RecentsScreen(
                     val note = state.callNotes[norm]
                     val isBlocked = state.blockedNumbers.contains(norm)
                     val isExpanded = expandedId == entry.id
-                    val scope = rememberCoroutineScope()
-                    val dismissState = rememberSwipeToDismissBoxState(
-                        confirmValueChange = { value ->
-                            if (value == SwipeToDismissBoxValue.EndToStart) {
-                                deleteConfirmTarget = entry
-                                scope.launch { }
-                                false
-                            } else {
-                                false
-                            }
+                    val dismissState = rememberSwipeToDismissBoxState()
+                    LaunchedEffect(dismissState.currentValue) {
+                        if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart) {
+                            deleteConfirmTarget = entry
+                            dismissState.snapTo(SwipeToDismissBoxValue.Settled)
                         }
-                    )
+                    }
 
                     SwipeToDismissBox(
                         state = dismissState,
@@ -488,7 +482,7 @@ private fun RecentCallCard(
                                 QuickActionPill(Icons.Filled.Videocam, "Video", onVideoCall)
                             }
                             item {
-                                QuickActionPill(Icons.Filled.Message, "Message", onMessage)
+                                QuickActionPill(Icons.AutoMirrored.Filled.Message, "Message", onMessage)
                             }
                             item {
                                 QuickActionPill(Icons.Filled.PersonAdd, "Save", onAddContact)
@@ -538,7 +532,7 @@ private fun RecentCallCard(
             )
             DropdownMenuItem(
                 text = { Text("Message") },
-                leadingIcon = { Icon(Icons.Filled.Message, null) },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Message, null) },
                 onClick = {
                     contextMenuExpanded = false
                     onMessage()
