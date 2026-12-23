@@ -1,0 +1,734 @@
+package com.ska.phone.feature.messages
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Mms
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.SimCard
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.WifiCalling3
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.ska.phone.core.telecom.CallChannel
+import com.ska.phone.core.telecom.MediaCompressionHelper
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MessageThreadScreen(
+    state: MessagesUiState,
+    onBack: () -> Unit,
+    onSelectChannel: (CallChannel) -> Unit,
+    onSelectSim: (Int) -> Unit,
+    onAttachImage: (Uri) -> Unit,
+    onRemoveAttachment: () -> Unit,
+    onSend: (String) -> Unit,
+    onDeleteMessage: (UnifiedMessageItem) -> Unit,
+    onSimCall: (String, Int?) -> Unit,
+    onVoipCall: (String) -> Unit,
+    onVideoCall: (String) -> Unit,
+    onFallbackUseSim: () -> Unit,
+    onFallbackQueue: () -> Unit,
+    onFallbackDismiss: () -> Unit,
+    onCreateMmsFallbackIntent: () -> Intent?,
+    onSendMmsViaSmsip: () -> Unit,
+    onDismissMmsFallback: () -> Unit,
+    onCopyMessage: (String) -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    BackHandler(onBack = onBack)
+    val context = LocalContext.current
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    var draft by remember { mutableStateOf("") }
+    var deleteConfirmTarget by remember { mutableStateOf<UnifiedMessageItem?>(null) }
+    var showMediaPickerSheet by remember { mutableStateOf(false) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var viewerItem by remember { mutableStateOf<UnifiedMessageItem?>(null) }
+    val listState = rememberLazyListState()
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onAttachImage(uri)
+        }
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val captured = pendingCameraUri
+        pendingCameraUri = null
+        if (success && captured != null) {
+            onAttachImage(captured)
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val captureUri = MediaCompressionHelper.createCameraCaptureUri(context)
+            pendingCameraUri = captureUri
+            takePictureLauncher.launch(captureUri)
+        } else {
+            onCopyMessage("Camera permission is needed to take a photo")
+        }
+    }
+
+    val launchCamera: () -> Unit = {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            val captureUri = MediaCompressionHelper.createCameraCaptureUri(context)
+            pendingCameraUri = captureUri
+            takePictureLauncher.launch(captureUri)
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    val hasAttachment = state.pendingAttachment != null
+    val canSend = (draft.isNotBlank() || hasAttachment) && !state.isCompressingMedia
+
+    LaunchedEffect(state.activeMessages.size) {
+        if (state.activeMessages.isNotEmpty()) {
+            listState.animateScrollToItem(state.activeMessages.lastIndex)
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .widthIn(max = 680.dp)
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 1.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack, modifier = Modifier.testTag("thread_back_button")) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = state.activePeerName.ifBlank { state.activePeerAddress },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = state.activePeerAddress,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = { onVideoCall(state.activePeerAddress) },
+                    modifier = Modifier.testTag("thread_video_call_button")
+                ) {
+                    Icon(Icons.Filled.Videocam, contentDescription = "Video call", tint = MaterialTheme.colorScheme.primary)
+                }
+                IconButton(
+                    onClick = { onSimCall(state.activePeerAddress, state.selectedSimId) },
+                    modifier = Modifier.testTag("thread_sim_call_button")
+                ) {
+                    Icon(Icons.Filled.Call, contentDescription = "Call", tint = MaterialTheme.colorScheme.secondary)
+                }
+                IconButton(
+                    onClick = { onVoipCall(state.activePeerAddress) },
+                    modifier = Modifier.testTag("thread_voip_call_button")
+                ) {
+                    Icon(Icons.Filled.WifiCalling3, contentDescription = "VoIP Call", tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+            contentPadding = PaddingValues(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(state.activeMessages, key = { it.id }) { msg ->
+                MessageBubble(
+                    item = msg,
+                    onImageClick = { viewerItem = msg },
+                    onCopy = {
+                        if (msg.body.isNotBlank()) {
+                            clipboard.setText(AnnotatedString(msg.body))
+                            onCopyMessage("Message copied")
+                        }
+                    },
+                    onRequestDelete = { deleteConfirmTarget = msg }
+                )
+            }
+        }
+
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 2.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(bottom = 6.dp)
+                ) {
+                    item {
+                        FilterChip(
+                            selected = state.composerChannel == CallChannel.SIM,
+                            onClick = { onSelectChannel(CallChannel.SIM) },
+                            label = { Text(if (hasAttachment) "MMS" else "SMS") },
+                            leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
+                            modifier = Modifier.testTag("composer_mode_sim")
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = state.composerChannel == CallChannel.VOIP,
+                            onClick = { onSelectChannel(CallChannel.VOIP) },
+                            label = { Text("SMSIP") },
+                            leadingIcon = { Icon(Icons.Filled.WifiCalling3, null, Modifier.size(16.dp)) },
+                            modifier = Modifier.testTag("composer_mode_voip")
+                        )
+                    }
+                    if (state.composerChannel == CallChannel.SIM && state.simSlots.size > 1) {
+                        items(state.simSlots, key = { it.subscriptionId }) { slot ->
+                            FilterChip(
+                                selected = state.selectedSimId == slot.subscriptionId,
+                                onClick = { onSelectSim(slot.subscriptionId) },
+                                label = { Text(slot.shortLabel) }
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = state.isCompressingMedia || state.pendingAttachment != null) {
+                    AttachmentPreviewStrip(
+                        attachment = state.pendingAttachment,
+                        isCompressing = state.isCompressingMedia,
+                        modeLabel = if (state.composerChannel == CallChannel.VOIP) "SMSIP" else "MMS",
+                        onRemove = onRemoveAttachment
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    IconButton(
+                        onClick = { showMediaPickerSheet = true },
+                        modifier = Modifier.testTag("attach_image_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AddPhotoAlternate,
+                            contentDescription = "Attach image",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Surface(
+                        modifier = Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(28.dp)
+                    ) {
+                        TextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            placeholder = {
+                                Text(
+                                    when {
+                                        hasAttachment -> "Add caption (optional)"
+                                        state.composerChannel == CallChannel.VOIP -> "SMSIP message"
+                                        else -> "Text message"
+                                    }
+                                )
+                            },
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent
+                            ),
+                            maxLines = 4,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("message_composer_input")
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            if (canSend) {
+                                onSend(draft)
+                                draft = ""
+                            }
+                        },
+                        enabled = canSend,
+                        color = if (state.composerChannel == CallChannel.VOIP) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.secondary
+                        },
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("send_message_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send message",
+                                tint = if (state.composerChannel == CallChannel.VOIP) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondary
+                                },
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showMediaPickerSheet) {
+        MediaPickerSheet(
+            onPickGallery = {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onTakePhoto = launchCamera,
+            onDismiss = { showMediaPickerSheet = false }
+        )
+    }
+
+    viewerItem?.let { item ->
+        val uri = item.mediaUri
+        if (!uri.isNullOrBlank()) {
+            FullScreenImageViewerDialog(
+                uriString = uri,
+                mimeType = item.mediaMimeType ?: "image/jpeg",
+                onDismiss = { viewerItem = null },
+                onShareError = onCopyMessage
+            )
+        }
+    }
+
+    deleteConfirmTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmTarget = null },
+            title = { Text("Delete message?") },
+            text = { Text("Remove this message from the conversation?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val toDelete = target
+                        deleteConfirmTarget = null
+                        onDeleteMessage(toDelete)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_delete_message_button")
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmTarget = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (state.pendingFallbackBody != null || state.pendingFallbackAttachment != null) {
+        val simLabel = state.simSlots.firstOrNull { it.subscriptionId == state.selectedSimId }?.shortLabel ?: "SIM"
+        val isPhotoFallback = state.pendingFallbackAttachment != null
+        ModalBottomSheet(
+            onDismissRequest = onFallbackDismiss,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.errorContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CloudOff,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Text("SMSIP signaling is offline", style = MaterialTheme.typography.titleLarge)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (isPhotoFallback) {
+                        "Send this photo as carrier MMS via $simLabel, or queue it for SMSIP delivery?"
+                    } else {
+                        "Send this message as a standard SMS via $simLabel, or queue it for SMSIP delivery?"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(20.dp))
+                Button(
+                    onClick = onFallbackUseSim,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.secondary,
+                        contentColor = MaterialTheme.colorScheme.onSecondary
+                    ),
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                ) {
+                    Text(if (isPhotoFallback) "Send via $simLabel MMS" else "Send via $simLabel SMS")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onFallbackQueue,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Text("Queue for SMSIP")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onFallbackDismiss,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Text("Cancel")
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+
+    state.pendingMmsFallback?.let { fallback ->
+        ModalBottomSheet(
+            onDismissRequest = onDismissMmsFallback,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Mms,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Text("Carrier MMS unavailable", style = MaterialTheme.typography.titleLarge)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = fallback.reason,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(20.dp))
+                Button(
+                    onClick = onSendMmsViaSmsip,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("mms_fallback_smsip_button")
+                ) {
+                    Text("Send via SMSIP instead")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        val intent = onCreateMmsFallbackIntent()
+                        onDismissMmsFallback()
+                        if (intent != null) {
+                            runCatching {
+                                context.startActivity(Intent.createChooser(intent, "Send photo"))
+                            }.onFailure {
+                                onCopyMessage("No compatible MMS app found")
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("mms_fallback_system_button")
+                ) {
+                    Text("Open system MMS / Share")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onDismissMmsFallback,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Text("Cancel")
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MessageBubble(
+    item: UnifiedMessageItem,
+    onImageClick: () -> Unit,
+    onCopy: () -> Unit,
+    onRequestDelete: () -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val alignment = if (item.isOutgoing) Alignment.End else Alignment.Start
+    val containerColor = when {
+        item.isOutgoing && item.channel == CallChannel.VOIP -> MaterialTheme.colorScheme.primary
+        item.isOutgoing -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = when {
+        item.isOutgoing && item.channel == CallChannel.VOIP -> MaterialTheme.colorScheme.onPrimary
+        item.isOutgoing -> MaterialTheme.colorScheme.onSecondary
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val shape = RoundedCornerShape(
+        topStart = 20.dp,
+        topEnd = 20.dp,
+        bottomStart = if (item.isOutgoing) 20.dp else 6.dp,
+        bottomEnd = if (item.isOutgoing) 6.dp else 20.dp
+    )
+    val timeText = remember(item.timestampMillis) {
+        SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(item.timestampMillis))
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = alignment
+    ) {
+        Box {
+            Surface(
+                color = containerColor,
+                shape = shape,
+                modifier = Modifier
+                    .widthIn(max = 300.dp)
+                    .clip(shape)
+                    .combinedClickable(
+                        onClick = {
+                            if (!item.mediaUri.isNullOrBlank()) {
+                                onImageClick()
+                            }
+                        },
+                        onLongClick = { menuExpanded = true }
+                    )
+            ) {
+                Column(modifier = Modifier.padding(horizontal = if (item.mediaUri != null) 8.dp else 14.dp, vertical = 8.dp)) {
+                    val mediaUri = item.mediaUri
+                    if (!mediaUri.isNullOrBlank()) {
+                        InlineBubbleImage(
+                            uriString = mediaUri,
+                            onClick = onImageClick
+                        )
+                        if (item.body.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+                    }
+                    if (item.body.isNotBlank()) {
+                        Text(
+                            text = item.body,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = contentColor,
+                            modifier = Modifier.padding(horizontal = if (item.mediaUri != null) 6.dp else 0.dp)
+                        )
+                    }
+                }
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false }
+            ) {
+                if (item.body.isNotBlank()) {
+                    DropdownMenuItem(
+                        text = { Text("Copy text") },
+                        leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onCopy()
+                        }
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("Delete message") },
+                    leadingIcon = { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                    onClick = {
+                        menuExpanded = false
+                        onRequestDelete()
+                    }
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 6.dp)
+        ) {
+            Text(
+                text = buildString {
+                    append(
+                        when {
+                            item.channel == CallChannel.VOIP -> "SMSIP"
+                            !item.mediaUri.isNullOrBlank() -> "MMS"
+                            else -> item.simLabel ?: "SMS"
+                        }
+                    )
+                    append(" · ")
+                    append(timeText)
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (item.isOutgoing) {
+                val icon = when (item.status.uppercase()) {
+                    "QUEUED" -> Icons.Filled.Schedule
+                    "DELIVERED" -> Icons.Filled.DoneAll
+                    "FAILED" -> Icons.Filled.ErrorOutline
+                    else -> Icons.Filled.Done
+                }
+                Icon(
+                    imageVector = icon,
+                    contentDescription = item.status,
+                    tint = if (item.status.equals("FAILED", true)) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
+    }
+}

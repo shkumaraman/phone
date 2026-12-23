@@ -1,0 +1,107 @@
+package com.ska.phone.core.webrtc.network
+
+import com.squareup.moshi.Moshi
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import okhttp3.OkHttpClient
+import retrofit2.Retrofit
+import retrofit2.converter.moshi.MoshiConverterFactory
+import javax.inject.Inject
+import javax.inject.Singleton
+
+interface SignalingRepository {
+    val connectionStatus: StateFlow<SignalingConnectionStatus>
+    val lastError: StateFlow<String?>
+    val incomingEvents: SharedFlow<SignalingEnvelope>
+
+    fun connectSocket(wsBaseUrl: String, virtualNumber: String)
+    fun disconnectSocket()
+    fun sendSignal(envelope: SignalingEnvelope): Boolean
+
+    suspend fun checkHealth(restBaseUrl: String): Result<HealthResponse>
+    suspend fun registerNumber(restBaseUrl: String, virtualNumber: String, deviceId: String): Result<RegisterNumberResponse>
+    suspend fun checkPeerOnline(restBaseUrl: String, peerNumber: String): Result<Boolean>
+    suspend fun fetchPendingMessages(restBaseUrl: String, virtualNumber: String): Result<List<PendingMessageDto>>
+    suspend fun sendRestMessage(restBaseUrl: String, request: SendMessageRestRequest): Result<Unit>
+}
+
+@Singleton
+class DefaultSignalingRepository @Inject constructor(
+    private val socketClient: SignalingSocketClient,
+    private val okHttpClient: OkHttpClient,
+    private val moshi: Moshi
+) : SignalingRepository {
+
+    override val connectionStatus: StateFlow<SignalingConnectionStatus> = socketClient.connectionStatus
+    override val lastError: StateFlow<String?> = socketClient.lastError
+    override val incomingEvents: SharedFlow<SignalingEnvelope> = socketClient.events
+
+    private var cachedBaseUrl: String = ""
+    private var cachedApi: SignalingApi? = null
+
+    private fun apiFor(restBaseUrl: String): SignalingApi {
+        val normalized = restBaseUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
+        val existing = cachedApi
+        if (existing != null && cachedBaseUrl == normalized) {
+            return existing
+        }
+        val created = Retrofit.Builder()
+            .baseUrl(normalized)
+            .client(okHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(SignalingApi::class.java)
+        cachedBaseUrl = normalized
+        cachedApi = created
+        return created
+    }
+
+    override fun connectSocket(wsBaseUrl: String, virtualNumber: String) {
+        socketClient.connect(wsBaseUrl, virtualNumber)
+    }
+
+    override fun disconnectSocket() {
+        socketClient.disconnect()
+    }
+
+    override fun sendSignal(envelope: SignalingEnvelope): Boolean {
+        return socketClient.send(envelope)
+    }
+
+    override suspend fun checkHealth(restBaseUrl: String): Result<HealthResponse> {
+        return runCatching { apiFor(restBaseUrl).health() }
+    }
+
+    override suspend fun registerNumber(
+        restBaseUrl: String,
+        virtualNumber: String,
+        deviceId: String
+    ): Result<RegisterNumberResponse> {
+        return runCatching {
+            apiFor(restBaseUrl).registerNumber(
+                RegisterNumberRequest(virtualNumber = virtualNumber, deviceId = deviceId)
+            )
+        }
+    }
+
+    override suspend fun checkPeerOnline(restBaseUrl: String, peerNumber: String): Result<Boolean> {
+        return runCatching { apiFor(restBaseUrl).getPeerStatus(peerNumber).online }
+    }
+
+    override suspend fun fetchPendingMessages(
+        restBaseUrl: String,
+        virtualNumber: String
+    ): Result<List<PendingMessageDto>> {
+        return runCatching { apiFor(restBaseUrl).getPendingMessages(virtualNumber) }
+    }
+
+    override suspend fun sendRestMessage(
+        restBaseUrl: String,
+        request: SendMessageRestRequest
+    ): Result<Unit> {
+        return runCatching {
+            apiFor(restBaseUrl).sendMessage(request)
+            Unit
+        }
+    }
+}

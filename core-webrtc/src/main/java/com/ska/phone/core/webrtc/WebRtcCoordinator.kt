@@ -1,0 +1,522 @@
+package com.ska.phone.core.webrtc
+
+import android.content.Context
+import android.net.Uri
+import android.util.Base64
+import com.ska.phone.core.webrtc.network.SendMessageRestRequest
+import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
+import com.ska.phone.core.webrtc.network.SignalingEnvelope
+import com.ska.phone.core.webrtc.network.SignalingRepository
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.webrtc.EglBase
+import org.webrtc.VideoTrack
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+
+enum class VoipCallPhase {
+    IDLE,
+    RINGING_INCOMING,
+    DIALING,
+    CONNECTING,
+    ACTIVE,
+    HOLD,
+    ENDED
+}
+
+data class VoipCallState(
+    val phase: VoipCallPhase = VoipCallPhase.IDLE,
+    val peerNumber: String = "",
+    val peerName: String = "",
+    val isMuted: Boolean = false,
+    val isSpeaker: Boolean = false,
+    val isOnHold: Boolean = false,
+    val isVideoCall: Boolean = false,
+    val isCameraEnabled: Boolean = false,
+    val isFrontCamera: Boolean = true,
+    val isOutgoing: Boolean = false,
+    val startedAtMillis: Long = 0L,
+    val statusNote: String? = null
+)
+
+@Singleton
+class WebRtcCoordinator @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val preferencesDataStore: AppPreferencesDataStore,
+    private val localDataRepository: LocalDataRepository,
+    private val signalingRepository: SignalingRepository,
+    private val webRtcEngine: WebRtcCallEngine
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _callState = MutableStateFlow(VoipCallState())
+    val callState: StateFlow<VoipCallState> = _callState.asStateFlow()
+
+    val localVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.localVideoTrack
+    val remoteVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.remoteVideoTrack
+    val connectionStatus: StateFlow<SignalingConnectionStatus> = signalingRepository.connectionStatus
+    val lastError: StateFlow<String?> = signalingRepository.lastError
+
+    private var pendingRemoteOfferSdp: String? = null
+    private var pendingRemoteOfferVideo: Boolean = false
+    private var initialized = false
+
+    fun getEglBaseContext(): EglBase.Context? = webRtcEngine.getEglBaseContext()
+
+    fun initialize() {
+        if (initialized) return
+        initialized = true
+        scope.launch {
+            val prefs = preferencesDataStore.ensureProvisioned()
+            observeSignalingEvents()
+            observeWebRtcEngineEvents()
+            connectAndSync(prefs)
+        }
+    }
+
+    fun reconnect() {
+        scope.launch {
+            val prefs = preferencesDataStore.ensureProvisioned()
+            connectAndSync(prefs)
+        }
+    }
+
+    suspend fun testHealth(restUrl: String): Result<String> {
+        return signalingRepository.checkHealth(restUrl).map { "Online (${it.status})" }
+    }
+
+    private suspend fun connectAndSync(prefs: AppPreferencesState) {
+        signalingRepository.connectSocket(prefs.signalingWsUrl, prefs.virtualNumber)
+        signalingRepository.registerNumber(prefs.signalingRestUrl, prefs.virtualNumber, prefs.deviceId)
+        syncPendingMessages(prefs)
+    }
+
+    private suspend fun syncPendingMessages(prefs: AppPreferencesState) {
+        signalingRepository.fetchPendingMessages(prefs.signalingRestUrl, prefs.virtualNumber)
+            .onSuccess { list ->
+                list.forEach { dto ->
+                    val savedMediaUri = dto.mediaBase64?.takeIf { it.isNotBlank() }?.let {
+                        saveIncomingMedia(it, dto.mediaMimeType)
+                    }
+                    localDataRepository.saveWebRtcMessage(
+                        WebRtcMessageEntity(
+                            id = dto.id,
+                            peerNumber = IndianVirtualNumberGenerator.normalizeToE164(dto.fromNumber),
+                            body = dto.body,
+                            isOutgoing = false,
+                            status = WebRtcMessageStatus.DELIVERED.name,
+                            isRead = false,
+                            timestampMillis = dto.timestamp,
+                            mediaUri = savedMediaUri,
+                            mediaMimeType = if (savedMediaUri != null) dto.mediaMimeType ?: "image/jpeg" else null
+                        )
+                    )
+                }
+            }
+    }
+
+    fun isSignalingOnline(): Boolean {
+        return connectionStatus.value == SignalingConnectionStatus.CONNECTED
+    }
+
+    fun startOutgoingCall(peerNumber: String, peerName: String = "", withVideo: Boolean = false): Boolean {
+        if (!isSignalingOnline()) {
+            return false
+        }
+        val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
+        _callState.value = VoipCallState(
+            phase = VoipCallPhase.DIALING,
+            peerNumber = normalizedPeer,
+            peerName = peerName.ifBlank { IndianVirtualNumberGenerator.formatDisplay(normalizedPeer) },
+            isOutgoing = true,
+            isVideoCall = withVideo,
+            isCameraEnabled = withVideo,
+            isSpeaker = withVideo,
+            statusNote = if (withVideo) "Starting Video Call..." else "Connecting VoIP Call..."
+        )
+        webRtcEngine.createOffer(withVideo)
+        return true
+    }
+
+    fun answerIncomingCall() {
+        val offerSdp = pendingRemoteOfferSdp
+        val isVideo = pendingRemoteOfferVideo
+        if (offerSdp != null) {
+            _callState.update {
+                it.copy(
+                    phase = VoipCallPhase.CONNECTING,
+                    isVideoCall = isVideo,
+                    isCameraEnabled = isVideo,
+                    isSpeaker = isVideo,
+                    statusNote = "Establishing connection..."
+                )
+            }
+            webRtcEngine.handleRemoteOfferAndCreateAnswer(offerSdp, isVideo)
+            pendingRemoteOfferSdp = null
+            pendingRemoteOfferVideo = false
+        } else {
+            _callState.update {
+                it.copy(phase = VoipCallPhase.ACTIVE, startedAtMillis = System.currentTimeMillis())
+            }
+        }
+    }
+
+    fun endOrDeclineCall() {
+        val current = _callState.value
+        if (current.phase == VoipCallPhase.IDLE) return
+        val duration = if (current.startedAtMillis > 0L) {
+            ((System.currentTimeMillis() - current.startedAtMillis) / 1000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        scope.launch {
+            val prefs = preferencesDataStore.ensureProvisioned()
+            signalingRepository.sendSignal(
+                SignalingEnvelope(
+                    type = "hangup",
+                    from = prefs.virtualNumber,
+                    to = current.peerNumber
+                )
+            )
+            val direction = when {
+                current.isOutgoing -> "OUTGOING"
+                current.phase == VoipCallPhase.RINGING_INCOMING -> "MISSED"
+                else -> "INCOMING"
+            }
+            if (current.peerNumber.isNotBlank()) {
+                localDataRepository.recordVirtualCall(
+                    peerNumber = current.peerNumber,
+                    peerName = current.peerName,
+                    direction = direction,
+                    durationSeconds = duration
+                )
+            }
+        }
+        pendingRemoteOfferSdp = null
+        pendingRemoteOfferVideo = false
+        webRtcEngine.closeSession()
+        _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
+    }
+
+    fun toggleMute() {
+        val next = !_callState.value.isMuted
+        webRtcEngine.setMuted(next)
+        _callState.update { it.copy(isMuted = next) }
+    }
+
+    fun toggleSpeaker() {
+        val next = !_callState.value.isSpeaker
+        webRtcEngine.setSpeaker(next)
+        _callState.update { it.copy(isSpeaker = next) }
+    }
+
+    fun toggleHold() {
+        val next = !_callState.value.isOnHold
+        webRtcEngine.setHold(next)
+        _callState.update {
+            it.copy(
+                isOnHold = next,
+                phase = if (next) VoipCallPhase.HOLD else VoipCallPhase.ACTIVE
+            )
+        }
+    }
+
+    fun toggleCamera() {
+        val next = !_callState.value.isCameraEnabled
+        webRtcEngine.setCameraEnabled(next)
+        _callState.update {
+            it.copy(
+                isCameraEnabled = next,
+                isVideoCall = it.isVideoCall || next
+            )
+        }
+    }
+
+    fun switchCamera() {
+        webRtcEngine.switchCamera()
+        _callState.update { it.copy(isFrontCamera = !it.isFrontCamera) }
+    }
+
+    suspend fun sendVoipMessage(
+        peerNumber: String,
+        body: String,
+        mediaUri: String? = null,
+        mediaBase64: String? = null,
+        mediaMimeType: String? = null,
+        mediaSizeBytes: Int = 0
+    ): WebRtcMessageStatus {
+        val trimmed = body.trim()
+        val hasMedia = !mediaUri.isNullOrBlank()
+        if (trimmed.isEmpty() && !hasMedia) return WebRtcMessageStatus.FAILED
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
+        val messageId = UUID.randomUUID().toString()
+        val timestamp = System.currentTimeMillis()
+
+        localDataRepository.saveWebRtcMessage(
+            WebRtcMessageEntity(
+                id = messageId,
+                peerNumber = normalizedPeer,
+                body = trimmed,
+                isOutgoing = true,
+                status = WebRtcMessageStatus.SENDING.name,
+                isRead = true,
+                timestampMillis = timestamp,
+                mediaUri = mediaUri,
+                mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null,
+                mediaSizeBytes = mediaSizeBytes
+            )
+        )
+
+        if (!hasMedia) {
+            val sentOverDataChannel = webRtcEngine.sendDataChannelMessage(trimmed)
+            if (sentOverDataChannel) {
+                localDataRepository.updateWebRtcMessageStatus(messageId, WebRtcMessageStatus.SENT)
+                return WebRtcMessageStatus.SENT
+            }
+        }
+
+        val sentOverSocket = if (isSignalingOnline()) {
+            signalingRepository.sendSignal(
+                SignalingEnvelope(
+                    type = "chat_message",
+                    id = messageId,
+                    from = prefs.virtualNumber,
+                    to = normalizedPeer,
+                    body = trimmed,
+                    mediaBase64 = mediaBase64,
+                    mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null,
+                    timestamp = timestamp
+                )
+            )
+        } else {
+            false
+        }
+
+        if (sentOverSocket) {
+            localDataRepository.updateWebRtcMessageStatus(messageId, WebRtcMessageStatus.SENT)
+            return WebRtcMessageStatus.SENT
+        }
+
+        val restSent = signalingRepository.sendRestMessage(
+            prefs.signalingRestUrl,
+            SendMessageRestRequest(
+                id = messageId,
+                fromNumber = prefs.virtualNumber,
+                toNumber = normalizedPeer,
+                body = trimmed,
+                timestamp = timestamp,
+                mediaBase64 = mediaBase64,
+                mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null
+            )
+        ).isSuccess
+
+        val finalStatus = if (restSent) WebRtcMessageStatus.SENT else WebRtcMessageStatus.QUEUED
+        localDataRepository.updateWebRtcMessageStatus(messageId, finalStatus)
+        return finalStatus
+    }
+
+    suspend fun queueVoipMessage(
+        peerNumber: String,
+        body: String,
+        mediaUri: String? = null,
+        mediaMimeType: String? = null,
+        mediaSizeBytes: Int = 0
+    ) {
+        val trimmed = body.trim()
+        val hasMedia = !mediaUri.isNullOrBlank()
+        if (trimmed.isEmpty() && !hasMedia) return
+        val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
+        localDataRepository.saveWebRtcMessage(
+            WebRtcMessageEntity(
+                id = UUID.randomUUID().toString(),
+                peerNumber = normalizedPeer,
+                body = trimmed,
+                isOutgoing = true,
+                status = WebRtcMessageStatus.QUEUED.name,
+                isRead = true,
+                timestampMillis = System.currentTimeMillis(),
+                mediaUri = mediaUri,
+                mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null,
+                mediaSizeBytes = mediaSizeBytes
+            )
+        )
+    }
+
+    private fun saveIncomingMedia(base64Data: String, mimeType: String?): String? {
+        return runCatching {
+            val clean = base64Data.substringAfter("base64,", base64Data).trim()
+            val bytes = Base64.decode(clean, Base64.DEFAULT)
+            if (bytes.isEmpty()) return@runCatching null
+            val ext = if (mimeType?.contains("png", ignoreCase = true) == true) "png" else "jpg"
+            val dir = File(context.filesDir, "media_messages").apply { mkdirs() }
+            val outFile = File(dir, "rx_${UUID.randomUUID()}.$ext")
+            FileOutputStream(outFile).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+            }
+            Uri.fromFile(outFile).toString()
+        }.getOrNull()
+    }
+
+    private fun observeSignalingEvents() {
+        scope.launch {
+            signalingRepository.incomingEvents.collect { envelope ->
+                when (envelope.type) {
+                    "offer" -> {
+                        val blocked = localDataRepository.blockedNumbers.first()
+                        val normalizedFrom = IndianVirtualNumberGenerator.normalizeToE164(envelope.from)
+                        if (blocked.any { it.normalizedNumber == normalizedFrom }) {
+                            val prefs = preferencesDataStore.preferencesFlow.first()
+                            signalingRepository.sendSignal(
+                                SignalingEnvelope(type = "busy", from = prefs.virtualNumber, to = envelope.from)
+                            )
+                            return@collect
+                        }
+                        pendingRemoteOfferSdp = envelope.sdp
+                        pendingRemoteOfferVideo = envelope.video
+                        _callState.value = VoipCallState(
+                            phase = VoipCallPhase.RINGING_INCOMING,
+                            peerNumber = normalizedFrom,
+                            peerName = IndianVirtualNumberGenerator.formatDisplay(normalizedFrom),
+                            isOutgoing = false,
+                            isVideoCall = envelope.video,
+                            isCameraEnabled = envelope.video,
+                            statusNote = if (envelope.video) "Incoming Video Call" else "Incoming VoIP Call"
+                        )
+                    }
+                    "answer" -> {
+                        envelope.sdp?.let { webRtcEngine.handleRemoteAnswer(it) }
+                    }
+                    "ice_candidate" -> {
+                        envelope.candidate?.let {
+                            webRtcEngine.addIceCandidate(it, envelope.sdpMid, envelope.sdpMLineIndex ?: 0)
+                        }
+                    }
+                    "hangup", "busy" -> {
+                        pendingRemoteOfferSdp = null
+                        pendingRemoteOfferVideo = false
+                        webRtcEngine.closeSession()
+                        _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
+                    }
+                    "chat_message" -> {
+                        val body = envelope.body.orEmpty()
+                        val mediaBase64 = envelope.mediaBase64
+                        if (body.isNotBlank() || !mediaBase64.isNullOrBlank()) {
+                            val normalizedFrom = IndianVirtualNumberGenerator.normalizeToE164(envelope.from)
+                            val msgId = envelope.id.ifBlank { UUID.randomUUID().toString() }
+                            val savedMediaUri = mediaBase64?.takeIf { it.isNotBlank() }?.let {
+                                saveIncomingMedia(it, envelope.mediaMimeType)
+                            }
+                            localDataRepository.saveWebRtcMessage(
+                                WebRtcMessageEntity(
+                                    id = msgId,
+                                    peerNumber = normalizedFrom,
+                                    body = body,
+                                    isOutgoing = false,
+                                    status = WebRtcMessageStatus.DELIVERED.name,
+                                    isRead = false,
+                                    timestampMillis = envelope.timestamp,
+                                    mediaUri = savedMediaUri,
+                                    mediaMimeType = if (savedMediaUri != null) envelope.mediaMimeType ?: "image/jpeg" else null
+                                )
+                            )
+                            val prefs = preferencesDataStore.preferencesFlow.first()
+                            signalingRepository.sendSignal(
+                                SignalingEnvelope(
+                                    type = "delivery_ack",
+                                    id = msgId,
+                                    from = prefs.virtualNumber,
+                                    to = envelope.from,
+                                    status = WebRtcMessageStatus.DELIVERED.name
+                                )
+                            )
+                        }
+                    }
+                    "delivery_ack" -> {
+                        if (envelope.id.isNotBlank()) {
+                            localDataRepository.updateWebRtcMessageStatus(
+                                envelope.id,
+                                WebRtcMessageStatus.DELIVERED
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun observeWebRtcEngineEvents() {
+        scope.launch {
+            webRtcEngine.events.collect { event ->
+                val prefs = preferencesDataStore.preferencesFlow.first()
+                val currentPeer = _callState.value.peerNumber
+                when (event) {
+                    is WebRtcEngineEvent.LocalSdpReady -> {
+                        signalingRepository.sendSignal(
+                            SignalingEnvelope(
+                                type = event.type,
+                                from = prefs.virtualNumber,
+                                to = currentPeer,
+                                sdp = event.sdp,
+                                video = event.video
+                            )
+                        )
+                    }
+                    is WebRtcEngineEvent.IceCandidateReady -> {
+                        signalingRepository.sendSignal(
+                            SignalingEnvelope(
+                                type = "ice_candidate",
+                                from = prefs.virtualNumber,
+                                to = currentPeer,
+                                candidate = event.candidate,
+                                sdpMid = event.sdpMid,
+                                sdpMLineIndex = event.sdpMLineIndex
+                            )
+                        )
+                    }
+                    WebRtcEngineEvent.Connected -> {
+                        _callState.update {
+                            it.copy(
+                                phase = VoipCallPhase.ACTIVE,
+                                startedAtMillis = if (it.startedAtMillis == 0L) System.currentTimeMillis() else it.startedAtMillis,
+                                statusNote = "Connected"
+                            )
+                        }
+                    }
+                    WebRtcEngineEvent.Disconnected -> {
+                        if (_callState.value.phase != VoipCallPhase.IDLE) {
+                            endOrDeclineCall()
+                        }
+                    }
+                    is WebRtcEngineEvent.DataMessageReceived -> {
+                        if (currentPeer.isNotBlank()) {
+                            localDataRepository.saveWebRtcMessage(
+                                WebRtcMessageEntity(
+                                    id = UUID.randomUUID().toString(),
+                                    peerNumber = currentPeer,
+                                    body = event.text,
+                                    isOutgoing = false,
+                                    status = WebRtcMessageStatus.DELIVERED.name,
+                                    isRead = false,
+                                    timestampMillis = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

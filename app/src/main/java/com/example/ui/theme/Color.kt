@@ -1,0 +1,71 @@
+package com.example.ui.theme
+
+import androidx.compose.ui.graphics.Color
+
+val EmeraldPrimaryLight = Color(0xFF006B5E)
+val EmeraldOnPrimaryLight = Color(0xFFFFFFFF)
+val EmeraldPrimaryContainerLight = Color(0xFF9EF2E4)
+val EmeraldOnPrimaryContainerLight = Color(0xFF00201B)
+
+val SteelSecondaryLight = Color(0xFF2B5EA7)
+val SteelOnSecondaryLight = Color(0xFFFFFFFF)
+val SteelSecondaryContainerLight = Color(0xFFD3E3FD)
+val SteelOnSecondaryContainerLight = Color(0xFF041E49)
+
+val TertiaryLight = Color(0xFF3E6373)
+val OnTertiaryLight = Color(0xFFFFFFFF)
+val TertiaryContainerLight = Color(0xFFC2E8FA)
+val OnTertiaryContainerLight = Color(0xFF001F2A)
+
+val ErrorLight = Color(0xFFBA1A1A)
+val OnErrorLight = Color(0xFFFFFFFF)
+val ErrorContainerLight = Color(0xFFFFDAD6)
+val OnErrorContainerLight = Color(0xFF410002)
+
+val BackgroundLight = Color(0xFFF6FAF8)
+val OnBackgroundLight = Color(0xFF171D1B)
+val SurfaceLight = Color(0xFFF6FAF8)
+val OnSurfaceLight = Color(0xFF171D1B)
+val SurfaceVariantLight = Color(0xFFDAE5E1)
+val OnSurfaceVariantLight = Color(0xFF3F4946)
+val OutlineLight = Color(0xFF6F7976)
+val OutlineVariantLight = Color(0xFFBEC9C5)
+val SurfaceContainerLowestLight = Color(0xFFFFFFFF)
+val SurfaceContainerLowLight = Color(0xFFF0F5F2)
+val SurfaceContainerLight = Color(0xFFEBF0ED)
+val SurfaceContainerHighLight = Color(0xFFE5EAE7)
+val SurfaceContainerHighestLight = Color(0xFFDFE4E1)
+
+val EmeraldPrimaryDark = Color(0xFF53DBC9)
+val EmeraldOnPrimaryDark = Color(0xFF003730)
+val EmeraldPrimaryContainerDark = Color(0xFF005046)
+val EmeraldOnPrimaryContainerDark = Color(0xFF9EF2E4)
+
+val SteelSecondaryDark = Color(0xFFA8C7FA)
+val SteelOnSecondaryDark = Color(0xFF062E6F)
+val SteelSecondaryContainerDark = Color(0xFF0842A0)
+val SteelOnSecondaryContainerDark = Color(0xFFD3E3FD)
+
+val TertiaryDark = Color(0xFFA6CCDE)
+val OnTertiaryDark = Color(0xFF093543)
+val TertiaryContainerDark = Color(0xFF264B5A)
+val OnTertiaryContainerDark = Color(0xFFC2E8FA)
+
+val ErrorDark = Color(0xFFFFB4AB)
+val OnErrorDark = Color(0xFF690005)
+val ErrorContainerDark = Color(0xFF93000A)
+val OnErrorContainerDark = Color(0xFFFFDAD6)
+
+val BackgroundDark = Color(0xFF0F1514)
+val OnBackgroundDark = Color(0xFFDEE4E1)
+val SurfaceDark = Color(0xFF0F1514)
+val OnSurfaceDark = Color(0xFFDEE4E1)
+val SurfaceVariantDark = Color(0xFF3F4946)
+val OnSurfaceVariantDark = Color(0xFFBEC9C5)
+val OutlineDark = Color(0xFF89938F)
+val OutlineVariantDark = Color(0xFF3F4946)
+val SurfaceContainerLowestDark = Color(0xFF0A0F0E)
+val SurfaceContainerLowDark = Color(0xFF171F1D)
+val SurfaceContainerDark = Color(0xFF1B2321)
+val SurfaceContainerHighDark = Color(0xFF222B29)
+val SurfaceContainerHighestDark = Color(0xFF2C3633)

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="camera_captures"
+        path="camera_captures/" />
+    <cache-path
+        name="mms_outbox"
+        path="mms_outbox/" />
+    <files-path
+        name="media_messages"
+        path="media_messages/" />
+</paths>

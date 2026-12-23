@@ -1,0 +1,161 @@
+package com.ska.phone.core.webrtc
+
+import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+
+private val Context.phoneDataStore by preferencesDataStore(name = "phone_preferences")
+
+enum class PreferredCallMode {
+    SIM,
+    VOIP
+}
+
+enum class ThemeMode {
+    SYSTEM,
+    LIGHT,
+    DARK
+}
+
+data class AppPreferencesState(
+    val virtualNumber: String = "",
+    val deviceId: String = "",
+    val defaultCallMode: PreferredCallMode = PreferredCallMode.SIM,
+    val defaultCallSimId: Int = -1,
+    val defaultSmsSimId: Int = -1,
+    val signalingRestUrl: String = "http://10.0.2.2:8000/",
+    val signalingWsUrl: String = "ws://10.0.2.2:8000/ws/",
+    val useDynamicColor: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val voicemailNumber: String = "",
+    val voicemailNotificationsEnabled: Boolean = true,
+    val visualVoicemailEnabled: Boolean = false,
+    val dialpadTonesEnabled: Boolean = true,
+    val callVibrationEnabled: Boolean = true
+)
+
+@Singleton
+class AppPreferencesDataStore @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
+    private object Keys {
+        val VIRTUAL_NUMBER = stringPreferencesKey("virtual_number")
+        val DEVICE_ID = stringPreferencesKey("device_id")
+        val DEFAULT_CALL_MODE = stringPreferencesKey("default_call_mode")
+        val DEFAULT_CALL_SIM_ID = intPreferencesKey("default_call_sim_id")
+        val DEFAULT_SMS_SIM_ID = intPreferencesKey("default_sms_sim_id")
+        val SIGNALING_REST_URL = stringPreferencesKey("signaling_rest_url")
+        val SIGNALING_WS_URL = stringPreferencesKey("signaling_ws_url")
+        val USE_DYNAMIC_COLOR = booleanPreferencesKey("use_dynamic_color")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val VOICEMAIL_NUMBER = stringPreferencesKey("voicemail_number")
+        val VOICEMAIL_NOTIFICATIONS = booleanPreferencesKey("voicemail_notifications")
+        val VISUAL_VOICEMAIL = booleanPreferencesKey("visual_voicemail")
+        val DIALPAD_TONES = booleanPreferencesKey("dialpad_tones")
+        val CALL_VIBRATION = booleanPreferencesKey("call_vibration")
+    }
+
+    val preferencesFlow: Flow<AppPreferencesState> = context.phoneDataStore.data.map { prefs ->
+        AppPreferencesState(
+            virtualNumber = prefs[Keys.VIRTUAL_NUMBER].orEmpty(),
+            deviceId = prefs[Keys.DEVICE_ID].orEmpty(),
+            defaultCallMode = runCatching {
+                PreferredCallMode.valueOf(prefs[Keys.DEFAULT_CALL_MODE] ?: PreferredCallMode.SIM.name)
+            }.getOrDefault(PreferredCallMode.SIM),
+            defaultCallSimId = prefs[Keys.DEFAULT_CALL_SIM_ID] ?: -1,
+            defaultSmsSimId = prefs[Keys.DEFAULT_SMS_SIM_ID] ?: -1,
+            signalingRestUrl = prefs[Keys.SIGNALING_REST_URL].orEmpty().ifBlank { "http://10.0.2.2:8000/" },
+            signalingWsUrl = prefs[Keys.SIGNALING_WS_URL].orEmpty().ifBlank { "ws://10.0.2.2:8000/ws/" },
+            useDynamicColor = prefs[Keys.USE_DYNAMIC_COLOR] ?: true,
+            themeMode = runCatching {
+                ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
+            }.getOrDefault(ThemeMode.SYSTEM),
+            voicemailNumber = prefs[Keys.VOICEMAIL_NUMBER].orEmpty(),
+            voicemailNotificationsEnabled = prefs[Keys.VOICEMAIL_NOTIFICATIONS] ?: true,
+            visualVoicemailEnabled = prefs[Keys.VISUAL_VOICEMAIL] ?: false,
+            dialpadTonesEnabled = prefs[Keys.DIALPAD_TONES] ?: true,
+            callVibrationEnabled = prefs[Keys.CALL_VIBRATION] ?: true
+        )
+    }
+
+    suspend fun ensureProvisioned(): AppPreferencesState {
+        val current = preferencesFlow.first()
+        if (current.virtualNumber.isNotBlank() && current.deviceId.isNotBlank()) {
+            return current
+        }
+        val newNumber = current.virtualNumber.ifBlank { IndianVirtualNumberGenerator.generateE164() }
+        val newDeviceId = current.deviceId.ifBlank { UUID.randomUUID().toString() }
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.VIRTUAL_NUMBER] = newNumber
+            prefs[Keys.DEVICE_ID] = newDeviceId
+        }
+        return current.copy(virtualNumber = newNumber, deviceId = newDeviceId)
+    }
+
+    suspend fun regenerateVirtualNumber(): String {
+        val next = IndianVirtualNumberGenerator.generateE164()
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.VIRTUAL_NUMBER] = next
+        }
+        return next
+    }
+
+    suspend fun setDefaultCallMode(mode: PreferredCallMode) {
+        context.phoneDataStore.edit { it[Keys.DEFAULT_CALL_MODE] = mode.name }
+    }
+
+    suspend fun setDefaultCallSimId(subscriptionId: Int) {
+        context.phoneDataStore.edit { it[Keys.DEFAULT_CALL_SIM_ID] = subscriptionId }
+    }
+
+    suspend fun setDefaultSmsSimId(subscriptionId: Int) {
+        context.phoneDataStore.edit { it[Keys.DEFAULT_SMS_SIM_ID] = subscriptionId }
+    }
+
+    suspend fun setSignalingUrls(restUrl: String, wsUrl: String) {
+        val normalizedRest = restUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
+        val normalizedWs = wsUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.SIGNALING_REST_URL] = normalizedRest
+            prefs[Keys.SIGNALING_WS_URL] = normalizedWs
+        }
+    }
+
+    suspend fun setUseDynamicColor(enabled: Boolean) {
+        context.phoneDataStore.edit { it[Keys.USE_DYNAMIC_COLOR] = enabled }
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.phoneDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setVoicemailNumber(number: String) {
+        context.phoneDataStore.edit { it[Keys.VOICEMAIL_NUMBER] = number.trim() }
+    }
+
+    suspend fun setVoicemailNotificationsEnabled(enabled: Boolean) {
+        context.phoneDataStore.edit { it[Keys.VOICEMAIL_NOTIFICATIONS] = enabled }
+    }
+
+    suspend fun setVisualVoicemailEnabled(enabled: Boolean) {
+        context.phoneDataStore.edit { it[Keys.VISUAL_VOICEMAIL] = enabled }
+    }
+
+    suspend fun setDialpadTonesEnabled(enabled: Boolean) {
+        context.phoneDataStore.edit { it[Keys.DIALPAD_TONES] = enabled }
+    }
+
+    suspend fun setCallVibrationEnabled(enabled: Boolean) {
+        context.phoneDataStore.edit { it[Keys.CALL_VIBRATION] = enabled }
+    }
+}

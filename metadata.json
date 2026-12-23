@@ -1,0 +1,6 @@
+{
+  "name": "Phone",
+  "description": "Unified dual-SIM dialer, Google-style contacts with Save-to destination picker, integrated SMS/MMS, and Indian virtual-number WebRTC VoIP calling and chat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,44 @@
+package com.example
+
+import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.os.Build
+import com.ska.phone.core.webrtc.WebRtcCoordinator
+import dagger.hilt.android.HiltAndroidApp
+import javax.inject.Inject
+
+@HiltAndroidApp
+class PhoneApplication : Application() {
+    @Inject
+    lateinit var webRtcCoordinator: WebRtcCoordinator
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannels()
+        webRtcCoordinator.initialize()
+    }
+
+    private fun createNotificationChannels() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val channels = listOf(
+            NotificationChannel(
+                "phone_active_call",
+                getString(R.string.channel_active_call),
+                NotificationManager.IMPORTANCE_HIGH
+            ),
+            NotificationChannel(
+                "phone_incoming_calls",
+                getString(R.string.channel_incoming_calls),
+                NotificationManager.IMPORTANCE_HIGH
+            ),
+            NotificationChannel(
+                "phone_messages",
+                getString(R.string.channel_messages),
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+        )
+        channels.forEach { manager.createNotificationChannel(it) }
+    }
+}

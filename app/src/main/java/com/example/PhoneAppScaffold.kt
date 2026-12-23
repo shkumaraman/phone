@@ -1,0 +1,682 @@
+package com.example
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Message
+import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.outlined.Dialpad
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Message
+import androidx.compose.material.icons.outlined.People
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.ska.phone.core.telecom.CallChannel
+import com.ska.phone.core.telecom.CallPhase
+import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.normalizePhoneNumber
+import com.ska.phone.feature.dialer.ClearCallHistoryDialog
+import com.ska.phone.feature.dialer.ContactDetailScreen
+import com.ska.phone.feature.dialer.ContactsScreen
+import com.ska.phone.feature.dialer.CreateEditContactScreen
+import com.ska.phone.feature.dialer.DialerViewModel
+import com.ska.phone.feature.dialer.HelpFeedbackSheet
+import com.ska.phone.feature.dialer.KeypadScreen
+import com.ska.phone.feature.dialer.RecentsScreen
+import com.ska.phone.feature.dialer.SimCallFallbackSheet
+import com.ska.phone.feature.messages.MessageThreadScreen
+import com.ska.phone.feature.messages.MessagesInboxScreen
+import com.ska.phone.feature.messages.MessagesViewModel
+import com.ska.phone.feature.settings.AdvancedSignalingScreen
+import com.ska.phone.feature.settings.BlockedNumbersScreen
+import com.ska.phone.feature.settings.CallingAccountsScreen
+import com.ska.phone.feature.settings.PermissionsManagerScreen
+import com.ska.phone.feature.settings.SettingsScreen
+import com.ska.phone.feature.settings.SettingsViewModel
+import com.ska.phone.feature.settings.SoundVibrationScreen
+import com.ska.phone.feature.settings.VoicemailSettingsScreen
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+
+@Serializable data object RouteKeypad
+@Serializable data object RouteRecents
+@Serializable data object RouteContacts
+@Serializable data object RouteMessages
+@Serializable data object RouteContactDetail
+@Serializable data object RouteCreateEditContact
+@Serializable data object RouteMessageThread
+@Serializable data object RouteSettings
+@Serializable data object RouteCallingAccounts
+@Serializable data object RouteSoundVibration
+@Serializable data object RouteVoicemail
+@Serializable data object RouteBlockedNumbers
+@Serializable data object RoutePermissionsManager
+@Serializable data object RouteAdvancedSignaling
+
+private data class TopLevelDestination(
+    val route: Any,
+    val qualifiedName: String,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+private val TopDestinations = listOf(
+    TopLevelDestination(RouteKeypad, RouteKeypad::class.qualifiedName.orEmpty(), "Keypad", Icons.Filled.Dialpad, Icons.Outlined.Dialpad, "nav_keypad"),
+    TopLevelDestination(RouteRecents, RouteRecents::class.qualifiedName.orEmpty(), "Recents", Icons.Filled.History, Icons.Outlined.History, "nav_recents"),
+    TopLevelDestination(RouteContacts, RouteContacts::class.qualifiedName.orEmpty(), "Contacts", Icons.Filled.People, Icons.Outlined.People, "nav_contacts"),
+    TopLevelDestination(RouteMessages, RouteMessages::class.qualifiedName.orEmpty(), "Messages", Icons.Filled.Message, Icons.Outlined.Message, "nav_messages")
+)
+
+@Composable
+fun PhoneAppScaffold(
+    callViewModel: CallOrchestratorViewModel,
+    initialDialNumber: String? = null,
+    initialSmsAddress: String? = null
+) {
+    val context = LocalContext.current
+    val navController = rememberNavController()
+    val dialerViewModel: DialerViewModel = hiltViewModel()
+    val messagesViewModel: MessagesViewModel = hiltViewModel()
+    val settingsViewModel: SettingsViewModel = hiltViewModel()
+
+    val dialerState by dialerViewModel.uiState.collectAsStateWithLifecycle()
+    val messagesState by messagesViewModel.uiState.collectAsStateWithLifecycle()
+    val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
+    val activeCall by callViewModel.activeCall.collectAsStateWithLifecycle()
+    val localVideoTrack by callViewModel.localVideoTrack.collectAsStateWithLifecycle()
+    val remoteVideoTrack by callViewModel.remoteVideoTrack.collectAsStateWithLifecycle()
+    val pendingFallback by callViewModel.pendingFallback.collectAsStateWithLifecycle()
+    val callFeedback by callViewModel.messageFeedback.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+    var selectedContact by remember { mutableStateOf<DeviceContact?>(null) }
+    var editingContact by remember { mutableStateOf<DeviceContact?>(null) }
+    var prefillContactNumber by remember { mutableStateOf("") }
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
+    var showHelpFeedbackSheet by remember { mutableStateOf(false) }
+    var pendingVideoCallNumber by remember { mutableStateOf<String?>(null) }
+    var pendingVideoToggleInCall by remember { mutableStateOf(false) }
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val permissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasCameraPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        dialerViewModel.refreshAll()
+        messagesViewModel.refreshInbox()
+        settingsViewModel.refreshSystemState()
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+        settingsViewModel.refreshSystemState()
+        dialerViewModel.refreshAll()
+        if (granted) {
+            val number = pendingVideoCallNumber
+            pendingVideoCallNumber = null
+            if (number != null) {
+                callViewModel.placeVoipCall(number, dialerState.selectedSimId, withVideo = true)
+            } else if (pendingVideoToggleInCall) {
+                pendingVideoToggleInCall = false
+                callViewModel.toggleCamera()
+            }
+        } else {
+            pendingVideoCallNumber = null
+            pendingVideoToggleInCall = false
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Camera permission is needed for video calling")
+            }
+        }
+    }
+
+    val startVideoCall: (String) -> Unit = { number ->
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        hasCameraPermission = granted
+        if (granted) {
+            callViewModel.placeVoipCall(number, dialerState.selectedSimId, withVideo = true)
+        } else {
+            pendingVideoCallNumber = number
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    val toastMessage: (String) -> Unit = { msg ->
+        coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+    }
+
+    LaunchedEffect(initialDialNumber) {
+        if (!initialDialNumber.isNullOrBlank()) {
+            dialerViewModel.setDialNumber(initialDialNumber)
+            navController.navigate(RouteKeypad) { launchSingleTop = true }
+        }
+    }
+
+    LaunchedEffect(initialSmsAddress) {
+        if (!initialSmsAddress.isNullOrBlank()) {
+            messagesViewModel.openThread(initialSmsAddress, CallChannel.SIM)
+            navController.navigate(RouteMessageThread) { launchSingleTop = true }
+        }
+    }
+
+    LaunchedEffect(dialerState.statusMessage) {
+        dialerState.statusMessage?.let {
+            snackbarHostState.showSnackbar(it)
+            dialerViewModel.clearStatusMessage()
+        }
+    }
+    LaunchedEffect(messagesState.statusMessage) {
+        messagesState.statusMessage?.let {
+            snackbarHostState.showSnackbar(it)
+            messagesViewModel.clearStatusMessage()
+        }
+    }
+    LaunchedEffect(settingsState.statusMessage) {
+        settingsState.statusMessage?.let {
+            snackbarHostState.showSnackbar(it)
+            settingsViewModel.clearStatusMessage()
+        }
+    }
+    LaunchedEffect(callFeedback) {
+        callFeedback?.let {
+            snackbarHostState.showSnackbar(it)
+            callViewModel.clearFeedback()
+        }
+    }
+
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route.orEmpty()
+    val isTopLevel = TopDestinations.any { currentRoute.contains(it.qualifiedName) } || currentRoute.isEmpty()
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 600.dp
+
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                if (isTopLevel && !useRail) {
+                    NavigationBar {
+                        TopDestinations.forEach { dest ->
+                            val selected = currentRoute.contains(dest.qualifiedName)
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = {
+                                    navController.navigate(dest.route) {
+                                        popUpTo(RouteKeypad) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                        contentDescription = dest.label
+                                    )
+                                },
+                                label = { Text(dest.label) },
+                                modifier = Modifier.testTag(dest.testTag)
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (isTopLevel && useRail) {
+                    NavigationRail {
+                        TopDestinations.forEach { dest ->
+                            val selected = currentRoute.contains(dest.qualifiedName)
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = {
+                                    navController.navigate(dest.route) {
+                                        popUpTo(RouteKeypad) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                        contentDescription = dest.label
+                                    )
+                                },
+                                label = { Text(dest.label) },
+                                modifier = Modifier.testTag("rail_${dest.testTag}")
+                            )
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    NavHost(
+                        navController = navController,
+                        startDestination = RouteKeypad
+                    ) {
+                        composable<RouteKeypad> {
+                            KeypadScreen(
+                                state = dialerState,
+                                onSearchChange = dialerViewModel::updateContactSearch,
+                                onDigit = dialerViewModel::appendDigit,
+                                onBackspace = dialerViewModel::backspace,
+                                onClear = dialerViewModel::clearDialNumber,
+                                onSelectSim = dialerViewModel::selectSim,
+                                onSimCall = { number, simId -> callViewModel.placeSimCall(number, simId) },
+                                onVoipCall = { number -> callViewModel.placeVoipCall(number, dialerState.selectedSimId) },
+                                onVideoCall = startVideoCall,
+                                onAddContact = { number ->
+                                    editingContact = null
+                                    prefillContactNumber = number
+                                    navController.navigate(RouteCreateEditContact)
+                                },
+                                onOpenSettings = {
+                                    settingsViewModel.refreshSystemState()
+                                    navController.navigate(RouteSettings)
+                                },
+                                onClearCallHistory = { showClearHistoryDialog = true },
+                                onOpenHelpFeedback = {
+                                    dialerViewModel.refreshAll()
+                                    showHelpFeedbackSheet = true
+                                },
+                                onMessageToast = toastMessage
+                            )
+                        }
+
+                        composable<RouteRecents> {
+                            RecentsScreen(
+                                state = dialerState,
+                                emptyIllustrationRes = R.drawable.ic_empty_calls,
+                                onSearchChange = dialerViewModel::updateContactSearch,
+                                onSelectFilter = dialerViewModel::selectRecentsFilter,
+                                onSimCall = { number, simId -> callViewModel.placeSimCall(number, simId) },
+                                onVoipCall = { number -> callViewModel.placeVoipCall(number, dialerState.selectedSimId) },
+                                onVideoCall = startVideoCall,
+                                onMessage = { number ->
+                                    messagesViewModel.openThread(number)
+                                    navController.navigate(RouteMessageThread)
+                                },
+                                onAddContact = { number ->
+                                    editingContact = null
+                                    prefillContactNumber = number
+                                    navController.navigate(RouteCreateEditContact)
+                                },
+                                onSaveNote = dialerViewModel::saveCallNote,
+                                onToggleBlock = dialerViewModel::toggleBlock,
+                                onDeleteEntry = dialerViewModel::deleteCallEntry,
+                                onRequestPermissions = { permissionsLauncher.launch(dialerViewModel.requiredPermissions()) },
+                                onOpenSettings = {
+                                    settingsViewModel.refreshSystemState()
+                                    navController.navigate(RouteSettings)
+                                },
+                                onClearCallHistory = { showClearHistoryDialog = true },
+                                onOpenHelpFeedback = {
+                                    dialerViewModel.refreshAll()
+                                    showHelpFeedbackSheet = true
+                                },
+                                onMessageToast = toastMessage
+                            )
+                        }
+
+                        composable<RouteContacts> {
+                            ContactsScreen(
+                                state = dialerState,
+                                emptyIllustrationRes = R.drawable.ic_empty_contacts,
+                                onSearchChange = dialerViewModel::updateContactSearch,
+                                onContactClick = { contact ->
+                                    selectedContact = contact
+                                    navController.navigate(RouteContactDetail)
+                                },
+                                onAddContact = {
+                                    editingContact = null
+                                    prefillContactNumber = ""
+                                    navController.navigate(RouteCreateEditContact)
+                                },
+                                onRequestPermissions = { permissionsLauncher.launch(dialerViewModel.requiredPermissions()) },
+                                onOpenSettings = {
+                                    settingsViewModel.refreshSystemState()
+                                    navController.navigate(RouteSettings)
+                                },
+                                onClearCallHistory = { showClearHistoryDialog = true },
+                                onOpenHelpFeedback = {
+                                    dialerViewModel.refreshAll()
+                                    showHelpFeedbackSheet = true
+                                },
+                                onMessageToast = toastMessage
+                            )
+                        }
+
+                        composable<RouteContactDetail> {
+                            val current = selectedContact?.let { sel ->
+                                dialerState.contacts.firstOrNull { it.id == sel.id } ?: sel
+                            }
+                            if (current != null) {
+                                val primaryNum = current.numbers.firstOrNull()?.number.orEmpty()
+                                val isBlocked = dialerState.blockedNumbers.contains(normalizePhoneNumber(primaryNum))
+                                ContactDetailScreen(
+                                    contact = current,
+                                    isBlocked = isBlocked,
+                                    selectedSimId = dialerState.selectedSimId,
+                                    onBack = { navController.popBackStack() },
+                                    onEdit = {
+                                        editingContact = current
+                                        prefillContactNumber = ""
+                                        navController.navigate(RouteCreateEditContact)
+                                    },
+                                    onDelete = {
+                                        dialerViewModel.deleteContact(current) {
+                                            navController.popBackStack()
+                                        }
+                                    },
+                                    onToggleBlock = {
+                                        if (primaryNum.isNotBlank()) {
+                                            dialerViewModel.toggleBlock(primaryNum, current.displayName)
+                                        }
+                                    },
+                                    onSimCall = { number, simId -> callViewModel.placeSimCall(number, simId) },
+                                    onVoipCall = { number -> callViewModel.placeVoipCall(number, dialerState.selectedSimId) },
+                                    onVideoCall = startVideoCall,
+                                    onMessage = { number ->
+                                        messagesViewModel.openThread(number)
+                                        navController.navigate(RouteMessageThread)
+                                    }
+                                )
+                            } else {
+                                LaunchedEffect(Unit) { navController.popBackStack() }
+                            }
+                        }
+
+                        composable<RouteCreateEditContact> {
+                            CreateEditContactScreen(
+                                initialContact = editingContact,
+                                prefillNumber = prefillContactNumber,
+                                storageTargets = dialerState.storageTargets,
+                                hasWriteContacts = dialerState.hasWriteContacts,
+                                onRequestWritePermission = {
+                                    permissionsLauncher.launch(dialerViewModel.requiredPermissions())
+                                },
+                                onSave = { request ->
+                                    dialerViewModel.saveContact(request) { ok, _ ->
+                                        if (ok) {
+                                            navController.popBackStack()
+                                        }
+                                    }
+                                },
+                                onCancel = { navController.popBackStack() }
+                            )
+                        }
+
+                        composable<RouteMessages> {
+                            MessagesInboxScreen(
+                                state = messagesState,
+                                emptyIllustrationRes = R.drawable.ic_empty_messages,
+                                onSearchChange = messagesViewModel::updateSearch,
+                                onOpenThread = { address, channel ->
+                                    messagesViewModel.openThread(address, channel)
+                                    navController.navigate(RouteMessageThread)
+                                },
+                                onDeleteThread = messagesViewModel::deleteThread,
+                                onRequestPermissions = { permissionsLauncher.launch(dialerViewModel.requiredPermissions()) },
+                                onOpenSettings = {
+                                    settingsViewModel.refreshSystemState()
+                                    navController.navigate(RouteSettings)
+                                }
+                            )
+                        }
+
+                        composable<RouteMessageThread> {
+                            MessageThreadScreen(
+                                state = messagesState,
+                                onBack = {
+                                    messagesViewModel.closeThread()
+                                    navController.popBackStack()
+                                },
+                                onSelectChannel = messagesViewModel::selectComposerChannel,
+                                onSelectSim = messagesViewModel::selectSim,
+                                onAttachImage = messagesViewModel::attachImage,
+                                onRemoveAttachment = messagesViewModel::clearAttachment,
+                                onSend = messagesViewModel::sendMessage,
+                                onDeleteMessage = messagesViewModel::deleteMessage,
+                                onSimCall = { number, simId -> callViewModel.placeSimCall(number, simId) },
+                                onVoipCall = { number -> callViewModel.placeVoipCall(number, messagesState.selectedSimId) },
+                                onVideoCall = startVideoCall,
+                                onFallbackUseSim = messagesViewModel::confirmFallbackUseSim,
+                                onFallbackQueue = messagesViewModel::confirmFallbackQueueVoip,
+                                onFallbackDismiss = messagesViewModel::dismissFallback,
+                                onCreateMmsFallbackIntent = messagesViewModel::createMmsFallbackIntent,
+                                onSendMmsViaSmsip = messagesViewModel::sendMmsFallbackViaSmsip,
+                                onDismissMmsFallback = messagesViewModel::dismissMmsFallback,
+                                onCopyMessage = toastMessage
+                            )
+                        }
+
+                        composable<RouteSettings> {
+                            SettingsScreen(
+                                state = settingsState,
+                                onBack = { navController.popBackStack() },
+                                onRegenerateVirtualNumber = settingsViewModel::regenerateVirtualNumber,
+                                onSetDynamicColor = settingsViewModel::setDynamicColor,
+                                onSetThemeMode = settingsViewModel::setThemeMode,
+                                onOpenCallingAccounts = {
+                                    settingsViewModel.refreshSystemState()
+                                    navController.navigate(RouteCallingAccounts)
+                                },
+                                onOpenSoundVibration = {
+                                    navController.navigate(RouteSoundVibration)
+                                },
+                                onOpenVoicemail = {
+                                    navController.navigate(RouteVoicemail)
+                                },
+                                onOpenPermissionsManager = {
+                                    settingsViewModel.refreshSystemState()
+                                    navController.navigate(RoutePermissionsManager)
+                                },
+                                onOpenBlockedNumbers = {
+                                    navController.navigate(RouteBlockedNumbers)
+                                },
+                                onOpenHelpFeedback = {
+                                    dialerViewModel.refreshAll()
+                                    showHelpFeedbackSheet = true
+                                },
+                                onOpenAdvancedSignaling = {
+                                    navController.navigate(RouteAdvancedSignaling)
+                                },
+                                onCopyMessage = toastMessage
+                            )
+                        }
+
+                        composable<RouteCallingAccounts> {
+                            CallingAccountsScreen(
+                                state = settingsState,
+                                onRefreshSystem = {
+                                    settingsViewModel.refreshSystemState()
+                                    dialerViewModel.refreshAll()
+                                    messagesViewModel.refreshInbox()
+                                },
+                                onSelectDefaultCallMode = settingsViewModel::setDefaultCallMode,
+                                onSelectDefaultCallSim = settingsViewModel::setDefaultCallSim,
+                                onSelectDefaultSmsSim = settingsViewModel::setDefaultSmsSim,
+                                dialerRoleIntentFactory = settingsViewModel.roleAndPermissionManager::createRequestDefaultDialerIntent,
+                                smsRoleIntentFactory = settingsViewModel.roleAndPermissionManager::createRequestDefaultSmsIntent,
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
+
+                        composable<RouteSoundVibration> {
+                            SoundVibrationScreen(
+                                state = settingsState,
+                                onSetDialpadTones = settingsViewModel::setDialpadTonesEnabled,
+                                onSetCallVibration = settingsViewModel::setCallVibrationEnabled,
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
+
+                        composable<RouteVoicemail> {
+                            VoicemailSettingsScreen(
+                                state = settingsState,
+                                onSaveVoicemailNumber = settingsViewModel::setVoicemailNumber,
+                                onSetVoicemailNotifications = settingsViewModel::setVoicemailNotificationsEnabled,
+                                onSetVisualVoicemail = settingsViewModel::setVisualVoicemailEnabled,
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
+
+                        composable<RouteBlockedNumbers> {
+                            BlockedNumbersScreen(
+                                state = settingsState,
+                                onBlockNumber = settingsViewModel::blockNumber,
+                                onUnblockNumber = settingsViewModel::unblockNumber,
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
+
+                        composable<RoutePermissionsManager> {
+                            PermissionsManagerScreen(
+                                state = settingsState,
+                                allPermissionsArray = {
+                                    settingsViewModel.roleAndPermissionManager.requiredRuntimePermissions().toTypedArray()
+                                },
+                                onRefreshSystem = {
+                                    hasCameraPermission = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.CAMERA
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    settingsViewModel.refreshSystemState()
+                                    dialerViewModel.refreshAll()
+                                    messagesViewModel.refreshInbox()
+                                },
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
+
+                        composable<RouteAdvancedSignaling> {
+                            AdvancedSignalingScreen(
+                                state = settingsState,
+                                onSaveSignalingUrls = settingsViewModel::saveAndReconnectSignaling,
+                                onTestHealth = settingsViewModel::testHealth,
+                                onReconnectSignaling = settingsViewModel::reconnectSignaling,
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showClearHistoryDialog) {
+        ClearCallHistoryDialog(
+            onConfirm = {
+                showClearHistoryDialog = false
+                dialerViewModel.clearAllCallHistory()
+            },
+            onDismiss = { showClearHistoryDialog = false }
+        )
+    }
+
+    if (showHelpFeedbackSheet) {
+        HelpFeedbackSheet(
+            state = dialerState,
+            onCopyMessage = toastMessage,
+            onDismiss = { showHelpFeedbackSheet = false }
+        )
+    }
+
+    pendingFallback?.let { fallback ->
+        SimCallFallbackSheet(
+            targetNumber = fallback.number,
+            simLabel = fallback.simLabel,
+            onUseSim = callViewModel::confirmFallbackToSim,
+            onDismiss = callViewModel::dismissFallback
+        )
+    }
+
+    AnimatedVisibility(
+        visible = activeCall.phase != CallPhase.IDLE && activeCall.phase != CallPhase.ENDED,
+        enter = fadeIn(),
+        exit = fadeOut()
+    ) {
+        ActiveCallOverlay(
+            callState = activeCall,
+            localVideoTrack = localVideoTrack,
+            remoteVideoTrack = remoteVideoTrack,
+            eglBaseContext = callViewModel.getEglBaseContext(),
+            hasCameraPermission = hasCameraPermission,
+            onRequestCameraPermission = {
+                pendingVideoToggleInCall = true
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            },
+            onAnswer = callViewModel::answer,
+            onDeclineOrEnd = callViewModel::declineOrEnd,
+            onToggleMute = callViewModel::toggleMute,
+            onToggleSpeaker = callViewModel::toggleSpeaker,
+            onToggleHold = callViewModel::toggleHold,
+            onToggleCamera = callViewModel::toggleCamera,
+            onSwitchCamera = callViewModel::switchCamera,
+            onSwap = callViewModel::swapCalls,
+            onDtmfDigit = callViewModel::sendDtmf
+        )
+    }
+}
