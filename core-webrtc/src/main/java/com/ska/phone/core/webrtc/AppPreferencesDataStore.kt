@@ -41,7 +41,8 @@ data class AppPreferencesState(
     val voicemailNotificationsEnabled: Boolean = true,
     val visualVoicemailEnabled: Boolean = false,
     val dialpadTonesEnabled: Boolean = true,
-    val callVibrationEnabled: Boolean = true
+    val callVibrationEnabled: Boolean = true,
+    val fcmToken: String = ""
 )
 
 @Singleton
@@ -63,6 +64,7 @@ class AppPreferencesDataStore @Inject constructor(
         val VISUAL_VOICEMAIL = booleanPreferencesKey("visual_voicemail")
         val DIALPAD_TONES = booleanPreferencesKey("dialpad_tones")
         val CALL_VIBRATION = booleanPreferencesKey("call_vibration")
+        val FCM_TOKEN = stringPreferencesKey("fcm_token")
     }
 
     val preferencesFlow: Flow<AppPreferencesState> = context.phoneDataStore.data.map { prefs ->
@@ -84,7 +86,8 @@ class AppPreferencesDataStore @Inject constructor(
             voicemailNotificationsEnabled = prefs[Keys.VOICEMAIL_NOTIFICATIONS] ?: true,
             visualVoicemailEnabled = prefs[Keys.VISUAL_VOICEMAIL] ?: false,
             dialpadTonesEnabled = prefs[Keys.DIALPAD_TONES] ?: true,
-            callVibrationEnabled = prefs[Keys.CALL_VIBRATION] ?: true
+            callVibrationEnabled = prefs[Keys.CALL_VIBRATION] ?: true,
+            fcmToken = prefs[Keys.FCM_TOKEN].orEmpty()
         )
     }
 
@@ -157,5 +160,9 @@ class AppPreferencesDataStore @Inject constructor(
 
     suspend fun setCallVibrationEnabled(enabled: Boolean) {
         context.phoneDataStore.edit { it[Keys.CALL_VIBRATION] = enabled }
+    }
+
+    suspend fun setFcmToken(token: String) {
+        context.phoneDataStore.edit { it[Keys.FCM_TOKEN] = token.trim() }
     }
 }

@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Call
@@ -279,7 +280,7 @@ fun MessageThreadScreen(
                             selected = state.composerChannel == CallChannel.VOIP,
                             onClick = { onSelectChannel(CallChannel.VOIP) },
                             label = { Text("SMSIP") },
-                            leadingIcon = { Icon(Icons.Filled.WifiCalling3, null, Modifier.size(16.dp)) },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Chat, null, Modifier.size(16.dp)) },
                             modifier = Modifier.testTag("composer_mode_voip")
                         )
                     }

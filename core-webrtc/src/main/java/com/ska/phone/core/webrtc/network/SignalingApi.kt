@@ -21,4 +21,7 @@ interface SignalingApi {
 
     @POST("api/v1/messages/send")
     suspend fun sendMessage(@Body request: SendMessageRestRequest): Map<String, String>
+
+    @GET("api/v1/ice-servers")
+    suspend fun getIceServers(): IceServersResponse
 }

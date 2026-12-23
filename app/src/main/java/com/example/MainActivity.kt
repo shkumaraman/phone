@@ -7,6 +7,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.PhoneTheme
@@ -15,12 +17,14 @@ import dagger.hilt.android.AndroidEntryPoint
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+    private var dialNumberState by mutableStateOf<String?>(null)
+    private var smsAddressState by mutableStateOf<String?>(null)
+    private var smsVoipState by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-
-        val initialDial = extractDialNumber(intent)
-        val initialSms = extractSmsAddress(intent)
+        consumeIntent(intent)
 
         setContent {
             val callViewModel: CallOrchestratorViewModel = hiltViewModel()
@@ -37,10 +41,31 @@ class MainActivity : ComponentActivity() {
             ) {
                 PhoneAppScaffold(
                     callViewModel = callViewModel,
-                    initialDialNumber = initialDial,
-                    initialSmsAddress = initialSms
+                    initialDialNumber = dialNumberState,
+                    initialSmsAddress = smsAddressState,
+                    initialSmsPreferVoip = smsVoipState
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeIntent(intent)
+    }
+
+    private fun consumeIntent(intent: Intent?) {
+        if (intent == null) return
+        val dial = extractDialNumber(intent)
+        if (!dial.isNullOrBlank()) {
+            dialNumberState = dial
+        }
+        val extraSms = intent.getStringExtra(PhoneFirebaseMessagingService.EXTRA_SMS_ADDRESS)
+        val sms = extraSms?.takeIf { it.isNotBlank() } ?: extractSmsAddress(intent)
+        if (!sms.isNullOrBlank()) {
+            smsAddressState = sms
+            smsVoipState = intent.getBooleanExtra(PhoneFirebaseMessagingService.EXTRA_SMS_CHANNEL_VOIP, false)
         }
     }
 

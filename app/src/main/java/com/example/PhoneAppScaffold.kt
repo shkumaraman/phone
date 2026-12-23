@@ -114,7 +114,8 @@ private val TopDestinations = listOf(
 fun PhoneAppScaffold(
     callViewModel: CallOrchestratorViewModel,
     initialDialNumber: String? = null,
-    initialSmsAddress: String? = null
+    initialSmsAddress: String? = null,
+    initialSmsPreferVoip: Boolean = false
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -183,16 +184,29 @@ fun PhoneAppScaffold(
     }
 
     val startVideoCall: (String) -> Unit = { number ->
-        val granted = ContextCompat.checkSelfPermission(
+        val hasCamera = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
-        hasCameraPermission = granted
-        if (granted) {
-            callViewModel.placeVoipCall(number, dialerState.selectedSimId, withVideo = true)
-        } else {
-            pendingVideoCallNumber = number
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        hasCameraPermission = hasCamera
+        when {
+            !hasMic -> {
+                permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("Allow microphone and camera permissions for video calling")
+                }
+            }
+            hasCamera -> {
+                callViewModel.placeVoipCall(number, dialerState.selectedSimId, withVideo = true)
+            }
+            else -> {
+                pendingVideoCallNumber = number
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
         }
     }
 
@@ -207,9 +221,10 @@ fun PhoneAppScaffold(
         }
     }
 
-    LaunchedEffect(initialSmsAddress) {
+    LaunchedEffect(initialSmsAddress, initialSmsPreferVoip) {
         if (!initialSmsAddress.isNullOrBlank()) {
-            messagesViewModel.openThread(initialSmsAddress, CallChannel.SIM)
+            val channel = if (initialSmsPreferVoip) CallChannel.VOIP else CallChannel.SIM
+            messagesViewModel.openThread(initialSmsAddress, channel)
             navController.navigate(RouteMessageThread) { launchSingleTop = true }
         }
     }

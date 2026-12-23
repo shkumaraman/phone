@@ -11,13 +11,17 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.webrtc.EglBase
+import org.webrtc.PeerConnection
 import org.webrtc.VideoTrack
 import java.io.File
 import java.io.FileOutputStream
@@ -56,17 +60,22 @@ class WebRtcCoordinator @Inject constructor(
     private val preferencesDataStore: AppPreferencesDataStore,
     private val localDataRepository: LocalDataRepository,
     private val signalingRepository: SignalingRepository,
-    private val webRtcEngine: WebRtcCallEngine
+    private val webRtcEngine: WebRtcCallEngine,
+    private val networkMonitor: NetworkMonitor
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _callState = MutableStateFlow(VoipCallState())
     val callState: StateFlow<VoipCallState> = _callState.asStateFlow()
 
+    private val _errorEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val errorEvents: SharedFlow<String> = _errorEvents.asSharedFlow()
+
     val localVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.localVideoTrack
     val remoteVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.remoteVideoTrack
     val connectionStatus: StateFlow<SignalingConnectionStatus> = signalingRepository.connectionStatus
     val lastError: StateFlow<String?> = signalingRepository.lastError
+    val isInternetOnline: StateFlow<Boolean> = networkMonitor.isOnline
 
     private var pendingRemoteOfferSdp: String? = null
     private var pendingRemoteOfferVideo: Boolean = false
@@ -77,10 +86,12 @@ class WebRtcCoordinator @Inject constructor(
     fun initialize() {
         if (initialized) return
         initialized = true
+        networkMonitor.startMonitoring()
         scope.launch {
             val prefs = preferencesDataStore.ensureProvisioned()
             observeSignalingEvents()
             observeWebRtcEngineEvents()
+            observeNetworkChanges()
             connectAndSync(prefs)
         }
     }
@@ -92,14 +103,102 @@ class WebRtcCoordinator @Inject constructor(
         }
     }
 
+    fun updateFcmToken(token: String) {
+        val cleaned = token.trim()
+        if (cleaned.isEmpty()) return
+        scope.launch {
+            preferencesDataStore.setFcmToken(cleaned)
+            val prefs = preferencesDataStore.ensureProvisioned()
+            if (networkMonitor.checkCurrentlyOnline()) {
+                signalingRepository.registerNumber(
+                    restBaseUrl = prefs.signalingRestUrl,
+                    virtualNumber = prefs.virtualNumber,
+                    deviceId = prefs.deviceId,
+                    fcmToken = cleaned
+                )
+            }
+        }
+    }
+
+    suspend fun handleFcmChatMessage(
+        id: String,
+        fromNumber: String,
+        body: String,
+        timestampMillis: Long,
+        mediaBase64: String? = null,
+        mediaMimeType: String? = null
+    ) {
+        if (body.isBlank() && mediaBase64.isNullOrBlank()) return
+        val normalizedFrom = IndianVirtualNumberGenerator.normalizeToE164(fromNumber)
+        val savedMediaUri = mediaBase64?.takeIf { it.isNotBlank() }?.let {
+            saveIncomingMedia(it, mediaMimeType)
+        }
+        localDataRepository.saveWebRtcMessage(
+            WebRtcMessageEntity(
+                id = id.ifBlank { UUID.randomUUID().toString() },
+                peerNumber = normalizedFrom,
+                body = body,
+                isOutgoing = false,
+                status = WebRtcMessageStatus.DELIVERED.name,
+                isRead = false,
+                timestampMillis = if (timestampMillis > 0L) timestampMillis else System.currentTimeMillis(),
+                mediaUri = savedMediaUri,
+                mediaMimeType = if (savedMediaUri != null) mediaMimeType ?: "image/jpeg" else null
+            )
+        )
+    }
+
+    fun isInternetAvailable(): Boolean = networkMonitor.checkCurrentlyOnline()
+
     suspend fun testHealth(restUrl: String): Result<String> {
         return signalingRepository.checkHealth(restUrl).map { "Online (${it.status})" }
     }
 
+    private fun observeNetworkChanges() {
+        scope.launch {
+            networkMonitor.networkChanged.collect { online ->
+                if (online && connectionStatus.value != SignalingConnectionStatus.CONNECTED) {
+                    val prefs = preferencesDataStore.ensureProvisioned()
+                    connectAndSync(prefs)
+                }
+            }
+        }
+    }
+
     private suspend fun connectAndSync(prefs: AppPreferencesState) {
+        if (!networkMonitor.checkCurrentlyOnline()) return
         signalingRepository.connectSocket(prefs.signalingWsUrl, prefs.virtualNumber)
-        signalingRepository.registerNumber(prefs.signalingRestUrl, prefs.virtualNumber, prefs.deviceId)
+        signalingRepository.registerNumber(
+            restBaseUrl = prefs.signalingRestUrl,
+            virtualNumber = prefs.virtualNumber,
+            deviceId = prefs.deviceId,
+            fcmToken = prefs.fcmToken.ifBlank { null }
+        )
+        refreshIceServers(prefs.signalingRestUrl)
         syncPendingMessages(prefs)
+    }
+
+    private suspend fun refreshIceServers(restUrl: String) {
+        signalingRepository.fetchIceServers(restUrl).onSuccess { list ->
+            val converted = list.mapNotNull { dto ->
+                val validUrls = dto.urls.filter { it.isNotBlank() }
+                if (validUrls.isEmpty()) {
+                    null
+                } else {
+                    val builder = PeerConnection.IceServer.builder(validUrls)
+                    if (!dto.username.isNullOrBlank()) {
+                        builder.setUsername(dto.username)
+                    }
+                    if (!dto.credential.isNullOrBlank()) {
+                        builder.setPassword(dto.credential)
+                    }
+                    builder.createIceServer()
+                }
+            }
+            if (converted.isNotEmpty()) {
+                webRtcEngine.setIceServers(converted)
+            }
+        }
     }
 
     private suspend fun syncPendingMessages(prefs: AppPreferencesState) {
@@ -131,7 +230,7 @@ class WebRtcCoordinator @Inject constructor(
     }
 
     fun startOutgoingCall(peerNumber: String, peerName: String = "", withVideo: Boolean = false): Boolean {
-        if (!isSignalingOnline()) {
+        if (!networkMonitor.checkCurrentlyOnline() || !isSignalingOnline()) {
             return false
         }
         val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
@@ -145,7 +244,11 @@ class WebRtcCoordinator @Inject constructor(
             isSpeaker = withVideo,
             statusNote = if (withVideo) "Starting Video Call..." else "Connecting VoIP Call..."
         )
-        webRtcEngine.createOffer(withVideo)
+        scope.launch {
+            val prefs = preferencesDataStore.ensureProvisioned()
+            refreshIceServers(prefs.signalingRestUrl)
+            webRtcEngine.createOffer(withVideo)
+        }
         return true
     }
 
@@ -514,6 +617,10 @@ class WebRtcCoordinator @Inject constructor(
                                 )
                             )
                         }
+                    }
+                    is WebRtcEngineEvent.Error -> {
+                        _errorEvents.tryEmit(event.message)
+                        _callState.update { it.copy(statusNote = event.message) }
                     }
                 }
             }

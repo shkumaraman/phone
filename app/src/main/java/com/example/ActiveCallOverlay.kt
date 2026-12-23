@@ -272,6 +272,16 @@ fun ActiveCallOverlay(
                     style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                     color = Color.White.copy(alpha = 0.92f)
                 )
+                val note = callState.statusMessage
+                if (!note.isNullOrBlank() && callState.phase != CallPhase.ACTIVE) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.85f),
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
 
             if (isIncoming) {

@@ -54,11 +54,18 @@ object WebRtcProvidesModule {
     @Provides
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): PhoneDatabase {
+        val migration1To2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN mediaUri TEXT")
+                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN mediaMimeType TEXT")
+                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN mediaSizeBytes INTEGER NOT NULL DEFAULT 0")
+            }
+        }
         return Room.databaseBuilder(
             context,
             PhoneDatabase::class.java,
             "phone_local.db"
-        ).fallbackToDestructiveMigration(true)
+        ).addMigrations(migration1To2)
             .build()
     }
 

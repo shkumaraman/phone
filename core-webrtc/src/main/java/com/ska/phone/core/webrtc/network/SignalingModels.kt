@@ -19,7 +19,8 @@ data class HealthResponse(
 @JsonClass(generateAdapter = true)
 data class RegisterNumberRequest(
     @Json(name = "virtual_number") val virtualNumber: String,
-    @Json(name = "device_id") val deviceId: String
+    @Json(name = "device_id") val deviceId: String,
+    @Json(name = "fcm_token") val fcmToken: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -72,4 +73,16 @@ data class SignalingEnvelope(
     @Json(name = "media_base64") val mediaBase64: String? = null,
     @Json(name = "media_mime_type") val mediaMimeType: String? = null,
     val timestamp: Long = System.currentTimeMillis()
+)
+
+@JsonClass(generateAdapter = true)
+data class IceServerDto(
+    val urls: List<String> = emptyList(),
+    val username: String? = null,
+    val credential: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class IceServersResponse(
+    @Json(name = "ice_servers") val iceServers: List<IceServerDto> = emptyList()
 )

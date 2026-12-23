@@ -106,6 +106,11 @@ class CallOrchestratorViewModel @Inject constructor(
                 }
             }
         }
+        viewModelScope.launch {
+            webRtcCoordinator.errorEvents.collect { errorMsg ->
+                _messageFeedback.value = errorMsg
+            }
+        }
     }
 
     fun getEglBaseContext(): EglBase.Context? = webRtcCoordinator.getEglBaseContext()
@@ -120,6 +125,9 @@ class CallOrchestratorViewModel @Inject constructor(
     }
 
     fun placeVoipCall(number: String, fallbackSimId: Int?, withVideo: Boolean = false) {
+        if (!webRtcCoordinator.isInternetAvailable()) {
+            _messageFeedback.value = "No internet connection for VoIP calling."
+        }
         val started = webRtcCoordinator.startOutgoingCall(number, withVideo = withVideo)
         if (!started) {
             viewModelScope.launch {

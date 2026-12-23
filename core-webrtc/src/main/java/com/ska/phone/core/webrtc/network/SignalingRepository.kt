@@ -19,10 +19,16 @@ interface SignalingRepository {
     fun sendSignal(envelope: SignalingEnvelope): Boolean
 
     suspend fun checkHealth(restBaseUrl: String): Result<HealthResponse>
-    suspend fun registerNumber(restBaseUrl: String, virtualNumber: String, deviceId: String): Result<RegisterNumberResponse>
+    suspend fun registerNumber(
+        restBaseUrl: String,
+        virtualNumber: String,
+        deviceId: String,
+        fcmToken: String? = null
+    ): Result<RegisterNumberResponse>
     suspend fun checkPeerOnline(restBaseUrl: String, peerNumber: String): Result<Boolean>
     suspend fun fetchPendingMessages(restBaseUrl: String, virtualNumber: String): Result<List<PendingMessageDto>>
     suspend fun sendRestMessage(restBaseUrl: String, request: SendMessageRestRequest): Result<Unit>
+    suspend fun fetchIceServers(restBaseUrl: String): Result<List<IceServerDto>>
 }
 
 @Singleton
@@ -75,11 +81,16 @@ class DefaultSignalingRepository @Inject constructor(
     override suspend fun registerNumber(
         restBaseUrl: String,
         virtualNumber: String,
-        deviceId: String
+        deviceId: String,
+        fcmToken: String?
     ): Result<RegisterNumberResponse> {
         return runCatching {
             apiFor(restBaseUrl).registerNumber(
-                RegisterNumberRequest(virtualNumber = virtualNumber, deviceId = deviceId)
+                RegisterNumberRequest(
+                    virtualNumber = virtualNumber,
+                    deviceId = deviceId,
+                    fcmToken = fcmToken?.takeIf { it.isNotBlank() }
+                )
             )
         }
     }
@@ -103,5 +114,9 @@ class DefaultSignalingRepository @Inject constructor(
             apiFor(restBaseUrl).sendMessage(request)
             Unit
         }
+    }
+
+    override suspend fun fetchIceServers(restBaseUrl: String): Result<List<IceServerDto>> {
+        return runCatching { apiFor(restBaseUrl).getIceServers().iceServers }
     }
 }

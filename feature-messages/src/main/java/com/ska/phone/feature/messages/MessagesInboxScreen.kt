@@ -30,7 +30,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SimCard
-import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -302,7 +301,7 @@ fun MessagesInboxScreen(
                             selected = newChatChannel == CallChannel.VOIP,
                             onClick = { newChatChannel = CallChannel.VOIP },
                             label = { Text("SMSIP") },
-                            leadingIcon = { Icon(Icons.Filled.WifiCalling3, null, Modifier.size(16.dp)) }
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Chat, null, Modifier.size(16.dp)) }
                         )
                     }
                 }

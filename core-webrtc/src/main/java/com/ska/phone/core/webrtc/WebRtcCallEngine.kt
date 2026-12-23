@@ -43,6 +43,7 @@ sealed interface WebRtcEngineEvent {
     data object Connected : WebRtcEngineEvent
     data object Disconnected : WebRtcEngineEvent
     data class DataMessageReceived(val text: String) : WebRtcEngineEvent
+    data class Error(val message: String) : WebRtcEngineEvent
 }
 
 interface WebRtcCallEngine {
@@ -50,6 +51,7 @@ interface WebRtcCallEngine {
     val localVideoTrack: StateFlow<VideoTrack?>
     val remoteVideoTrack: StateFlow<VideoTrack?>
     fun getEglBaseContext(): EglBase.Context?
+    fun setIceServers(servers: List<PeerConnection.IceServer>)
     fun createOffer(withVideo: Boolean = false)
     fun handleRemoteOfferAndCreateAnswer(sdp: String, withVideo: Boolean = false)
     fun handleRemoteAnswer(sdp: String)
@@ -90,6 +92,9 @@ class StreamWebRtcCallEngine @Inject constructor(
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
     private var dataChannel: DataChannel? = null
     private var currentWithVideo: Boolean = false
+    private var configuredIceServers: List<PeerConnection.IceServer> = listOf(
+        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
+    )
 
     override fun getEglBaseContext(): EglBase.Context? {
         if (eglBase == null) {
@@ -98,10 +103,23 @@ class StreamWebRtcCallEngine @Inject constructor(
         return eglBase?.eglBaseContext
     }
 
+    override fun setIceServers(servers: List<PeerConnection.IceServer>) {
+        if (servers.isNotEmpty()) {
+            configuredIceServers = servers
+        }
+    }
+
     private fun hasCameraPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
     }
 
@@ -132,10 +150,13 @@ class StreamWebRtcCallEngine @Inject constructor(
             }
             return it
         }
-        val pcf = ensureFactory() ?: return null
-        val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
-        )
+        val pcf = ensureFactory() ?: run {
+            _events.tryEmit(WebRtcEngineEvent.Error("Unable to initialize WebRTC engine on this device."))
+            return null
+        }
+        val iceServers = configuredIceServers.ifEmpty {
+            listOf(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+        }
         val config = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         }
@@ -147,8 +168,11 @@ class StreamWebRtcCallEngine @Inject constructor(
                     when (state) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED -> _events.tryEmit(WebRtcEngineEvent.Connected)
+                        PeerConnection.IceConnectionState.FAILED -> {
+                            _events.tryEmit(WebRtcEngineEvent.Error("Call connection failed. Check your network or server TURN setup."))
+                            _events.tryEmit(WebRtcEngineEvent.Disconnected)
+                        }
                         PeerConnection.IceConnectionState.DISCONNECTED,
-                        PeerConnection.IceConnectionState.FAILED,
                         PeerConnection.IceConnectionState.CLOSED -> _events.tryEmit(WebRtcEngineEvent.Disconnected)
                         else -> Unit
                     }
@@ -255,7 +279,16 @@ class StreamWebRtcCallEngine @Inject constructor(
     }
 
     override fun createOffer(withVideo: Boolean) {
-        val pc = ensurePeerConnection(withVideo) ?: return
+        if (!hasAudioPermission()) {
+            _events.tryEmit(WebRtcEngineEvent.Error("Microphone permission is required for VoIP calls."))
+            _events.tryEmit(WebRtcEngineEvent.Disconnected)
+            return
+        }
+        val pc = ensurePeerConnection(withVideo) ?: run {
+            _events.tryEmit(WebRtcEngineEvent.Error("Could not start WebRTC session."))
+            _events.tryEmit(WebRtcEngineEvent.Disconnected)
+            return
+        }
         audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
         @Suppress("DEPRECATION")
         if (withVideo) audioManager?.isSpeakerphoneOn = true
@@ -267,8 +300,20 @@ class StreamWebRtcCallEngine @Inject constructor(
             object : SimpleSdpObserver() {
                 override fun onCreateSuccess(desc: SessionDescription?) {
                     desc ?: return
-                    pc.setLocalDescription(SimpleSdpObserver(), desc)
+                    pc.setLocalDescription(
+                        object : SimpleSdpObserver() {
+                            override fun onSetFailure(error: String?) {
+                                _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to apply local offer."))
+                            }
+                        },
+                        desc
+                    )
                     _events.tryEmit(WebRtcEngineEvent.LocalSdpReady("offer", desc.description, withVideo))
+                }
+
+                override fun onCreateFailure(error: String?) {
+                    _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to create call offer."))
+                    _events.tryEmit(WebRtcEngineEvent.Disconnected)
                 }
             },
             constraints
@@ -276,7 +321,16 @@ class StreamWebRtcCallEngine @Inject constructor(
     }
 
     override fun handleRemoteOfferAndCreateAnswer(sdp: String, withVideo: Boolean) {
-        val pc = ensurePeerConnection(withVideo) ?: return
+        if (!hasAudioPermission()) {
+            _events.tryEmit(WebRtcEngineEvent.Error("Microphone permission is required to answer VoIP calls."))
+            _events.tryEmit(WebRtcEngineEvent.Disconnected)
+            return
+        }
+        val pc = ensurePeerConnection(withVideo) ?: run {
+            _events.tryEmit(WebRtcEngineEvent.Error("Could not answer WebRTC session."))
+            _events.tryEmit(WebRtcEngineEvent.Disconnected)
+            return
+        }
         audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
         @Suppress("DEPRECATION")
         if (withVideo) audioManager?.isSpeakerphoneOn = true
@@ -288,12 +342,29 @@ class StreamWebRtcCallEngine @Inject constructor(
                         object : SimpleSdpObserver() {
                             override fun onCreateSuccess(desc: SessionDescription?) {
                                 desc ?: return
-                                pc.setLocalDescription(SimpleSdpObserver(), desc)
+                                pc.setLocalDescription(
+                                    object : SimpleSdpObserver() {
+                                        override fun onSetFailure(error: String?) {
+                                            _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to apply local answer."))
+                                        }
+                                    },
+                                    desc
+                                )
                                 _events.tryEmit(WebRtcEngineEvent.LocalSdpReady("answer", desc.description, withVideo))
+                            }
+
+                            override fun onCreateFailure(error: String?) {
+                                _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Failed to create call answer."))
+                                _events.tryEmit(WebRtcEngineEvent.Disconnected)
                             }
                         },
                         MediaConstraints()
                     )
+                }
+
+                override fun onSetFailure(error: String?) {
+                    _events.tryEmit(WebRtcEngineEvent.Error(error ?: "Invalid incoming call offer."))
+                    _events.tryEmit(WebRtcEngineEvent.Disconnected)
                 }
             },
             remoteDesc

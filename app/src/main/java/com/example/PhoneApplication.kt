@@ -4,6 +4,8 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import com.google.firebase.crashlytics.FirebaseCrashlytics
+import com.google.firebase.messaging.FirebaseMessaging
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
@@ -16,7 +18,24 @@ class PhoneApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        configureFirebase()
         webRtcCoordinator.initialize()
+    }
+
+    private fun configureFirebase() {
+        runCatching {
+            FirebaseCrashlytics.getInstance().isCrashlyticsCollectionEnabled = true
+        }
+        runCatching {
+            FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+                if (task.isSuccessful) {
+                    val token = task.result
+                    if (!token.isNullOrBlank()) {
+                        webRtcCoordinator.updateFcmToken(token)
+                    }
+                }
+            }
+        }
     }
 
     private fun createNotificationChannels() {

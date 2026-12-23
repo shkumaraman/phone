@@ -1,0 +1,189 @@
+package com.example
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.google.firebase.messaging.FirebaseMessagingService
+import com.google.firebase.messaging.RemoteMessage
+import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
+import com.ska.phone.core.webrtc.WebRtcCoordinator
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+@AndroidEntryPoint
+class PhoneFirebaseMessagingService : FirebaseMessagingService() {
+
+    @Inject
+    lateinit var webRtcCoordinator: WebRtcCoordinator
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onNewToken(token: String) {
+        super.onNewToken(token)
+        webRtcCoordinator.updateFcmToken(token)
+    }
+
+    override fun onMessageReceived(message: RemoteMessage) {
+        super.onMessageReceived(message)
+        val data = message.data
+        val type = data["type"].orEmpty().lowercase()
+
+        when (type) {
+            "incoming_call", "call_offer" -> {
+                val from = data["from"].orEmpty().ifBlank { data["from_number"].orEmpty() }
+                val isVideo = data["video"].equals("true", ignoreCase = true)
+                webRtcCoordinator.reconnect()
+                postIncomingCallNotification(from, isVideo)
+            }
+            "chat_message" -> {
+                val id = data["id"].orEmpty()
+                val from = data["from"].orEmpty().ifBlank { data["from_number"].orEmpty() }
+                val body = data["body"].orEmpty()
+                val timestamp = data["timestamp"]?.toLongOrNull() ?: System.currentTimeMillis()
+                val mediaBase64 = data["media_base64"]
+                val mediaMimeType = data["media_mime_type"]
+                serviceScope.launch {
+                    webRtcCoordinator.handleFcmChatMessage(
+                        id = id,
+                        fromNumber = from,
+                        body = body,
+                        timestampMillis = timestamp,
+                        mediaBase64 = mediaBase64,
+                        mediaMimeType = mediaMimeType
+                    )
+                }
+                val preview = when {
+                    !mediaBase64.isNullOrBlank() && body.isNotBlank() -> "Photo · $body"
+                    !mediaBase64.isNullOrBlank() -> "Photo"
+                    else -> body.ifBlank { "New SMSIP message" }
+                }
+                postMessageNotification(from, preview)
+            }
+            else -> {
+                val title = message.notification?.title ?: data["title"].orEmpty().ifBlank { getString(R.string.app_name) }
+                val body = message.notification?.body ?: data["body"].orEmpty()
+                if (body.isNotBlank()) {
+                    postGenericNotification(title, body)
+                }
+            }
+        }
+    }
+
+    private fun canPostNotifications(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun postIncomingCallNotification(fromNumber: String, isVideo: Boolean) {
+        if (!canPostNotifications()) return
+        val displayFrom = if (fromNumber.isNotBlank()) {
+            IndianVirtualNumberGenerator.formatDisplay(fromNumber)
+        } else {
+            "Unknown caller"
+        }
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(EXTRA_INCOMING_CALL_FROM, fromNumber)
+            putExtra(EXTRA_INCOMING_CALL_VIDEO, isVideo)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            NOTIFICATION_ID_CALL,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, "phone_incoming_calls")
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setContentTitle(if (isVideo) "Incoming Video Call" else "Incoming VoIP Call")
+            .setContentText(displayFrom)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setAutoCancel(true)
+            .setFullScreenIntent(pendingIntent, true)
+            .setContentIntent(pendingIntent)
+            .build()
+        NotificationManagerCompat.from(this).notify(NOTIFICATION_ID_CALL, notification)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun postMessageNotification(fromNumber: String, preview: String) {
+        if (!canPostNotifications()) return
+        val displayFrom = if (fromNumber.isNotBlank()) {
+            IndianVirtualNumberGenerator.formatDisplay(fromNumber)
+        } else {
+            "SMSIP Message"
+        }
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(EXTRA_SMS_ADDRESS, fromNumber)
+            putExtra(EXTRA_SMS_CHANNEL_VOIP, true)
+        }
+        val requestCode = fromNumber.hashCode().takeIf { it != 0 } ?: NOTIFICATION_ID_MESSAGE
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, "phone_messages")
+            .setSmallIcon(android.R.drawable.sym_action_chat)
+            .setContentTitle(displayFrom)
+            .setContentText(preview)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+        NotificationManagerCompat.from(this).notify(requestCode, notification)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun postGenericNotification(title: String, body: String) {
+        if (!canPostNotifications()) return
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            NOTIFICATION_ID_GENERIC,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, "phone_messages")
+            .setSmallIcon(android.R.drawable.sym_action_chat)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+        NotificationManagerCompat.from(this).notify(NOTIFICATION_ID_GENERIC, notification)
+    }
+
+    companion object {
+        const val EXTRA_INCOMING_CALL_FROM = "extra_incoming_call_from"
+        const val EXTRA_INCOMING_CALL_VIDEO = "extra_incoming_call_video"
+        const val EXTRA_SMS_ADDRESS = "extra_sms_address"
+        const val EXTRA_SMS_CHANNEL_VOIP = "extra_sms_channel_voip"
+        private const val NOTIFICATION_ID_CALL = 4101
+        private const val NOTIFICATION_ID_MESSAGE = 4102
+        private const val NOTIFICATION_ID_GENERIC = 4103
+    }
+}

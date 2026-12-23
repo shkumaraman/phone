@@ -3,6 +3,7 @@
 
 -keepattributes Signature, InnerClasses, EnclosingMethod
 -keepattributes RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations
+-keepattributes SourceFile, LineNumberTable
 -keepclassmembers,allowshrinking,allowobfuscation interface * {
     @retrofit2.http.* <methods>;
 }
@@ -13,6 +14,11 @@
     @com.squareup.moshi.Json *;
 }
 -keep class com.ska.phone.core.webrtc.network.** { *; }
+-keep class com.ska.phone.core.webrtc.WebRtcMessageEntity { *; }
+-keep class com.ska.phone.core.webrtc.CallNoteEntity { *; }
+-keep class com.ska.phone.core.webrtc.VirtualContactEntity { *; }
+-keep class com.ska.phone.core.webrtc.VirtualCallRecordEntity { *; }
+-keep class com.ska.phone.core.webrtc.BlockedNumberEntity { *; }
 
 -keep class dagger.hilt.** { *; }
 -keep class javax.inject.** { *; }
@@ -21,3 +27,11 @@
 }
 
 -keep class kotlinx.serialization.** { *; }
+-keep class com.google.firebase.** { *; }
+-dontwarn com.google.firebase.**
+-keep class com.example.PhoneFirebaseMessagingService { *; }
+-keepattributes *Annotation*
+-keep public class * extends java.lang.Exception
+-keepclassmembers class * extends androidx.room.RoomDatabase {
+    <init>();
+}

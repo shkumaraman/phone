@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.telecom.ContactsRepository
 import com.ska.phone.core.telecom.MediaCompressionHelper
+import com.ska.phone.core.telecom.MmsStatusEventBus
 import com.ska.phone.core.telecom.SimManager
 import com.ska.phone.core.telecom.SimSlotInfo
 import com.ska.phone.core.telecom.SmsEventBus
@@ -112,6 +113,30 @@ class MessagesViewModel @Inject constructor(
                 val active = activePeerFlow.value
                 if (active.isNotBlank()) {
                     loadSmsThread(active)
+                }
+            }
+        }
+        viewModelScope.launch {
+            MmsStatusEventBus.results.collect { result ->
+                if (result.success) {
+                    _uiState.update { it.copy(statusMessage = "MMS image sent") }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            pendingMmsFallback = PendingMmsFallback(
+                                address = result.address,
+                                caption = result.caption,
+                                attachment = PendingMediaAttachment(
+                                    localUri = result.mediaUri,
+                                    mimeType = result.mimeType,
+                                    sizeBytes = 0,
+                                    width = 0,
+                                    height = 0
+                                ),
+                                reason = result.errorMessage ?: "Carrier rejected the MMS image."
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -394,7 +419,11 @@ class MessagesViewModel @Inject constructor(
             _uiState.update {
                 it.copy(
                     statusMessage = when (status) {
-                        WebRtcMessageStatus.QUEUED -> "SMSIP offline — message queued"
+                        WebRtcMessageStatus.QUEUED -> if (!webRtcCoordinator.isInternetAvailable()) {
+                            "No internet — message queued"
+                        } else {
+                            "SMSIP offline — message queued"
+                        }
                         WebRtcMessageStatus.FAILED -> "Failed to send message"
                         else -> if (attachment != null) "Photo sent via SMSIP" else null
                     }
@@ -414,7 +443,7 @@ class MessagesViewModel @Inject constructor(
                 subscriptionId = simId
             )
             result.onSuccess {
-                _uiState.update { it.copy(statusMessage = "MMS submitted to carrier") }
+                _uiState.update { it.copy(statusMessage = "Sending MMS via carrier...") }
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(

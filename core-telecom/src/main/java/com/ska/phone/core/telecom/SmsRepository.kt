@@ -217,13 +217,24 @@ class SmsRepository @Inject constructor(
         caption: String,
         imageUriString: String,
         mimeType: String = "image/jpeg",
-        subscriptionId: Int?
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+        subscriptionId: Int?,
+        requestId: String = java.util.UUID.randomUUID().toString()
+    ): Result<String> = withContext(Dispatchers.IO) {
         if (!hasSendSms()) {
             return@withContext Result.failure(SecurityException("Send SMS permission is required for MMS."))
         }
         if (address.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("Recipient is required."))
+        }
+        val airplaneOn = runCatching {
+            android.provider.Settings.Global.getInt(
+                context.contentResolver,
+                android.provider.Settings.Global.AIRPLANE_MODE_ON,
+                0
+            ) == 1
+        }.getOrDefault(false)
+        if (airplaneOn) {
+            return@withContext Result.failure(IllegalStateException("Airplane mode is on. Turn it off to send MMS."))
         }
         return@withContext try {
             val mmsMedia = MediaCompressionHelper.recompressForMms(context, imageUriString)
@@ -238,9 +249,29 @@ class SmsRepository @Inject constructor(
             val (pduFile, pduUri) = MediaCompressionHelper.createMmsPduFile(context)
             pduFile.writeBytes(pduBytes)
 
+            val sentIntent = android.content.Intent(context, MmsStatusReceiver::class.java).apply {
+                action = MmsStatusReceiver.ACTION_MMS_SENT
+                putExtra(MmsStatusReceiver.EXTRA_REQUEST_ID, requestId)
+                putExtra(MmsStatusReceiver.EXTRA_ADDRESS, address)
+                putExtra(MmsStatusReceiver.EXTRA_CAPTION, caption)
+                putExtra(MmsStatusReceiver.EXTRA_MEDIA_URI, imageUriString)
+                putExtra(MmsStatusReceiver.EXTRA_MIME_TYPE, mimeType)
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE
+            } else {
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = android.app.PendingIntent.getBroadcast(
+                context,
+                requestId.hashCode(),
+                sentIntent,
+                flags
+            )
+
             val smsManager = resolveSmsManager(subscriptionId)
-            smsManager.sendMultimediaMessage(context, pduUri, null, null, null)
-            Result.success(Unit)
+            smsManager.sendMultimediaMessage(context, pduUri, null, null, pendingIntent)
+            Result.success(requestId)
         } catch (e: Exception) {
             Result.failure(e)
         }
