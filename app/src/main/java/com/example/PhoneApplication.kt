@@ -28,39 +28,94 @@ class PhoneApplication : Application() {
         webRtcCoordinator.initialize()
     }
 
-    private fun ensureFirebaseInitialized(): Boolean {
-        return runCatching {
-            if (FirebaseApp.getApps(applicationContext).isNotEmpty()) {
-                return@runCatching true
-            }
-            val defaultApp = FirebaseApp.initializeApp(applicationContext)
-            if (defaultApp != null) {
-                return@runCatching true
-            }
-            val options = FirebaseOptions.fromResource(applicationContext)
-            if (options != null) {
-                FirebaseApp.initializeApp(applicationContext, options) != null
-            } else {
-                false
-            }
+    private fun ensureFirebaseInitialized(): String? {
+        val errors = mutableListOf<String>()
+        val alreadyInitialized = runCatching {
+            FirebaseApp.getApps(applicationContext).isNotEmpty()
+        }.onFailure { err ->
+            errors.add("getApps: ${err.javaClass.simpleName}: ${err.message.orEmpty().ifBlank { "error" }}")
         }.getOrDefault(false)
+        if (alreadyInitialized) return null
+
+        val defaultApp = runCatching {
+            FirebaseApp.initializeApp(applicationContext)
+        }.onFailure { err ->
+            errors.add("initDefault: ${err.javaClass.simpleName}: ${err.message.orEmpty().ifBlank { "error" }}")
+        }.getOrNull()
+        if (defaultApp != null) return null
+
+        val resourceOptions = runCatching {
+            FirebaseOptions.fromResource(applicationContext)
+        }.onFailure { err ->
+            errors.add("fromResource: ${err.javaClass.simpleName}: ${err.message.orEmpty().ifBlank { "error" }}")
+        }.getOrNull()
+        if (resourceOptions != null) {
+            val resApp = runCatching {
+                FirebaseApp.initializeApp(applicationContext, resourceOptions)
+            }.onFailure { err ->
+                errors.add("initFromResource: ${err.javaClass.simpleName}: ${err.message.orEmpty().ifBlank { "error" }}")
+            }.getOrNull()
+            if (resApp != null) return null
+        }
+
+        val appId = safeString(R.string.google_app_id)
+        val apiKey = safeString(R.string.google_api_key)
+        val senderId = safeString(R.string.gcm_defaultSenderId)
+        val projectId = safeString(R.string.project_id)
+        val storageBucket = safeString(R.string.google_storage_bucket)
+
+        val missing = buildList {
+            if (appId.isBlank()) add("google_app_id")
+            if (apiKey.isBlank()) add("google_api_key")
+            if (senderId.isBlank()) add("gcm_defaultSenderId")
+            if (projectId.isBlank()) add("project_id")
+        }
+        if (missing.isEmpty()) {
+            val builtOptions = FirebaseOptions.Builder()
+                .setApplicationId(appId)
+                .setApiKey(apiKey)
+                .setGcmSenderId(senderId)
+                .setProjectId(projectId)
+                .apply {
+                    if (storageBucket.isNotBlank()) {
+                        setStorageBucket(storageBucket)
+                    }
+                }
+                .build()
+            val manualApp = runCatching {
+                FirebaseApp.initializeApp(applicationContext, builtOptions)
+            }.onFailure { err ->
+                errors.add("initManual: ${err.javaClass.simpleName}: ${err.message.orEmpty().ifBlank { "error" }}")
+            }.getOrNull()
+            if (manualApp != null) return null
+        } else {
+            errors.add("missing resources: ${missing.joinToString(", ")}")
+        }
+
+        return if (errors.isNotEmpty()) {
+            errors.joinToString(" | ")
+        } else {
+            "FirebaseApp.initializeApp returned null"
+        }
+    }
+
+    private fun safeString(resId: Int): String {
+        return runCatching { getString(resId).trim() }.getOrDefault("")
     }
 
     private fun configureFirebase() {
-        if (!ensureFirebaseInitialized()) {
-            webRtcCoordinator.reportFcmTokenError(
-                "Firebase config missing or not initialized (check app/google-services.json)"
-            )
+        val initError = ensureFirebaseInitialized()
+        if (initError != null) {
+            webRtcCoordinator.reportFcmTokenError(initError)
             return
         }
         fetchFcmToken()
     }
 
     private fun fetchFcmToken() {
-        if (!ensureFirebaseInitialized()) {
-            webRtcCoordinator.reportFcmTokenError(
-                "Firebase config missing or not initialized (check app/google-services.json)"
-            )
+        val initError = ensureFirebaseInitialized()
+        if (initError != null) {
+            webRtcCoordinator.reportFcmTokenError(initError)
             return
         }
         runCatching {
@@ -73,11 +128,19 @@ class PhoneApplication : Application() {
                         webRtcCoordinator.reportFcmTokenError("Empty FCM token")
                     }
                 } else {
-                    webRtcCoordinator.reportFcmTokenError(task.exception?.message ?: "Token fetch failed")
+                    val ex = task.exception
+                    val detail = if (ex != null) {
+                        "${ex.javaClass.simpleName}: ${ex.message.orEmpty().ifBlank { "Token fetch failed" }}"
+                    } else {
+                        "Token fetch failed"
+                    }
+                    webRtcCoordinator.reportFcmTokenError(detail)
                 }
             }
         }.onFailure { err ->
-            webRtcCoordinator.reportFcmTokenError(err.message ?: "FCM unavailable")
+            webRtcCoordinator.reportFcmTokenError(
+                "${err.javaClass.simpleName}: ${err.message.orEmpty().ifBlank { "FCM unavailable" }}"
+            )
         }
     }
 }

@@ -81,7 +81,7 @@ secrets {
 }
 
 googleServices {
-    missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN
+    missingGoogleServicesStrategy = MissingGoogleServicesStrategy.ERROR
 }
 
 dependencies {
