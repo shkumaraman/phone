@@ -1,5 +1,6 @@
 package com.ska.phone.feature.messages
 
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,12 +14,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -50,6 +52,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -58,6 +61,8 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -109,14 +114,14 @@ fun ParticipantActionSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 20.dp)
+                .padding(bottom = 24.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -331,6 +336,13 @@ fun SpaceRulesSheet(
     onDismiss: () -> Unit,
     onSave: (Boolean, Boolean, Boolean, Boolean, Boolean, Boolean, Int) -> Unit
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val scrollState = rememberScrollState()
+    val canScrollBody by remember {
+        derivedStateOf {
+            sheetState.currentValue == SheetValue.Expanded || scrollState.value > 0
+        }
+    }
     var sendMessages by remember(space) { mutableStateOf(space.canSendMessages) }
     var sendMedia by remember(space) { mutableStateOf(space.canSendMedia) }
     var sendLinks by remember(space) { mutableStateOf(space.canSendLinks) }
@@ -341,65 +353,82 @@ fun SpaceRulesSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
+        sheetState = sheetState,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(
-                text = "Space rules & permissions",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = "Turn off \"Send messages\" to make this Space broadcast-only (admins post, members read).",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            RuleToggleRow("Send messages", "Allow members to post in this Space", sendMessages) { sendMessages = it }
-            RuleToggleRow("Send media & photos", "Allow members to attach photos", sendMedia, enabled = sendMessages) { sendMedia = it }
-            RuleToggleRow("Send links", "Allow URLs in member messages", sendLinks, enabled = sendMessages) { sendLinks = it }
-            RuleToggleRow("Add members", "Allow members to invite others", addMembers) { addMembers = it }
-            RuleToggleRow("Change Space info", "Allow members to edit name & bio", editInfo) { editInfo = it }
-            RuleToggleRow("Pin messages", "Allow members to pin messages", pinMessages) { pinMessages = it }
-
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Slow mode (members)",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                SPACE_SLOW_MODE_OPTIONS.forEach { (sec, label) ->
-                    FilterChip(
-                        selected = slowMode == sec,
-                        onClick = { slowMode = sec },
-                        label = { Text(label) }
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(10.dp))
-            Button(
-                onClick = {
-                    onSave(sendMessages, sendMedia, sendLinks, addMembers, editInfo, pinMessages, slowMode)
-                    onDismiss()
-                },
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("space_rules_save_button")
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Save rules")
+                Text(
+                    text = "Space rules & permissions",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close")
+                }
+            }
+
+            CompositionLocalProvider(LocalOverscrollFactory provides null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(state = scrollState, enabled = canScrollBody)
+                        .padding(horizontal = 20.dp)
+                        .padding(top = 4.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Turn off \"Send messages\" to make this Space broadcast-only (admins post, members read).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    RuleToggleRow("Send messages", "Allow members to post in this Space", sendMessages) { sendMessages = it }
+                    RuleToggleRow("Send media & photos", "Allow members to attach photos", sendMedia, enabled = sendMessages) { sendMedia = it }
+                    RuleToggleRow("Send links", "Allow URLs in member messages", sendLinks, enabled = sendMessages) { sendLinks = it }
+                    RuleToggleRow("Add members", "Allow members to invite others", addMembers) { addMembers = it }
+                    RuleToggleRow("Change Space info", "Allow members to edit name & bio", editInfo) { editInfo = it }
+                    RuleToggleRow("Pin messages", "Allow members to pin messages", pinMessages) { pinMessages = it }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Slow mode (members)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        SPACE_SLOW_MODE_OPTIONS.forEach { (sec, label) ->
+                            FilterChip(
+                                selected = slowMode == sec,
+                                onClick = { slowMode = sec },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            onSave(sendMessages, sendMedia, sendLinks, addMembers, editInfo, pinMessages, slowMode)
+                            onDismiss()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("space_rules_save_button")
+                    ) {
+                        Text("Save rules")
+                    }
+                }
             }
         }
     }
@@ -414,6 +443,13 @@ fun AdminPermissionsSheet(
     onSaveAdmin: (Boolean, Boolean, Boolean, Boolean, Boolean, Boolean) -> Unit,
     onDismissAdmin: () -> Unit
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val scrollState = rememberScrollState()
+    val canScrollBody by remember {
+        derivedStateOf {
+            sheetState.currentValue == SheetValue.Expanded || scrollState.value > 0
+        }
+    }
     var editInfo by remember(member) { mutableStateOf(if (member.spaceRole == SpaceRole.ADMIN) member.adminCanEditInfo else true) }
     var deleteMsgs by remember(member) { mutableStateOf(if (member.spaceRole == SpaceRole.ADMIN) member.adminCanDeleteMessages else true) }
     var restrict by remember(member) { mutableStateOf(if (member.spaceRole == SpaceRole.ADMIN) member.adminCanRestrictMembers else true) }
@@ -423,50 +459,69 @@ fun AdminPermissionsSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
+        sheetState = sheetState,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = if (member.spaceRole == SpaceRole.ADMIN) "Admin rights · $displayName" else "Promote $displayName to Admin",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold
-            )
-            RuleToggleRow("Change Space info", "Edit Space name and description", editInfo) { editInfo = it }
-            RuleToggleRow("Delete messages", "Delete any member's message", deleteMsgs) { deleteMsgs = it }
-            RuleToggleRow("Restrict & remove members", "Mute or remove regular members", restrict) { restrict = it }
-            RuleToggleRow("Pin messages", "Pin or unpin Space messages", pinMsgs) { pinMsgs = it }
-            RuleToggleRow("Add members", "Invite new participants", addMembers) { addMembers = it }
-            RuleToggleRow("Manage Space rules", "Change permissions & slow mode", manageRules) { manageRules = it }
-
-            Spacer(modifier = Modifier.height(8.dp))
-            Button(
-                onClick = {
-                    onSaveAdmin(editInfo, deleteMsgs, restrict, pinMsgs, addMembers, manageRules)
-                    onDismiss()
-                },
-                modifier = Modifier.fillMaxWidth()
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(if (member.spaceRole == SpaceRole.ADMIN) "Save admin rights" else "Make Admin")
+                Text(
+                    text = if (member.spaceRole == SpaceRole.ADMIN) "Admin rights · $displayName" else "Promote $displayName to Admin",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close")
+                }
             }
-            if (member.spaceRole == SpaceRole.ADMIN) {
-                TextButton(
-                    onClick = {
-                        onDismissAdmin()
-                        onDismiss()
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    modifier = Modifier.fillMaxWidth()
+
+            CompositionLocalProvider(LocalOverscrollFactory provides null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(state = scrollState, enabled = canScrollBody)
+                        .padding(horizontal = 20.dp)
+                        .padding(top = 4.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("Dismiss admin")
+                    RuleToggleRow("Change Space info", "Edit Space name and description", editInfo) { editInfo = it }
+                    RuleToggleRow("Delete messages", "Delete any member's message", deleteMsgs) { deleteMsgs = it }
+                    RuleToggleRow("Restrict & remove members", "Mute or remove regular members", restrict) { restrict = it }
+                    RuleToggleRow("Pin messages", "Pin or unpin Space messages", pinMsgs) { pinMsgs = it }
+                    RuleToggleRow("Add members", "Invite new participants", addMembers) { addMembers = it }
+                    RuleToggleRow("Manage Space rules", "Change permissions & slow mode", manageRules) { manageRules = it }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            onSaveAdmin(editInfo, deleteMsgs, restrict, pinMsgs, addMembers, manageRules)
+                            onDismiss()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (member.spaceRole == SpaceRole.ADMIN) "Save admin rights" else "Make Admin")
+                    }
+                    if (member.spaceRole == SpaceRole.ADMIN) {
+                        TextButton(
+                            onClick = {
+                                onDismissAdmin()
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Dismiss admin")
+                        }
+                    }
                 }
             }
         }
@@ -481,6 +536,7 @@ fun RestrictMemberSheet(
     onDismiss: () -> Unit,
     onSave: (isRestricted: Boolean, canSendMessages: Boolean, canSendMedia: Boolean, canSendLinks: Boolean) -> Unit
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
     var restricted by remember(member) { mutableStateOf(member.isRestricted) }
     var canMsg by remember(member) { mutableStateOf(if (member.isRestricted) member.restrictedCanSendMessages else false) }
     var canMedia by remember(member) { mutableStateOf(if (member.isRestricted) member.restrictedCanSendMedia else false) }
@@ -488,15 +544,15 @@ fun RestrictMemberSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
+        sheetState = sheetState,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 20.dp),
+                .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
@@ -685,15 +741,25 @@ fun AddSpaceMembersSheet(
         }
     }
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val listState = rememberLazyListState()
+    val canScrollList by remember {
+        derivedStateOf {
+            sheetState.currentValue == SheetValue.Expanded ||
+                listState.firstVisibleItemIndex > 0 ||
+                listState.firstVisibleItemScrollOffset > 0
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
+        sheetState = sheetState,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 16.dp)
         ) {
@@ -756,13 +822,16 @@ fun AddSpaceMembersSheet(
                 )
             }
             Spacer(modifier = Modifier.height(8.dp))
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 360.dp),
-                contentPadding = PaddingValues(vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+            CompositionLocalProvider(LocalOverscrollFactory provides null) {
+                LazyColumn(
+                    state = listState,
+                    userScrollEnabled = canScrollList,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                 if (queryIsOwn) {
                     item(key = "add_own_notice") {
                         Surface(
@@ -888,6 +957,7 @@ fun AddSpaceMembersSheet(
                             }
                         }
                     }
+                }
                 }
             }
         }
