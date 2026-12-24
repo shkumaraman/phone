@@ -16,117 +16,127 @@ object AppStorageDirs {
     private const val APP_FOLDER = "Phone"
 
     fun externalDataRoot(context: Context): File {
-        val base = context.getExternalFilesDir(APP_FOLDER)
-            ?: File(context.filesDir, APP_FOLDER)
-        if (!base.exists()) base.mkdirs()
-        ensureNoMedia(base)
+        val ext = runCatching { context.getExternalFilesDir(APP_FOLDER) }.getOrNull()
+        val base = ext ?: File(context.filesDir, APP_FOLDER)
+        runCatching {
+            if (!base.exists()) base.mkdirs()
+            ensureNoMedia(base)
+        }
         return base
     }
 
     fun externalCacheRoot(context: Context): File {
-        val extCache = context.externalCacheDir?.let { File(it, APP_FOLDER) }
+        val extCache = runCatching { context.externalCacheDir?.let { File(it, APP_FOLDER) } }.getOrNull()
         val base = extCache ?: File(context.cacheDir, APP_FOLDER)
-        if (!base.exists()) base.mkdirs()
-        ensureNoMedia(base)
+        runCatching {
+            if (!base.exists()) base.mkdirs()
+            ensureNoMedia(base)
+        }
         return base
     }
 
     @Suppress("DEPRECATION")
     fun externalMediaRoot(context: Context): File {
-        val mediaParent = context.externalMediaDirs
-            ?.firstOrNull { dir ->
-                dir != null &&
-                    (runCatching { Environment.getExternalStorageState(dir) == Environment.MEDIA_MOUNTED }.getOrDefault(true))
-            }
+        val mediaParent = runCatching {
+            context.externalMediaDirs
+                ?.firstOrNull { dir ->
+                    dir != null &&
+                        (runCatching { Environment.getExternalStorageState(dir) == Environment.MEDIA_MOUNTED }.getOrDefault(true))
+                }
+        }.getOrNull()
         val base = if (mediaParent != null) {
             File(mediaParent, APP_FOLDER)
         } else {
             File(externalDataRoot(context), "MediaRoot")
         }
-        if (!base.exists()) base.mkdirs()
+        runCatching {
+            if (!base.exists()) base.mkdirs()
+        }
         return base
     }
 
     fun dataDatabasesDir(context: Context): File =
-        File(externalDataRoot(context), "Databases").apply { mkdirs() }
+        File(externalDataRoot(context), "Databases").apply { runCatching { mkdirs() } }
 
     fun dataPreferencesDir(context: Context): File =
-        File(externalDataRoot(context), "Preferences").apply { mkdirs() }
+        File(externalDataRoot(context), "Preferences").apply { runCatching { mkdirs() } }
 
     fun linkPreviewsDir(context: Context): File =
         File(externalDataRoot(context), "LinkPreviews").apply {
-            mkdirs()
+            runCatching { mkdirs() }
             ensureNoMedia(this)
         }
 
     fun timedMediaDir(context: Context): File =
         File(externalDataRoot(context), "TimedMedia").apply {
-            mkdirs()
+            runCatching { mkdirs() }
             ensureNoMedia(this)
         }
 
     fun cameraCapturesDir(context: Context): File =
-        File(externalCacheRoot(context), "CameraCaptures").apply { mkdirs() }
+        File(externalCacheRoot(context), "CameraCaptures").apply { runCatching { mkdirs() } }
 
     fun mmsOutboxDir(context: Context): File =
-        File(externalCacheRoot(context), "MmsOutbox").apply { mkdirs() }
+        File(externalCacheRoot(context), "MmsOutbox").apply { runCatching { mkdirs() } }
 
     fun sharedVCardsDir(context: Context): File =
-        File(externalCacheRoot(context), "SharedVCards").apply { mkdirs() }
+        File(externalCacheRoot(context), "SharedVCards").apply { runCatching { mkdirs() } }
 
     fun callAudioCuesDir(context: Context): File =
-        File(externalCacheRoot(context), "CallAudioCues").apply { mkdirs() }
+        File(externalCacheRoot(context), "CallAudioCues").apply { runCatching { mkdirs() } }
 
     fun mediaRootDir(context: Context): File =
-        File(externalMediaRoot(context), "Media").apply { mkdirs() }
+        File(externalMediaRoot(context), "Media").apply { runCatching { mkdirs() } }
 
     fun mediaImagesDir(context: Context): File =
-        File(mediaRootDir(context), "Phone Images").apply { mkdirs() }
+        File(mediaRootDir(context), "Phone Images").apply { runCatching { mkdirs() } }
 
     fun mediaVoiceNotesDir(context: Context): File =
         File(mediaRootDir(context), "Phone Voice Notes").apply {
-            mkdirs()
+            runCatching { mkdirs() }
             ensureNoMedia(this)
         }
 
     fun mediaCallRecordingsDir(context: Context): File =
         File(mediaRootDir(context), "Phone Call Recordings").apply {
-            mkdirs()
+            runCatching { mkdirs() }
             ensureNoMedia(this)
         }
 
     fun mediaDatabasesBackupDir(context: Context): File =
         File(externalMediaRoot(context), "Databases").apply {
-            mkdirs()
+            runCatching { mkdirs() }
             ensureNoMedia(this)
         }
 
     fun initializeHierarchy(context: Context) {
-        dataDatabasesDir(context)
-        dataPreferencesDir(context)
-        linkPreviewsDir(context)
-        timedMediaDir(context)
-        cameraCapturesDir(context)
-        mmsOutboxDir(context)
-        sharedVCardsDir(context)
-        callAudioCuesDir(context)
-        mediaImagesDir(context)
-        mediaVoiceNotesDir(context)
-        mediaCallRecordingsDir(context)
-        mediaDatabasesBackupDir(context)
+        runCatching { dataDatabasesDir(context) }
+        runCatching { dataPreferencesDir(context) }
+        runCatching { linkPreviewsDir(context) }
+        runCatching { timedMediaDir(context) }
+        runCatching { cameraCapturesDir(context) }
+        runCatching { mmsOutboxDir(context) }
+        runCatching { sharedVCardsDir(context) }
+        runCatching { callAudioCuesDir(context) }
+        runCatching { mediaImagesDir(context) }
+        runCatching { mediaVoiceNotesDir(context) }
+        runCatching { mediaCallRecordingsDir(context) }
+        runCatching { mediaDatabasesBackupDir(context) }
     }
 
     @Suppress("DEPRECATION")
     fun ownedStorageRoots(context: Context): List<File> {
-        return buildList {
-            context.filesDir?.canonicalFile?.let(::add)
-            context.cacheDir?.canonicalFile?.let(::add)
-            context.getExternalFilesDir(null)?.canonicalFile?.let(::add)
-            context.externalCacheDir?.canonicalFile?.let(::add)
-            context.externalMediaDirs?.forEach { dir ->
-                dir?.canonicalFile?.let(::add)
-            }
-        }.distinct()
+        return runCatching {
+            buildList {
+                context.filesDir?.canonicalFile?.let(::add)
+                context.cacheDir?.canonicalFile?.let(::add)
+                context.getExternalFilesDir(null)?.canonicalFile?.let(::add)
+                context.externalCacheDir?.canonicalFile?.let(::add)
+                context.externalMediaDirs?.forEach { dir ->
+                    dir?.canonicalFile?.let(::add)
+                }
+            }.distinct()
+        }.getOrDefault(emptyList())
     }
 
     private fun ensureNoMedia(dir: File) {

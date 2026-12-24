@@ -27,19 +27,17 @@ private object PhoneDataStoreHolder {
         return instance ?: synchronized(this) {
             instance ?: PreferenceDataStoreFactory.create(
                 produceFile = {
-                    val target = File(
-                        PhoneStorageHelper.dataPreferencesDir(context),
-                        "phone_preferences.preferences_pb"
-                    )
-                    if (!target.exists()) {
-                        val legacy = File(
-                            File(context.filesDir, "datastore"),
-                            "phone_preferences.preferences_pb"
-                        )
-                        if (legacy.exists() && legacy.length() > 0L) {
-                            runCatching {
-                                val tmp = File(target.parentFile, "phone_preferences.preferences_pb.tmp")
-                                legacy.copyTo(tmp, overwrite = true)
+                    val internalDir = File(context.filesDir, "datastore").apply { mkdirs() }
+                    val target = File(internalDir, "phone_preferences.preferences_pb")
+                    if (!target.exists() || target.length() <= 0L) {
+                        runCatching {
+                            val externalBackup = File(
+                                PhoneStorageHelper.dataPreferencesDir(context),
+                                "phone_preferences.preferences_pb"
+                            )
+                            if (externalBackup.exists() && externalBackup.length() > 0L) {
+                                val tmp = File(internalDir, "phone_preferences.preferences_pb.recover")
+                                externalBackup.copyTo(tmp, overwrite = true)
                                 tmp.renameTo(target)
                             }
                         }

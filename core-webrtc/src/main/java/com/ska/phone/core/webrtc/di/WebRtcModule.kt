@@ -151,11 +151,11 @@ object WebRtcProvidesModule {
                 )
             }
         }
-        val dbFile = PhoneStorageHelper.resolveDatabaseFile(context)
+        val dbName = PhoneStorageHelper.ensureInternalDatabaseReady(context)
         return Room.databaseBuilder(
             context,
             PhoneDatabase::class.java,
-            dbFile.absolutePath
+            dbName
         ).addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6)
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .addCallback(object : RoomDatabase.Callback() {

@@ -1,3 +1,5 @@
 -keep class org.webrtc.** { *; }
 -dontwarn org.webrtc.**
 -keep class com.ska.phone.core.webrtc.network.** { *; }
+-keep class com.ska.phone.core.webrtc.*Entity { *; }
+-keep class com.ska.phone.core.webrtc.PhotoTimerMode { *; }

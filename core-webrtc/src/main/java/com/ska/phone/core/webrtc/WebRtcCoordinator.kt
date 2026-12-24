@@ -15,6 +15,7 @@ import com.ska.phone.core.webrtc.network.SignalingRepository
 import com.ska.phone.core.webrtc.network.UploadGreetingRequest
 import org.json.JSONObject
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -96,7 +97,8 @@ class WebRtcCoordinator @Inject constructor(
     private val simIdentityProvider: SimIdentityProvider,
     private val database: PhoneDatabase
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
 
     private val _callState = MutableStateFlow(VoipCallState())
     val callState: StateFlow<VoipCallState> = _callState.asStateFlow()
@@ -138,19 +140,20 @@ class WebRtcCoordinator @Inject constructor(
     fun initialize() {
         if (initialized) return
         initialized = true
-        networkMonitor.startMonitoring()
+        runCatching { networkMonitor.startMonitoring() }
         scope.launch {
-            PhoneStorageHelper.initializeHierarchy(context)
+            runCatching { PhoneStorageHelper.initializeHierarchy(context) }
             runCatching { localDataRepository.purgeExpiredDisappearingMessages() }
-            val prefs = preferencesDataStore.ensureProvisioned()
+            val prefs = runCatching { preferencesDataStore.ensureProvisioned() }.getOrElse { AppPreferencesState() }
             cachedOwnNumbers = prefs.ownVoipIdentities()
             observeSignalingEvents()
             observeWebRtcEngineEvents()
             observeNetworkChanges()
             observeSimSubscriptionChanges()
             startDisappearingCleanupLoop()
-            connectAndSync(prefs)
+            runCatching { connectAndSync(prefs) }
             PhoneStorageHelper.syncDatabaseSnapshot(context, database)
+            PhoneStorageHelper.syncPreferencesSnapshot(context)
         }
     }
 

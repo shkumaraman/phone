@@ -19,6 +19,13 @@
 -keep class com.ska.phone.core.webrtc.VirtualContactEntity { *; }
 -keep class com.ska.phone.core.webrtc.VirtualCallRecordEntity { *; }
 -keep class com.ska.phone.core.webrtc.BlockedNumberEntity { *; }
+-keep class com.ska.phone.core.webrtc.CallerFeedbackEntity { *; }
+-keep class com.ska.phone.core.webrtc.ScheduledMessageEntity { *; }
+-keep class com.ska.phone.core.webrtc.VoicemailEntity { *; }
+-keep class com.ska.phone.core.webrtc.CallRecordingEntity { *; }
+-keep class com.ska.phone.core.webrtc.ChatDisappearingSettingEntity { *; }
+-keep class com.ska.phone.core.webrtc.CachedLinkPreviewEntity { *; }
+-keep class com.ska.phone.core.webrtc.PhotoTimerMode { *; }
 
 -keep class dagger.hilt.** { *; }
 -keep class javax.inject.** { *; }
