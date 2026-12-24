@@ -30,7 +30,8 @@ object IndianVirtualNumberGenerator {
         val trimmed = raw.trim()
         val digits = trimmed.filter { it.isDigit() }
         return when {
-            digits.length == 10 && digits.first() in startingDigits -> "+91$digits"
+            digits.length == 11 && digits.startsWith("0") -> "+91${digits.substring(1)}"
+            digits.length == 10 -> "+91$digits"
             digits.length == 12 && digits.startsWith("91") -> "+$digits"
             trimmed.startsWith("+") && digits.isNotEmpty() -> "+$digits"
             else -> digits

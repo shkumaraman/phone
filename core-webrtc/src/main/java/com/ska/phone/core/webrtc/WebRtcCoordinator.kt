@@ -620,6 +620,15 @@ class WebRtcCoordinator @Inject constructor(
 
     suspend fun syncSpaces() {
         runCatching { spaceRepository.syncPendingEventsAndSpaces() }
+        runCatching { spaceRepository.syncSpacePrivacy() }
+    }
+
+    suspend fun syncSpacePrivacy(): Result<SpaceAddPrivacy> {
+        return spaceRepository.syncSpacePrivacy()
+    }
+
+    suspend fun updateSpacePrivacy(policy: SpaceAddPrivacy): Result<SpaceAddPrivacy> {
+        return spaceRepository.updateSpacePrivacy(policy)
     }
 
     suspend fun syncVoicemailInbox(prefsOverride: AppPreferencesState? = null) {

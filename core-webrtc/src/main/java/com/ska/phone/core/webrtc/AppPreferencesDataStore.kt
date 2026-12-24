@@ -60,6 +60,35 @@ enum class ThemeMode {
     DARK
 }
 
+enum class SpaceAddPrivacy(
+    val apiValue: String,
+    val label: String,
+    val subtitle: String
+) {
+    EVERYONE(
+        apiValue = "EVERYONE",
+        label = "Everyone",
+        subtitle = "Anyone on SMSIP can add you to a Space"
+    ),
+    SHARED_SPACES(
+        apiValue = "SHARED_SPACES",
+        label = "People in my Spaces",
+        subtitle = "Only people who share a Space with you"
+    ),
+    NOBODY(
+        apiValue = "NOBODY",
+        label = "Nobody",
+        subtitle = "Block others from adding you directly"
+    );
+
+    companion object {
+        fun fromApiValue(raw: String?): SpaceAddPrivacy {
+            val upper = raw?.trim()?.uppercase().orEmpty()
+            return entries.firstOrNull { it.apiValue == upper || it.name == upper } ?: EVERYONE
+        }
+    }
+}
+
 const val DEFAULT_SIGNALING_REST_URL = "https://phone-uy82.onrender.com/"
 const val DEFAULT_SIGNALING_WS_URL = "wss://phone-uy82.onrender.com/ws/"
 
@@ -89,7 +118,8 @@ data class AppPreferencesState(
     val registeredSimNumbers: Set<String> = emptySet(),
     val peerReplyIdentities: Map<String, String> = emptyMap(),
     val defaultDisappearingSeconds: Long = 0L,
-    val messageTextZoomScale: Float = 1.0f
+    val messageTextZoomScale: Float = 1.0f,
+    val spaceAddPrivacy: SpaceAddPrivacy = SpaceAddPrivacy.EVERYONE
 ) {
     fun ownVoipIdentities(): Set<String> {
         return buildSet {
@@ -141,6 +171,7 @@ class AppPreferencesDataStore @Inject constructor(
         val PEER_REPLY_IDENTITIES = stringSetPreferencesKey("peer_reply_identities")
         val DEFAULT_DISAPPEARING_SECONDS = longPreferencesKey("default_disappearing_seconds")
         val MESSAGE_TEXT_ZOOM_SCALE = floatPreferencesKey("message_text_zoom_scale")
+        val SPACE_ADD_PRIVACY = stringPreferencesKey("space_add_privacy")
     }
 
     private val dataStore: DataStore<Preferences> = PhoneDataStoreHolder.get(context)
@@ -189,7 +220,8 @@ class AppPreferencesDataStore @Inject constructor(
                 }
                 .toMap(),
             defaultDisappearingSeconds = (prefs[Keys.DEFAULT_DISAPPEARING_SECONDS] ?: 0L).coerceAtLeast(0L),
-            messageTextZoomScale = (prefs[Keys.MESSAGE_TEXT_ZOOM_SCALE] ?: 1.0f).coerceIn(1.0f, 2.0f)
+            messageTextZoomScale = (prefs[Keys.MESSAGE_TEXT_ZOOM_SCALE] ?: 1.0f).coerceIn(1.0f, 2.0f),
+            spaceAddPrivacy = SpaceAddPrivacy.fromApiValue(prefs[Keys.SPACE_ADD_PRIVACY])
         )
     }
 
@@ -377,6 +409,12 @@ class AppPreferencesDataStore @Inject constructor(
     suspend fun setMessageTextZoomScale(scale: Float) {
         dataStore.edit { prefs ->
             prefs[Keys.MESSAGE_TEXT_ZOOM_SCALE] = scale.coerceIn(1.0f, 2.0f)
+        }
+    }
+
+    suspend fun setSpaceAddPrivacy(policy: SpaceAddPrivacy) {
+        dataStore.edit { prefs ->
+            prefs[Keys.SPACE_ADD_PRIVACY] = policy.apiValue
         }
     }
 

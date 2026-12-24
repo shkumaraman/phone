@@ -965,6 +965,7 @@ fun PhoneAppScaffold(
                                 onSetDynamicColor = settingsViewModel::setDynamicColor,
                                 onSetThemeMode = settingsViewModel::setThemeMode,
                                 onSetDefaultDisappearingSeconds = settingsViewModel::setDefaultDisappearingSeconds,
+                                onSetSpaceAddPrivacy = settingsViewModel::setSpaceAddPrivacy,
                                 onOpenCallingAccounts = {
                                     settingsViewModel.refreshSystemState()
                                     navController.navigate(RouteCallingAccounts)

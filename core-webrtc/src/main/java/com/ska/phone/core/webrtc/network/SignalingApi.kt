@@ -162,4 +162,15 @@ interface SignalingApi {
         @Path("spaceId") spaceId: String,
         @Body request: DeleteSpaceMessageRestRequest
     ): Map<String, String>
+
+    @GET("api/v1/spaces/privacy")
+    suspend fun getSpacePrivacy(
+        @Query("number") number: String,
+        @Query("device_id") deviceId: String? = null
+    ): SpacePrivacyResponse
+
+    @PUT("api/v1/spaces/privacy")
+    suspend fun updateSpacePrivacy(
+        @Body request: UpdateSpacePrivacyRestRequest
+    ): SpacePrivacyResponse
 }

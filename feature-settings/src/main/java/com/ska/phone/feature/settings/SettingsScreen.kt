@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SimCard
@@ -60,6 +61,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 import com.ska.phone.core.webrtc.PhoneStorageHelper
+import com.ska.phone.core.webrtc.SpaceAddPrivacy
 import com.ska.phone.core.webrtc.ThemeMode
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
 
@@ -81,6 +83,7 @@ fun SettingsScreen(
     onOpenHelpFeedback: () -> Unit,
     onOpenAdvancedSignaling: () -> Unit,
     onSetDefaultDisappearingSeconds: (Long) -> Unit = {},
+    onSetSpaceAddPrivacy: (SpaceAddPrivacy) -> Unit = {},
     onCopyMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -90,6 +93,7 @@ fun SettingsScreen(
 
     var showRegenConfirm by remember { mutableStateOf(false) }
     var showDisappearingDialog by remember { mutableStateOf(false) }
+    var showSpacePrivacyDialog by remember { mutableStateOf(false) }
 
     val displayVirtualNumber = remember(state.preferences.virtualNumber) {
         IndianVirtualNumberGenerator.formatDisplay(state.preferences.virtualNumber)
@@ -386,6 +390,20 @@ fun SettingsScreen(
             }
 
             item {
+                SettingsGroupHeader("Privacy")
+            }
+
+            item {
+                SettingsNavRowCard(
+                    icon = Icons.Filled.GroupAdd,
+                    title = "Who can add me to Spaces",
+                    subtitle = state.preferences.spaceAddPrivacy.label,
+                    testTag = "open_space_privacy_row",
+                    onClick = { showSpacePrivacyDialog = true }
+                )
+            }
+
+            item {
                 SettingsNavRowCard(
                     icon = Icons.Filled.Timer,
                     title = "Default disappearing messages",
@@ -503,6 +521,59 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showDisappearingDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showSpacePrivacyDialog) {
+        AlertDialog(
+            onDismissRequest = { showSpacePrivacyDialog = false },
+            title = { Text("Who can add me to Spaces") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Control who is allowed to add your SMSIP number to new or existing Spaces.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    SpaceAddPrivacy.entries.forEach { option ->
+                        val selected = state.preferences.spaceAddPrivacy == option
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onSetSpaceAddPrivacy(option)
+                                    showSpacePrivacyDialog = false
+                                }
+                                .padding(horizontal = 4.dp, vertical = 4.dp)
+                                .testTag("space_privacy_option_${option.name.lowercase()}"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = {
+                                    onSetSpaceAddPrivacy(option)
+                                    showSpacePrivacyDialog = false
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(option.label, style = MaterialTheme.typography.bodyLarge)
+                                Text(
+                                    option.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSpacePrivacyDialog = false }) { Text("Close") }
             }
         )
     }

@@ -17,6 +17,7 @@ import com.ska.phone.core.webrtc.network.SpaceMemberInputDto
 import com.ska.phone.core.webrtc.network.TransferOwnershipRestRequest
 import com.ska.phone.core.webrtc.network.UpdateMemberRoleRestRequest
 import com.ska.phone.core.webrtc.network.UpdateSpaceInfoRestRequest
+import com.ska.phone.core.webrtc.network.UpdateSpacePrivacyRestRequest
 import com.ska.phone.core.webrtc.network.UpdateSpaceRulesRestRequest
 import com.squareup.moshi.Moshi
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -151,11 +152,17 @@ class SpaceRepository @Inject constructor(
         return entity
     }
 
-    private suspend fun addSystemEvent(spaceId: String, text: String, timestamp: Long = System.currentTimeMillis()) {
+    private suspend fun addSystemEvent(
+        spaceId: String,
+        text: String,
+        timestamp: Long = System.currentTimeMillis(),
+        eventId: String? = null
+    ) {
         if (spaceId.isBlank() || text.isBlank()) return
+        val resolvedId = eventId?.takeIf { it.isNotBlank() } ?: "sys_${UUID.randomUUID()}"
         spaceMessageDao.upsert(
             SpaceMessageEntity(
-                id = "sys_${UUID.randomUUID()}",
+                id = resolvedId,
                 spaceId = spaceId,
                 senderNumber = "",
                 senderName = "",
@@ -184,6 +191,7 @@ class SpaceRepository @Inject constructor(
         val queryNumbers = identities.ifEmpty { listOf(prefs.virtualNumber) }
         val api = apiFor(prefs.signalingRestUrl)
         val mergedSpaces = linkedMapOf<String, SpaceDto>()
+        var allQueriesSucceeded = true
         queryNumbers.forEach { number ->
             runCatching {
                 api.getMySpaces(number, prefs.deviceId)
@@ -193,9 +201,22 @@ class SpaceRepository @Inject constructor(
                         mergedSpaces[dto.spaceId] = dto
                     }
                 }
+            }.onFailure {
+                allQueriesSucceeded = false
             }
         }
         mergedSpaces.values.forEach { dto -> persistSpaceDto(dto) }
+        if (allQueriesSucceeded && queryNumbers.isNotEmpty()) {
+            val remoteIds = mergedSpaces.keys
+            spaceDao.getAll().forEach { localSpace ->
+                if (localSpace.spaceId !in remoteIds) {
+                    deleteLocalAvatarFile(localSpace.spaceId, localSpace.avatarLocalUri)
+                    spaceMessageDao.deleteAllForSpace(localSpace.spaceId)
+                    spaceMemberDao.deleteAllForSpace(localSpace.spaceId)
+                    spaceDao.deleteById(localSpace.spaceId)
+                }
+            }
+        }
 
         val seenEventIds = mutableSetOf<String>()
         queryNumbers.forEach { number ->
@@ -209,6 +230,47 @@ class SpaceRepository @Inject constructor(
                     }
                 }
             }
+        }
+    }
+
+    suspend fun syncSpacePrivacy(): Result<SpaceAddPrivacy> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        if (!networkMonitor.checkCurrentlyOnline()) {
+            return Result.success(prefs.spaceAddPrivacy)
+        }
+        return runCatching {
+            val response = apiFor(prefs.signalingRestUrl).getSpacePrivacy(
+                number = prefs.virtualNumber,
+                deviceId = prefs.deviceId
+            )
+            val resolved = SpaceAddPrivacy.fromApiValue(response.whoCanAdd)
+            preferencesDataStore.setSpaceAddPrivacy(resolved)
+            resolved
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun updateSpacePrivacy(policy: SpaceAddPrivacy): Result<SpaceAddPrivacy> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        preferencesDataStore.setSpaceAddPrivacy(policy)
+        if (!networkMonitor.checkCurrentlyOnline()) {
+            return Result.failure(IllegalStateException("Saved on device; will sync when online"))
+        }
+        return runCatching {
+            val response = apiFor(prefs.signalingRestUrl).updateSpacePrivacy(
+                UpdateSpacePrivacyRestRequest(
+                    actorNumber = prefs.virtualNumber,
+                    deviceId = prefs.deviceId,
+                    whoCanAdd = policy.apiValue
+                )
+            )
+            val resolved = SpaceAddPrivacy.fromApiValue(response.whoCanAdd)
+            preferencesDataStore.setSpaceAddPrivacy(resolved)
+            resolved
+        }.recoverCatching { err ->
+            if (err is HttpException && err.code() == 404) {
+                throw IllegalStateException("Saved on device; update signaling server to enforce")
+            }
+            throw IllegalStateException(parseHttpError(err))
         }
     }
 
@@ -229,7 +291,7 @@ class SpaceRepository @Inject constructor(
         description: String,
         members: List<Pair<String, String>>,
         avatarTintIndex: Int = kotlin.math.abs(name.hashCode()) % 6
-    ): Result<SpaceEntity> {
+    ): Result<Pair<SpaceEntity, String?>> {
         val cleanName = name.trim()
         if (cleanName.isBlank()) return Result.failure(IllegalArgumentException("Enter a Space name"))
         val prefs = preferencesDataStore.ensureProvisioned()
@@ -261,7 +323,7 @@ class SpaceRepository @Inject constructor(
             )
             val saved = persistSpaceDto(dto)
             addSystemEvent(dto.spaceId, "You created \"$cleanName\"", dto.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis())
-            saved
+            saved to dto.skippedSummary?.takeIf { it.isNotBlank() }
         }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
     }
 
@@ -350,9 +412,12 @@ class SpaceRepository @Inject constructor(
         }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
     }
 
-    suspend fun addMembers(spaceId: String, members: List<Pair<String, String>>): Result<Unit> {
+    suspend fun addMembers(spaceId: String, members: List<Pair<String, String>>): Result<String?> {
         val prefs = preferencesDataStore.ensureProvisioned()
         val ownNums = prefs.ownVoipIdentities()
+        val existingNumbers = spaceMemberDao.getForSpace(spaceId)
+            .map { IndianVirtualNumberGenerator.normalizeToE164(it.memberNumber).ifBlank { it.memberNumber.trim() } }
+            .toSet()
         val inputs = members.map { (num, disp) ->
             SpaceMemberInputDto(
                 memberNumber = IndianVirtualNumberGenerator.normalizeToE164(num),
@@ -370,7 +435,14 @@ class SpaceRepository @Inject constructor(
                 )
             )
             persistSpaceDto(dto)
-            addSystemEvent(spaceId, "Added ${inputs.joinToString { it.displayName }}")
+            val updatedNumbers = dto.members
+                .map { IndianVirtualNumberGenerator.normalizeToE164(it.memberNumber).ifBlank { it.memberNumber.trim() } }
+                .toSet()
+            val actuallyAdded = inputs.filter { it.memberNumber in updatedNumbers && it.memberNumber !in existingNumbers }
+            if (actuallyAdded.isNotEmpty()) {
+                addSystemEvent(spaceId, "Added ${actuallyAdded.joinToString { it.displayName }}")
+            }
+            dto.skippedSummary?.takeIf { it.isNotBlank() }
         }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
     }
 
@@ -652,7 +724,11 @@ class SpaceRepository @Inject constructor(
                 val spaceJson = json.optJSONObject("space") ?: return null
                 val adapter = moshi.adapter(SpaceDto::class.java)
                 val dto = runCatching { adapter.fromJson(spaceJson.toString()) }.getOrNull() ?: return null
-                val stillMember = dto.members.any { it.memberNumber in ownNums }
+                val stillMember = dto.members.any {
+                    val normMember = IndianVirtualNumberGenerator.normalizeToE164(it.memberNumber)
+                        .ifBlank { it.memberNumber.trim() }
+                    normMember in ownNums
+                }
                 if ((eventType == "space_member_removed" || eventType == "space_member_banned") && !stillMember) {
                     val existingAvatar = spaceDao.getById(dto.spaceId)?.avatarLocalUri
                     deleteLocalAvatarFile(dto.spaceId, existingAvatar)
@@ -663,7 +739,13 @@ class SpaceRepository @Inject constructor(
                 }
                 persistSpaceDto(dto)
                 if (note.isNotBlank()) {
-                    addSystemEvent(dto.spaceId, note, envelope.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis())
+                    val deterministicEventId = envelope.id.trim().takeIf { it.isNotBlank() }?.let { "sys_$it" }
+                    addSystemEvent(
+                        spaceId = dto.spaceId,
+                        text = note,
+                        timestamp = envelope.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                        eventId = deterministicEventId
+                    )
                 }
                 return null
             }

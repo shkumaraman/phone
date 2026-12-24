@@ -264,6 +264,9 @@ interface SpaceDao {
     @Query("SELECT * FROM spaces ORDER BY updatedAtMillis DESC")
     fun observeAll(): Flow<List<SpaceEntity>>
 
+    @Query("SELECT * FROM spaces")
+    suspend fun getAll(): List<SpaceEntity>
+
     @Query("SELECT * FROM spaces WHERE spaceId = :spaceId LIMIT 1")
     fun observeById(spaceId: String): Flow<SpaceEntity?>
 

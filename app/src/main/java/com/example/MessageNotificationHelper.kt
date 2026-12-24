@@ -77,7 +77,7 @@ object MessageNotificationHelper {
 
     fun resolveDisplayName(context: Context, phoneNumber: String, fallback: String = ""): String {
         val cleaned = phoneNumber.trim()
-        if (cleaned.isBlank()) return fallback.ifBlank { "SMSIP Message" }
+        if (cleaned.isBlank()) return fallback.ifBlank { "New message" }
         val hasContactsPerm = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.READ_CONTACTS
@@ -100,8 +100,9 @@ object MessageNotificationHelper {
             }.getOrNull()
             if (!lookupName.isNullOrBlank()) return lookupName
         }
-        return fallback.takeIf { it.isNotBlank() }
-            ?: IndianVirtualNumberGenerator.formatDisplay(cleaned).ifBlank { cleaned }
+        return IndianVirtualNumberGenerator.formatDisplay(cleaned).ifBlank {
+            fallback.ifBlank { cleaned }
+        }
     }
 
     private fun notificationIdForKey(base: Int, key: String): Int {
@@ -118,7 +119,7 @@ object MessageNotificationHelper {
     ) {
         if (!canPostNotifications(context)) return
         ensureChannels(context)
-        val displayFrom = resolveDisplayName(context, fromNumber, "SMSIP Message")
+        val displayFrom = resolveDisplayName(context, fromNumber, "Unknown sender")
         val notifId = notificationIdForKey(NOTIFICATION_ID_CHAT_BASE, fromNumber.ifBlank { displayFrom })
         val intent = Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -135,6 +136,7 @@ object MessageNotificationHelper {
             .setSmallIcon(android.R.drawable.sym_action_chat)
             .setContentTitle(displayFrom)
             .setContentText(preview)
+            .setSubText("SMSIP")
             .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setDefaults(NotificationCompat.DEFAULT_ALL)

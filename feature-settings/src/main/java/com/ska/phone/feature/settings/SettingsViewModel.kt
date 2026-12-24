@@ -17,6 +17,7 @@ import com.ska.phone.core.webrtc.CallRecordingPlaybackState
 import com.ska.phone.core.webrtc.LocalDataRepository
 import com.ska.phone.core.webrtc.PreferredCallMode
 import com.ska.phone.core.webrtc.PushDiagnosticStatus
+import com.ska.phone.core.webrtc.SpaceAddPrivacy
 import com.ska.phone.core.webrtc.ThemeMode
 import com.ska.phone.core.webrtc.VoicemailAudioManager
 import com.ska.phone.core.webrtc.VoicemailEntity
@@ -119,6 +120,7 @@ class SettingsViewModel @Inject constructor(
             }
             webRtcCoordinator.syncSimIdentities()
             webRtcCoordinator.refreshServerHealthStatus()
+            webRtcCoordinator.syncSpacePrivacy()
         }
     }
 
@@ -139,6 +141,20 @@ class SettingsViewModel @Inject constructor(
             preferencesDataStore.setDefaultDisappearingSeconds(seconds)
             val label = com.ska.phone.core.webrtc.PhoneStorageHelper.formatDisappearingDuration(seconds)
             _uiState.update { it.copy(statusMessage = "Default disappearing messages: $label") }
+        }
+    }
+
+    fun setSpaceAddPrivacy(policy: SpaceAddPrivacy) {
+        viewModelScope.launch {
+            val result = webRtcCoordinator.updateSpacePrivacy(policy)
+            _uiState.update {
+                it.copy(
+                    statusMessage = result.fold(
+                        onSuccess = { resolved -> "Who can add me to Spaces: ${resolved.label}" },
+                        onFailure = { err -> err.message ?: "Saved locally; couldn't sync with server" }
+                    )
+                )
+            }
         }
     }
 

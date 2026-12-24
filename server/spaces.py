@@ -11,6 +11,7 @@ MAX_SPACE_MEDIA_BASE64_CHARS = 900_000
 MAX_SPACE_AVATAR_BASE64_CHARS = 260_000
 MAX_PENDING_SPACE_EVENTS_PER_USER = 300
 ALLOWED_SLOW_MODES = {0, 10, 30, 60, 300, 900, 3600}
+ALLOWED_SPACE_ADD_PRIVACY = {"EVERYONE", "SHARED_SPACES", "NOBODY"}
 
 URL_REGEX = re.compile(
     r"(https?://\S+|www\.\S+|[a-zA-Z0-9-]+\.(com|in|org|net|io|co|me|dev|app|ai)\b)",
@@ -114,6 +115,12 @@ class BanSpaceMemberRequest(BaseModel):
     display_name: str = ""
 
 
+class SpacePrivacyRequest(BaseModel):
+    actor_number: str
+    device_id: str = ""
+    who_can_add: str = "EVERYONE"
+
+
 def init_space_tables(conn) -> None:
     conn.execute(
         """
@@ -205,6 +212,15 @@ def init_space_tables(conn) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_space_bans_num ON space_bans(member_number)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS space_privacy (
+            privacy_key TEXT PRIMARY KEY,
+            who_can_add TEXT NOT NULL DEFAULT 'EVERYONE',
+            updated_at INTEGER NOT NULL
+        )
+        """
     )
 
 
@@ -364,6 +380,78 @@ def create_spaces_router(
     def _is_registered(num: str) -> bool:
         peer = resolve_peer_status(num)
         return bool(peer.get("registered") and peer.get("active"))
+
+    def _normalize_privacy(raw: str) -> str:
+        val = (raw or "").strip().upper()
+        return val if val in ALLOWED_SPACE_ADD_PRIVACY else "EVERYONE"
+
+    def _privacy_keys_for_identity_conn(conn, number: str, device_id: Optional[str] = None) -> List[str]:
+        keys: List[str] = []
+        did = (device_id or "").strip()
+        norm_num = normalize_number(number)
+        if not did and norm_num:
+            rec = _device_row_conn(conn, norm_num)
+            if rec is not None and rec["device_id"]:
+                did = str(rec["device_id"]).strip()
+        if did:
+            keys.append(f"dev:{did}")
+        for cand in _resolve_device_numbers_conn(conn, norm_num, did):
+            c = normalize_number(cand)
+            if c:
+                k = f"num:{c}"
+                if k not in keys:
+                    keys.append(k)
+        return keys
+
+    def _get_space_privacy_conn(conn, number: str, device_id: Optional[str] = None) -> tuple:
+        keys = _privacy_keys_for_identity_conn(conn, number, device_id)
+        if not keys:
+            return ("EVERYONE", 0)
+        placeholders = ",".join("?" for _ in keys)
+        row = conn.execute(
+            f"""
+            SELECT who_can_add, updated_at
+            FROM space_privacy
+            WHERE privacy_key IN ({placeholders})
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            tuple(keys),
+        ).fetchone()
+        if row is None:
+            return ("EVERYONE", 0)
+        return (_normalize_privacy(str(row["who_can_add"])), int(row["updated_at"] or 0))
+
+    def _shares_any_space_conn(conn, num_a: str, num_b: str) -> bool:
+        a_nums = [n for n in dict.fromkeys(_resolve_device_numbers_conn(conn, num_a, None)) if n]
+        b_nums = [n for n in dict.fromkeys(_resolve_device_numbers_conn(conn, num_b, None)) if n]
+        if not a_nums or not b_nums:
+            return False
+        ph_a = ",".join("?" for _ in a_nums)
+        ph_b = ",".join("?" for _ in b_nums)
+        row = conn.execute(
+            f"""
+            SELECT 1
+            FROM space_members m1
+            JOIN space_members m2 ON m1.space_id = m2.space_id
+            WHERE m1.member_number IN ({ph_a}) AND m2.member_number IN ({ph_b})
+            LIMIT 1
+            """,
+            tuple(a_nums + b_nums),
+        ).fetchone()
+        return row is not None
+
+    def _can_actor_add_target_conn(conn, actor_num: str, target_num: str) -> Optional[str]:
+        policy, _ = _get_space_privacy_conn(conn, target_num, None)
+        if policy == "EVERYONE":
+            return None
+        if policy == "NOBODY":
+            return "privacy"
+        if policy == "SHARED_SPACES":
+            if _shares_any_space_conn(conn, actor_num, target_num):
+                return None
+            return "privacy"
+        return None
 
     def _load_space_full(conn, space_id: str) -> Optional[dict]:
         row = conn.execute("SELECT * FROM spaces WHERE space_id = ?", (space_id,)).fetchone()
@@ -623,6 +711,45 @@ def create_spaces_router(
             finally:
                 conn.close()
 
+    @router.get("/privacy")
+    async def get_space_privacy(number: str = Query(default=""), device_id: Optional[str] = Query(default=None)):
+        with db_lock:
+            conn = get_db()
+            try:
+                policy, updated_at = _get_space_privacy_conn(conn, number, device_id)
+                return {"who_can_add": policy, "updated_at": updated_at}
+            finally:
+                conn.close()
+
+    @router.put("/privacy")
+    async def update_space_privacy(request: SpacePrivacyRequest):
+        raw_policy = (request.who_can_add or "").strip().upper()
+        if raw_policy not in ALLOWED_SPACE_ADD_PRIVACY:
+            raise HTTPException(status_code=400, detail="Invalid privacy setting")
+        norm_actor = normalize_number(request.actor_number)
+        did = (request.device_id or "").strip()
+        if not norm_actor and not did:
+            raise HTTPException(status_code=400, detail="actor_number or device_id is required")
+        now = _now_ms()
+        with db_lock:
+            conn = get_db()
+            try:
+                keys = _privacy_keys_for_identity_conn(conn, norm_actor, did)
+                if not keys:
+                    raise HTTPException(status_code=400, detail="Unable to resolve account identity")
+                for key in keys:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO space_privacy (privacy_key, who_can_add, updated_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (key, raw_policy, now),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        return {"who_can_add": raw_policy, "updated_at": now}
+
     @router.post("")
     async def create_space(request: CreateSpaceRequest):
         raw_owner = normalize_number(request.owner_number)
@@ -686,6 +813,7 @@ def create_spaces_router(
                     (space_id, owner_num, owner_name, owner_is_reg, now),
                 )
                 seen_nums = [owner_num]
+                skipped_privacy = 0
                 for m in request.members:
                     raw_m = normalize_number(m.member_number)
                     if not raw_m:
@@ -695,6 +823,10 @@ def create_spaces_router(
                         _are_same_device_conn(conn, seen, m_num) or _are_same_device_conn(conn, seen, raw_m)
                         for seen in seen_nums
                     ):
+                        continue
+                    privacy_err = _can_actor_add_target_conn(conn, owner_num, m_num) or _can_actor_add_target_conn(conn, owner_num, raw_m)
+                    if privacy_err is not None:
+                        skipped_privacy += 1
                         continue
                     seen_nums.append(m_num)
                     is_reg = 1 if _is_registered_conn(conn, m_num) else 0
@@ -714,6 +846,9 @@ def create_spaces_router(
             finally:
                 conn.close()
 
+        if skipped_privacy > 0:
+            label = "person" if skipped_privacy == 1 else "people"
+            space["skipped_summary"] = f"Skipped {skipped_privacy} {label} due to Space privacy settings"
         member_nums = [m["member_number"] for m in space["members"]]
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
         env = _space_event_envelope(ev_id, "space_created", space, owner_num, f"Created Space \"{name}\"", now)
@@ -894,6 +1029,12 @@ def create_spaces_router(
                 ).fetchall()
                 existing_nums = [str(r["member_number"]) for r in existing_rows]
 
+                added_names: List[str] = []
+                skipped_self = False
+                skipped_existing = 0
+                skipped_blocked = 0
+                skipped_privacy = 0
+
                 for m in request.members:
                     raw_m = normalize_number(m.member_number)
                     if not raw_m:
@@ -904,13 +1045,17 @@ def create_spaces_router(
                         continue
                     ban_row = _find_ban_row(conn, space_id, m_num) or _find_ban_row(conn, space_id, raw_m)
                     if ban_row is not None:
-                        if can_unban_hint:
-                            raise HTTPException(status_code=403, detail="This person is blocked. Unblock them first.")
-                        raise HTTPException(status_code=403, detail="This person is blocked from this Space")
+                        skipped_blocked += 1
+                        continue
                     if any(
                         _are_same_device_conn(conn, ex, m_num) or _are_same_device_conn(conn, ex, raw_m)
                         for ex in existing_nums
                     ):
+                        skipped_existing += 1
+                        continue
+                    privacy_err = _can_actor_add_target_conn(conn, actor_member_num, m_num) or _can_actor_add_target_conn(conn, actor_member_num, raw_m)
+                    if privacy_err is not None:
+                        skipped_privacy += 1
                         continue
                     disp = m.display_name.strip()
                     if not disp or normalize_number(disp) == raw_m:
@@ -924,14 +1069,37 @@ def create_spaces_router(
                     )
                     existing_nums.append(m_num)
                     added_names.append(disp)
-                if not added_names and skipped_self:
-                    raise HTTPException(status_code=400, detail="You are already in this Space")
+
+                skip_parts: List[str] = []
+                if skipped_privacy > 0:
+                    skip_parts.append(f"{skipped_privacy} due to privacy settings")
+                if skipped_blocked > 0:
+                    skip_parts.append(f"{skipped_blocked} blocked" + (" (unblock first)" if can_unban_hint else ""))
+                if skipped_existing > 0:
+                    skip_parts.append(f"{skipped_existing} already in Space")
+
+                if not added_names:
+                    if skipped_privacy > 0 and skipped_blocked == 0 and skipped_existing == 0 and not skipped_self:
+                        raise HTTPException(status_code=403, detail="This person's Space privacy setting prevents adding them directly")
+                    if skipped_blocked > 0 and skipped_existing == 0 and skipped_privacy == 0:
+                        msg = "This person is blocked. Unblock them first." if can_unban_hint else "This person is blocked from this Space"
+                        raise HTTPException(status_code=403, detail=msg)
+                    if skipped_existing > 0 and skipped_privacy == 0 and skipped_blocked == 0:
+                        raise HTTPException(status_code=409, detail="Already in this Space")
+                    if skipped_self:
+                        raise HTTPException(status_code=400, detail="You are already in this Space")
+                    if skip_parts:
+                        raise HTTPException(status_code=403, detail=f"Could not add ({', '.join(skip_parts)})")
+                    raise HTTPException(status_code=400, detail="No valid participants selected")
+
                 conn.execute("UPDATE spaces SET updated_at = ? WHERE space_id = ?", (now, space_id))
                 conn.commit()
                 space = _load_space_full(conn, space_id)
             finally:
                 conn.close()
-        note = f"Added {', '.join(added_names)}" if added_names else "Members updated"
+        if skip_parts:
+            space["skipped_summary"] = f"Skipped {', '.join(skip_parts)}"
+        note = f"Added {', '.join(added_names)}"
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
         env = _space_event_envelope(ev_id, "space_members_added", space, actor_member_num, note, now)
         await _fanout([m["member_number"] for m in space["members"]], actor_member_num, env, space_id, ev_id, "space_event", now)

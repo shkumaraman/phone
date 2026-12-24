@@ -219,7 +219,10 @@ class SpacesViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             val result = spaceRepository.createSpace(name, description, members)
             _uiState.update { it.copy(isBusy = false) }
-            result.onSuccess { space ->
+            result.onSuccess { (space, skippedSummary) ->
+                if (!skippedSummary.isNullOrBlank()) {
+                    _uiState.update { it.copy(toastMessage = skippedSummary) }
+                }
                 launch(Dispatchers.Main) {
                     openSpace(space.spaceId)
                     onCreated(space.spaceId)
@@ -585,7 +588,14 @@ class SpacesViewModel @Inject constructor(
         if (spaceId.isBlank() || members.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             spaceRepository.addMembers(spaceId, members)
-                .onSuccess { _uiState.update { it.copy(toastMessage = "Members added") } }
+                .onSuccess { skippedSummary ->
+                    val msg = if (!skippedSummary.isNullOrBlank()) {
+                        "Members added · $skippedSummary"
+                    } else {
+                        "Members added"
+                    }
+                    _uiState.update { it.copy(toastMessage = msg) }
+                }
                 .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't add members") } }
         }
     }

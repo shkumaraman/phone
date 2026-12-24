@@ -1,5 +1,6 @@
 package com.ska.phone.core.webrtc.network
 
+import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 import com.ska.phone.core.webrtc.SpaceBannedMember
 import com.ska.phone.core.webrtc.SpaceEntity
 import com.ska.phone.core.webrtc.SpaceMemberEntity
@@ -33,11 +34,14 @@ data class SpaceMemberDto(
     @Json(name = "last_sent_at") val lastSentAt: Long = 0L,
     @Json(name = "joined_at") val joinedAt: Long = 0L
 ) {
-    fun toEntity(fallbackSpaceId: String): SpaceMemberEntity = SpaceMemberEntity(
-        spaceId = spaceId.ifBlank { fallbackSpaceId },
-        memberNumber = memberNumber,
-        displayName = displayName.ifBlank { memberNumber },
-        role = role.uppercase(),
+    fun toEntity(fallbackSpaceId: String): SpaceMemberEntity {
+        val normalizedNumber = IndianVirtualNumberGenerator.normalizeToE164(memberNumber)
+            .ifBlank { memberNumber.trim() }
+        return SpaceMemberEntity(
+            spaceId = spaceId.ifBlank { fallbackSpaceId },
+            memberNumber = normalizedNumber,
+            displayName = displayName.ifBlank { normalizedNumber },
+            role = role.uppercase(),
         isRegisteredOnSmsip = isRegisteredOnSmsip,
         adminCanEditInfo = adminCanEditInfo,
         adminCanDeleteMessages = adminCanDeleteMessages,
@@ -49,9 +53,10 @@ data class SpaceMemberDto(
         restrictedCanSendMessages = restrictedCanSendMessages,
         restrictedCanSendMedia = restrictedCanSendMedia,
         restrictedCanSendLinks = restrictedCanSendLinks,
-        lastSentAtMillis = lastSentAt,
-        joinedAtMillis = joinedAt
-    )
+            lastSentAtMillis = lastSentAt,
+            joinedAtMillis = joinedAt
+        )
+    }
 }
 
 @JsonClass(generateAdapter = true)
@@ -62,13 +67,19 @@ data class SpaceBannedMemberDto(
     @Json(name = "banned_by") val bannedBy: String = "",
     @Json(name = "banned_at") val bannedAt: Long = 0L
 ) {
-    fun toModel(fallbackSpaceId: String): SpaceBannedMember = SpaceBannedMember(
-        spaceId = spaceId.ifBlank { fallbackSpaceId },
-        memberNumber = memberNumber,
-        displayName = displayName.ifBlank { memberNumber },
-        bannedBy = bannedBy,
-        bannedAtMillis = bannedAt
-    )
+    fun toModel(fallbackSpaceId: String): SpaceBannedMember {
+        val normalizedNumber = IndianVirtualNumberGenerator.normalizeToE164(memberNumber)
+            .ifBlank { memberNumber.trim() }
+        val normalizedBannedBy = IndianVirtualNumberGenerator.normalizeToE164(bannedBy)
+            .ifBlank { bannedBy.trim() }
+        return SpaceBannedMember(
+            spaceId = spaceId.ifBlank { fallbackSpaceId },
+            memberNumber = normalizedNumber,
+            displayName = displayName.ifBlank { normalizedNumber },
+            bannedBy = normalizedBannedBy,
+            bannedAtMillis = bannedAt
+        )
+    }
 }
 
 @JsonClass(generateAdapter = true)
@@ -92,7 +103,8 @@ data class SpaceDto(
     @Json(name = "created_at") val createdAt: Long = 0L,
     @Json(name = "updated_at") val updatedAt: Long = 0L,
     val members: List<SpaceMemberDto> = emptyList(),
-    @Json(name = "banned_members") val bannedMembers: List<SpaceBannedMemberDto> = emptyList()
+    @Json(name = "banned_members") val bannedMembers: List<SpaceBannedMemberDto> = emptyList(),
+    @Json(name = "skipped_summary") val skippedSummary: String? = null
 ) {
     fun toEntity(
         existingAvatarLocalUri: String? = null,
@@ -101,7 +113,8 @@ data class SpaceDto(
         spaceId = spaceId,
         name = name,
         description = description,
-        ownerNumber = ownerNumber,
+        ownerNumber = IndianVirtualNumberGenerator.normalizeToE164(ownerNumber)
+            .ifBlank { ownerNumber.trim() },
         avatarTintIndex = avatarTintIndex,
         avatarLocalUri = if (avatarUpdatedAt > 0L) existingAvatarLocalUri else null,
         avatarUpdatedAtMillis = if (avatarUpdatedAt > 0L) existingAvatarUpdatedAtMillis else 0L,
@@ -235,4 +248,17 @@ data class SendSpaceMessageResponse(
 data class BanSpaceMemberRestRequest(
     @Json(name = "actor_number") val actorNumber: String,
     @Json(name = "display_name") val displayName: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class SpacePrivacyResponse(
+    @Json(name = "who_can_add") val whoCanAdd: String = "EVERYONE",
+    @Json(name = "updated_at") val updatedAt: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class UpdateSpacePrivacyRestRequest(
+    @Json(name = "actor_number") val actorNumber: String,
+    @Json(name = "device_id") val deviceId: String = "",
+    @Json(name = "who_can_add") val whoCanAdd: String
 )
