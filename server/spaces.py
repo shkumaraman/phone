@@ -105,6 +105,11 @@ class DeleteSpaceMessageRequest(BaseModel):
     timestamp: Optional[int] = None
 
 
+class BanSpaceMemberRequest(BaseModel):
+    actor_number: str
+    display_name: str = ""
+
+
 def init_space_tables(conn) -> None:
     conn.execute(
         """
@@ -172,6 +177,21 @@ def init_space_tables(conn) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_pending_space_events_to ON pending_space_events(to_number, timestamp)"
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS space_bans (
+            space_id TEXT NOT NULL,
+            member_number TEXT NOT NULL,
+            display_name TEXT NOT NULL DEFAULT '',
+            banned_by TEXT NOT NULL,
+            banned_at INTEGER NOT NULL,
+            PRIMARY KEY (space_id, member_number)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_space_bans_num ON space_bans(member_number)"
+    )
 
 
 def cleanup_stale_space_events(conn, pending_cutoff_ms: int) -> int:
@@ -193,12 +213,12 @@ def _normalize_slow_mode(val: int) -> int:
     return min(ALLOWED_SLOW_MODES, key=lambda x: abs(x - v))
 
 
-def _row_to_space_dict(row, members: List[dict]) -> dict:
+def _row_to_space_dict(row, members: List[dict], banned_members: Optional[List[dict]] = None, owner_override: Optional[str] = None) -> dict:
     return {
         "space_id": str(row["space_id"]),
         "name": str(row["name"]),
         "description": str(row["description"] or ""),
-        "owner_number": str(row["owner_number"]),
+        "owner_number": owner_override if owner_override else str(row["owner_number"]),
         "avatar_tint_index": int(row["avatar_tint_index"] or 0),
         "can_send_messages": bool(row["can_send_messages"]),
         "can_send_media": bool(row["can_send_media"]),
@@ -213,6 +233,7 @@ def _row_to_space_dict(row, members: List[dict]) -> dict:
         "created_at": int(row["created_at"]),
         "updated_at": int(row["updated_at"]),
         "members": members,
+        "banned_members": banned_members if banned_members is not None else [],
     }
 
 
@@ -247,10 +268,21 @@ def create_spaces_router(
     resolve_peer_status: Callable[[str], dict],
     resolve_device_numbers_for_identity: Callable[[str, Optional[str]], List[str]],
     are_same_device: Callable[[str, str], bool],
+    resolve_primary_virtual_number: Optional[Callable[[str], str]] = None,
     manager,
     send_fcm_data: Callable[..., bool],
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1/spaces", tags=["spaces"])
+
+    def _to_virtual(raw: str) -> str:
+        norm = normalize_number(raw)
+        if not norm:
+            return ""
+        if resolve_primary_virtual_number is not None:
+            resolved = normalize_number(resolve_primary_virtual_number(norm))
+            if resolved:
+                return resolved
+        return norm
 
     def _is_registered(num: str) -> bool:
         peer = resolve_peer_status(num)
@@ -268,16 +300,65 @@ def create_spaces_router(
             """,
             (space_id,),
         ).fetchall()
-        members = [_row_to_member_dict(r, live_registered=_is_registered(str(r["member_number"]))) for r in member_rows]
-        return _row_to_space_dict(row, members)
+        members: List[dict] = []
+        seen_virtual = set()
+        for r in member_rows:
+            resolved_num = _to_virtual(str(r["member_number"]))
+            if resolved_num in seen_virtual:
+                continue
+            seen_virtual.add(resolved_num)
+            m_dict = _row_to_member_dict(r, live_registered=_is_registered(resolved_num))
+            m_dict["member_number"] = resolved_num
+            if not m_dict["display_name"] or m_dict["display_name"] == str(r["member_number"]):
+                m_dict["display_name"] = resolved_num
+            members.append(m_dict)
+        ban_rows = conn.execute(
+            """
+            SELECT * FROM space_bans
+            WHERE space_id = ?
+            ORDER BY banned_at DESC
+            """,
+            (space_id,),
+        ).fetchall()
+        banned_members = [
+            {
+                "space_id": str(b["space_id"]),
+                "member_number": _to_virtual(str(b["member_number"])),
+                "display_name": str(b["display_name"] or _to_virtual(str(b["member_number"]))),
+                "banned_by": _to_virtual(str(b["banned_by"])),
+                "banned_at": int(b["banned_at"] or 0),
+            }
+            for b in ban_rows
+        ]
+        owner_virtual = _to_virtual(str(row["owner_number"]))
+        return _row_to_space_dict(row, members, banned_members=banned_members, owner_override=owner_virtual)
 
     def _find_actor_member(conn, space_id: str, actor_num: str):
         candidates = resolve_device_numbers_for_identity(actor_num, None)
-        if actor_num not in candidates:
+        v_num = _to_virtual(actor_num)
+        if v_num and v_num not in candidates:
+            candidates.insert(0, v_num)
+        if actor_num and actor_num not in candidates:
             candidates.append(actor_num)
         for cand in candidates:
             row = conn.execute(
                 "SELECT * FROM space_members WHERE space_id = ? AND member_number = ?",
+                (space_id, cand),
+            ).fetchone()
+            if row is not None:
+                return row
+        return None
+
+    def _find_ban_row(conn, space_id: str, member_num: str):
+        candidates = resolve_device_numbers_for_identity(member_num, None)
+        v_num = _to_virtual(member_num)
+        if v_num and v_num not in candidates:
+            candidates.insert(0, v_num)
+        if member_num and member_num not in candidates:
+            candidates.append(member_num)
+        for cand in candidates:
+            row = conn.execute(
+                "SELECT * FROM space_bans WHERE space_id = ? AND member_number = ?",
                 (space_id, cand),
             ).fetchone()
             if row is not None:
@@ -462,7 +543,7 @@ def create_spaces_router(
 
     @router.post("")
     async def create_space(request: CreateSpaceRequest):
-        owner_num = normalize_number(request.owner_number)
+        owner_num = _to_virtual(request.owner_number)
         name = request.name.strip()
         if not owner_num or not name:
             raise HTTPException(status_code=400, detail="Space name and owner number are required")
@@ -473,9 +554,12 @@ def create_spaces_router(
         with db_lock:
             conn = get_db()
             try:
+                existing = conn.execute("SELECT 1 FROM spaces WHERE space_id = ?", (space_id,)).fetchone()
+                if existing is not None:
+                    raise HTTPException(status_code=409, detail="Space ID already exists")
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO spaces (
+                    INSERT INTO spaces (
                         space_id, name, description, owner_number, avatar_tint_index,
                         can_send_messages, can_send_media, can_send_links,
                         can_add_members, can_edit_info, can_pin_messages,
@@ -499,9 +583,12 @@ def create_spaces_router(
                         now,
                     ),
                 )
+                owner_name = request.owner_name.strip()
+                if not owner_name or normalize_number(owner_name) == normalize_number(request.owner_number):
+                    owner_name = owner_num
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO space_members (
+                    INSERT INTO space_members (
                         space_id, member_number, display_name, role, is_registered_on_smsip,
                         admin_can_edit_info, admin_can_delete_messages, admin_can_restrict_members,
                         admin_can_pin_messages, admin_can_add_members, admin_can_manage_rules,
@@ -509,22 +596,28 @@ def create_spaces_router(
                         restricted_can_send_links, last_sent_at, joined_at
                     ) VALUES (?, ?, ?, 'OWNER', ?, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, ?)
                     """,
-                    (space_id, owner_num, request.owner_name.strip() or owner_num, 1 if _is_registered(owner_num) else 0, now),
+                    (space_id, owner_num, owner_name, 1 if _is_registered(owner_num) else 0, now),
                 )
-                seen_nums = {owner_num}
+                seen_nums = [owner_num]
                 for m in request.members:
-                    m_num = normalize_number(m.member_number)
-                    if not m_num or m_num in seen_nums:
+                    raw_m = normalize_number(m.member_number)
+                    if not raw_m:
                         continue
-                    seen_nums.add(m_num)
+                    m_num = _to_virtual(raw_m)
+                    if any(are_same_device(seen, m_num) or are_same_device(seen, raw_m) for seen in seen_nums):
+                        continue
+                    seen_nums.append(m_num)
                     is_reg = 1 if _is_registered(m_num) else 0
+                    m_disp = m.display_name.strip()
+                    if not m_disp or normalize_number(m_disp) == raw_m:
+                        m_disp = m_num
                     conn.execute(
                         """
-                        INSERT OR REPLACE INTO space_members (
+                        INSERT INTO space_members (
                             space_id, member_number, display_name, role, is_registered_on_smsip, joined_at
                         ) VALUES (?, ?, ?, 'MEMBER', ?, ?)
                         """,
-                        (space_id, m_num, m.display_name.strip() or m_num, is_reg, now),
+                        (space_id, m_num, m_disp, is_reg, now),
                     )
                 conn.commit()
                 space = _load_space_full(conn, space_id)
@@ -573,6 +666,7 @@ def create_spaces_router(
                 )
                 if not allowed:
                     raise HTTPException(status_code=403, detail="You do not have permission to edit Space info")
+                actor_member_num = _to_virtual(str(actor["member_number"]))
                 conn.execute(
                     "UPDATE spaces SET name = ?, description = ?, updated_at = ? WHERE space_id = ?",
                     (name, request.description.strip(), now, space_id),
@@ -582,8 +676,8 @@ def create_spaces_router(
             finally:
                 conn.close()
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
-        env = _space_event_envelope(ev_id, "space_updated", space, actor_num, f"Updated Space info", now)
-        await _fanout([m["member_number"] for m in space["members"]], actor_num, env, space_id, ev_id, "space_event", now)
+        env = _space_event_envelope(ev_id, "space_updated", space, actor_member_num, "Updated Space info", now)
+        await _fanout([m["member_number"] for m in space["members"]], actor_member_num, env, space_id, ev_id, "space_event", now)
         return space
 
     @router.put("/{space_id}/rules")
@@ -629,13 +723,14 @@ def create_spaces_router(
                         space_id,
                     ),
                 )
+                actor_member_num = _to_virtual(str(actor["member_number"]))
                 conn.commit()
                 space = _load_space_full(conn, space_id)
             finally:
                 conn.close()
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
-        env = _space_event_envelope(ev_id, "space_rules_updated", space, actor_num, "Space rules updated", now)
-        await _fanout([m["member_number"] for m in space["members"]], actor_num, env, space_id, ev_id, "space_event", now)
+        env = _space_event_envelope(ev_id, "space_rules_updated", space, actor_member_num, "Space rules updated", now)
+        await _fanout([m["member_number"] for m in space["members"]], actor_member_num, env, space_id, ev_id, "space_event", now)
         return space
 
     @router.post("/{space_id}/members")
@@ -643,6 +738,7 @@ def create_spaces_router(
         actor_num = normalize_number(request.actor_number)
         now = _now_ms()
         added_names: List[str] = []
+        skipped_self = False
         with db_lock:
             conn = get_db()
             try:
@@ -652,6 +748,7 @@ def create_spaces_router(
                 actor = _find_actor_member(conn, space_id, actor_num)
                 if actor is None:
                     raise HTTPException(status_code=403, detail="Not a member of this Space")
+                actor_member_num = _to_virtual(str(actor["member_number"]))
                 role = str(actor["role"]).upper()
                 allowed = (
                     role == "OWNER"
@@ -660,17 +757,31 @@ def create_spaces_router(
                 )
                 if not allowed:
                     raise HTTPException(status_code=403, detail="You do not have permission to add members")
+                can_unban_hint = role == "OWNER" or (role == "ADMIN" and bool(actor["admin_can_restrict_members"]))
+                existing_rows = conn.execute(
+                    "SELECT member_number FROM space_members WHERE space_id = ?",
+                    (space_id,),
+                ).fetchall()
+                existing_nums = [str(r["member_number"]) for r in existing_rows]
+
                 for m in request.members:
-                    m_num = normalize_number(m.member_number)
-                    if not m_num:
+                    raw_m = normalize_number(m.member_number)
+                    if not raw_m:
                         continue
-                    exists = conn.execute(
-                        "SELECT 1 FROM space_members WHERE space_id = ? AND member_number = ?",
-                        (space_id, m_num),
-                    ).fetchone()
-                    if exists:
+                    m_num = _to_virtual(raw_m)
+                    if are_same_device(actor_member_num, m_num) or are_same_device(actor_num, raw_m):
+                        skipped_self = True
                         continue
-                    disp = m.display_name.strip() or m_num
+                    ban_row = _find_ban_row(conn, space_id, m_num) or _find_ban_row(conn, space_id, raw_m)
+                    if ban_row is not None:
+                        if can_unban_hint:
+                            raise HTTPException(status_code=403, detail="This person is blocked. Unblock them first.")
+                        raise HTTPException(status_code=403, detail="This person is blocked from this Space")
+                    if any(are_same_device(ex, m_num) or are_same_device(ex, raw_m) for ex in existing_nums):
+                        continue
+                    disp = m.display_name.strip()
+                    if not disp or normalize_number(disp) == raw_m:
+                        disp = m_num
                     conn.execute(
                         """
                         INSERT INTO space_members (space_id, member_number, display_name, role, is_registered_on_smsip, joined_at)
@@ -678,7 +789,10 @@ def create_spaces_router(
                         """,
                         (space_id, m_num, disp, 1 if _is_registered(m_num) else 0, now),
                     )
+                    existing_nums.append(m_num)
                     added_names.append(disp)
+                if not added_names and skipped_self:
+                    raise HTTPException(status_code=400, detail="You are already in this Space")
                 conn.execute("UPDATE spaces SET updated_at = ? WHERE space_id = ?", (now, space_id))
                 conn.commit()
                 space = _load_space_full(conn, space_id)
@@ -686,8 +800,8 @@ def create_spaces_router(
                 conn.close()
         note = f"Added {', '.join(added_names)}" if added_names else "Members updated"
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
-        env = _space_event_envelope(ev_id, "space_members_added", space, actor_num, note, now)
-        await _fanout([m["member_number"] for m in space["members"]], actor_num, env, space_id, ev_id, "space_event", now)
+        env = _space_event_envelope(ev_id, "space_members_added", space, actor_member_num, note, now)
+        await _fanout([m["member_number"] for m in space["members"]], actor_member_num, env, space_id, ev_id, "space_event", now)
         return space
 
     @router.delete("/{space_id}/members/{member_number}")
@@ -695,11 +809,12 @@ def create_spaces_router(
         actor_num = normalize_number(actor_number)
         target_num = normalize_number(member_number)
         now = _now_ms()
-        is_self_leave = are_same_device(actor_num, target_num)
         space_deleted = False
         remaining_targets: List[str] = []
         space_payload: Optional[dict] = None
         removed_name = target_num
+        actor_member_num = _to_virtual(actor_num)
+        is_self_leave = are_same_device(actor_num, target_num)
 
         with db_lock:
             conn = get_db()
@@ -708,15 +823,16 @@ def create_spaces_router(
                 if s_row is None:
                     raise HTTPException(status_code=404, detail="Space not found")
                 actor = _find_actor_member(conn, space_id, actor_num)
-                target = conn.execute(
-                    "SELECT * FROM space_members WHERE space_id = ? AND member_number = ?",
-                    (space_id, target_num),
-                ).fetchone()
+                target = _find_actor_member(conn, space_id, target_num)
                 if actor is None:
                     raise HTTPException(status_code=403, detail="Not a member of this Space")
                 if target is None:
                     raise HTTPException(status_code=404, detail="Member not found")
-                removed_name = str(target["display_name"] or target_num)
+                actor_member_num = _to_virtual(str(actor["member_number"]))
+                db_target_num = str(target["member_number"])
+                target_virtual = _to_virtual(db_target_num)
+                is_self_leave = are_same_device(actor_member_num, db_target_num) or str(actor["member_number"]) == db_target_num
+                removed_name = str(target["display_name"] or target_virtual)
                 actor_role = str(actor["role"]).upper()
                 target_role = str(target["role"]).upper()
 
@@ -726,6 +842,8 @@ def create_spaces_router(
                         raise HTTPException(status_code=409, detail="Transfer ownership before leaving this Space")
                     if target_role == "OWNER" and len(all_members) <= 1:
                         conn.execute("DELETE FROM space_members WHERE space_id = ?", (space_id,))
+                        conn.execute("DELETE FROM space_bans WHERE space_id = ?", (space_id,))
+                        conn.execute("DELETE FROM pending_space_events WHERE space_id = ?", (space_id,))
                         conn.execute("DELETE FROM spaces WHERE space_id = ?", (space_id,))
                         conn.commit()
                         space_deleted = True
@@ -741,12 +859,12 @@ def create_spaces_router(
                 if not space_deleted:
                     conn.execute(
                         "DELETE FROM space_members WHERE space_id = ? AND member_number = ?",
-                        (space_id, target_num),
+                        (space_id, db_target_num),
                     )
                     conn.execute("UPDATE spaces SET updated_at = ? WHERE space_id = ?", (now, space_id))
                     conn.commit()
                     space_payload = _load_space_full(conn, space_id)
-                    remaining_targets = [m["member_number"] for m in space_payload["members"]] + [target_num]
+                    remaining_targets = [m["member_number"] for m in space_payload["members"]] + [target_virtual]
             finally:
                 conn.close()
 
@@ -755,8 +873,104 @@ def create_spaces_router(
 
         note = f"{removed_name} left the Space" if is_self_leave else f"Removed {removed_name}"
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
-        env = _space_event_envelope(ev_id, "space_member_removed", space_payload, actor_num, note, now)
-        await _fanout(remaining_targets, actor_num, env, space_id, ev_id, "space_event", now)
+        env = _space_event_envelope(ev_id, "space_member_removed", space_payload, actor_member_num, note, now)
+        await _fanout(remaining_targets, actor_member_num, env, space_id, ev_id, "space_event", now)
+        return space_payload
+
+    @router.post("/{space_id}/members/{member_number}/ban")
+    async def ban_space_member(space_id: str, member_number: str, request: BanSpaceMemberRequest):
+        actor_num = normalize_number(request.actor_number)
+        raw_target = normalize_number(member_number)
+        target_virtual = _to_virtual(raw_target)
+        if not target_virtual:
+            raise HTTPException(status_code=400, detail="Valid member number is required")
+        now = _now_ms()
+        banned_name = request.display_name.strip() or target_virtual
+        with db_lock:
+            conn = get_db()
+            try:
+                s_row = conn.execute("SELECT * FROM spaces WHERE space_id = ?", (space_id,)).fetchone()
+                if s_row is None:
+                    raise HTTPException(status_code=404, detail="Space not found")
+                actor = _find_actor_member(conn, space_id, actor_num)
+                if actor is None:
+                    raise HTTPException(status_code=403, detail="Not a member of this Space")
+                actor_member_num = _to_virtual(str(actor["member_number"]))
+                if are_same_device(actor_member_num, target_virtual) or are_same_device(actor_num, raw_target):
+                    raise HTTPException(status_code=400, detail="You cannot block yourself")
+                target = _find_actor_member(conn, space_id, raw_target)
+                actor_role = str(actor["role"]).upper()
+                if target is not None:
+                    target_role = str(target["role"]).upper()
+                    if target_role == "OWNER":
+                        raise HTTPException(status_code=403, detail="The owner cannot be blocked")
+                    allowed = actor_role == "OWNER" or (
+                        actor_role == "ADMIN" and bool(actor["admin_can_restrict_members"]) and target_role == "MEMBER"
+                    )
+                    if not allowed:
+                        raise HTTPException(status_code=403, detail="You do not have permission to block this member")
+                    banned_name = str(target["display_name"] or request.display_name.strip() or target_virtual)
+                    conn.execute(
+                        "DELETE FROM space_members WHERE space_id = ? AND member_number = ?",
+                        (space_id, str(target["member_number"])),
+                    )
+                else:
+                    allowed = actor_role == "OWNER" or (actor_role == "ADMIN" and bool(actor["admin_can_restrict_members"]))
+                    if not allowed:
+                        raise HTTPException(status_code=403, detail="You do not have permission to block users")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO space_bans (space_id, member_number, display_name, banned_by, banned_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (space_id, target_virtual, banned_name, actor_member_num, now),
+                )
+                conn.execute("UPDATE spaces SET updated_at = ? WHERE space_id = ?", (now, space_id))
+                conn.commit()
+                space_payload = _load_space_full(conn, space_id)
+                targets = [m["member_number"] for m in space_payload["members"]] + [target_virtual]
+            finally:
+                conn.close()
+        ev_id = f"ev_{uuid.uuid4().hex[:12]}"
+        env = _space_event_envelope(ev_id, "space_member_banned", space_payload, actor_member_num, f"Blocked {banned_name}", now)
+        await _fanout(targets, actor_member_num, env, space_id, ev_id, "space_event", now)
+        return space_payload
+
+    @router.delete("/{space_id}/bans/{member_number}")
+    async def unban_space_member(space_id: str, member_number: str, actor_number: str = Query(...)):
+        actor_num = normalize_number(actor_number)
+        raw_target = normalize_number(member_number)
+        now = _now_ms()
+        with db_lock:
+            conn = get_db()
+            try:
+                s_row = conn.execute("SELECT * FROM spaces WHERE space_id = ?", (space_id,)).fetchone()
+                if s_row is None:
+                    raise HTTPException(status_code=404, detail="Space not found")
+                actor = _find_actor_member(conn, space_id, actor_num)
+                if actor is None:
+                    raise HTTPException(status_code=403, detail="Not a member of this Space")
+                actor_member_num = _to_virtual(str(actor["member_number"]))
+                actor_role = str(actor["role"]).upper()
+                allowed = actor_role == "OWNER" or (actor_role == "ADMIN" and bool(actor["admin_can_restrict_members"]))
+                if not allowed:
+                    raise HTTPException(status_code=403, detail="You do not have permission to unblock users")
+                ban_row = _find_ban_row(conn, space_id, raw_target)
+                if ban_row is None:
+                    raise HTTPException(status_code=404, detail="User is not blocked")
+                unbanned_name = str(ban_row["display_name"] or _to_virtual(str(ban_row["member_number"])))
+                conn.execute(
+                    "DELETE FROM space_bans WHERE space_id = ? AND member_number = ?",
+                    (space_id, str(ban_row["member_number"])),
+                )
+                conn.execute("UPDATE spaces SET updated_at = ? WHERE space_id = ?", (now, space_id))
+                conn.commit()
+                space_payload = _load_space_full(conn, space_id)
+            finally:
+                conn.close()
+        ev_id = f"ev_{uuid.uuid4().hex[:12]}"
+        env = _space_event_envelope(ev_id, "space_member_unbanned", space_payload, actor_member_num, f"Unblocked {unbanned_name}", now)
+        await _fanout([m["member_number"] for m in space_payload["members"]], actor_member_num, env, space_id, ev_id, "space_event", now)
         return space_payload
 
     @router.put("/{space_id}/members/{member_number}/role")
@@ -774,12 +988,13 @@ def create_spaces_router(
                 if s_row is None:
                     raise HTTPException(status_code=404, detail="Space not found")
                 actor = _find_actor_member(conn, space_id, actor_num)
-                target = conn.execute(
-                    "SELECT * FROM space_members WHERE space_id = ? AND member_number = ?",
-                    (space_id, target_num),
-                ).fetchone()
+                target = _find_actor_member(conn, space_id, target_num)
                 if actor is None or target is None:
                     raise HTTPException(status_code=404, detail="Member not found")
+                actor_member_num = _to_virtual(str(actor["member_number"]))
+                db_target_num = str(target["member_number"])
+                if are_same_device(actor_member_num, db_target_num):
+                    raise HTTPException(status_code=400, detail="You cannot modify your own role")
                 actor_role = str(actor["role"]).upper()
                 target_role = str(target["role"]).upper()
                 if target_role == "OWNER":
@@ -821,13 +1036,13 @@ def create_spaces_router(
                         1 if request.restricted_can_send_media else 0,
                         1 if request.restricted_can_send_links else 0,
                         space_id,
-                        target_num,
+                        db_target_num,
                     ),
                 )
                 conn.execute("UPDATE spaces SET updated_at = ? WHERE space_id = ?", (now, space_id))
                 conn.commit()
                 space = _load_space_full(conn, space_id)
-                t_name = str(target["display_name"] or target_num)
+                t_name = str(target["display_name"] or _to_virtual(db_target_num))
             finally:
                 conn.close()
         note = (
@@ -835,8 +1050,8 @@ def create_spaces_router(
             else (f"Updated permissions for {t_name}" if request.is_restricted else f"Updated role for {t_name}")
         )
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
-        env = _space_event_envelope(ev_id, "space_member_role_updated", space, actor_num, note, now)
-        await _fanout([m["member_number"] for m in space["members"]], actor_num, env, space_id, ev_id, "space_event", now)
+        env = _space_event_envelope(ev_id, "space_member_role_updated", space, actor_member_num, note, now)
+        await _fanout([m["member_number"] for m in space["members"]], actor_member_num, env, space_id, ev_id, "space_event", now)
         return space
 
     @router.post("/{space_id}/transfer-ownership")
@@ -853,16 +1068,18 @@ def create_spaces_router(
                 actor = _find_actor_member(conn, space_id, actor_num)
                 if actor is None or str(actor["role"]).upper() != "OWNER":
                     raise HTTPException(status_code=403, detail="Only the current owner can transfer ownership")
-                target = conn.execute(
-                    "SELECT * FROM space_members WHERE space_id = ? AND member_number = ?",
-                    (space_id, new_owner_num),
-                ).fetchone()
+                target = _find_actor_member(conn, space_id, new_owner_num)
                 if target is None:
                     raise HTTPException(status_code=404, detail="New owner must be an existing member")
                 old_owner_num = str(actor["member_number"])
+                db_new_owner_num = str(target["member_number"])
+                if are_same_device(old_owner_num, db_new_owner_num):
+                    raise HTTPException(status_code=400, detail="You are already the owner")
+                actor_member_num = _to_virtual(old_owner_num)
+                new_owner_virtual = _to_virtual(db_new_owner_num)
                 conn.execute(
                     "UPDATE spaces SET owner_number = ?, updated_at = ? WHERE space_id = ?",
-                    (new_owner_num, now, space_id),
+                    (new_owner_virtual, now, space_id),
                 )
                 conn.execute(
                     """
@@ -892,16 +1109,16 @@ def create_spaces_router(
                         is_restricted = 0
                     WHERE space_id = ? AND member_number = ?
                     """,
-                    (space_id, new_owner_num),
+                    (space_id, db_new_owner_num),
                 )
                 conn.commit()
                 space = _load_space_full(conn, space_id)
-                new_owner_name = str(target["display_name"] or new_owner_num)
+                new_owner_name = str(target["display_name"] or new_owner_virtual)
             finally:
                 conn.close()
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
-        env = _space_event_envelope(ev_id, "space_ownership_transferred", space, actor_num, f"Ownership transferred to {new_owner_name}", now)
-        await _fanout([m["member_number"] for m in space["members"]], actor_num, env, space_id, ev_id, "space_event", now)
+        env = _space_event_envelope(ev_id, "space_ownership_transferred", space, actor_member_num, f"Ownership transferred to {new_owner_name}", now)
+        await _fanout([m["member_number"] for m in space["members"]], actor_member_num, env, space_id, ev_id, "space_event", now)
         return space
 
     @router.put("/{space_id}/pin")
@@ -939,14 +1156,15 @@ def create_spaces_router(
                     """,
                     (msg_id, preview, sender_name, now, space_id),
                 )
+                actor_member_num = _to_virtual(str(actor["member_number"]))
                 conn.commit()
                 space = _load_space_full(conn, space_id)
             finally:
                 conn.close()
         note = "Pinned a message" if msg_id else "Unpinned message"
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
-        env = _space_event_envelope(ev_id, "space_pinned_updated", space, actor_num, note, now)
-        await _fanout([m["member_number"] for m in space["members"]], actor_num, env, space_id, ev_id, "space_event", now)
+        env = _space_event_envelope(ev_id, "space_pinned_updated", space, actor_member_num, note, now)
+        await _fanout([m["member_number"] for m in space["members"]], actor_member_num, env, space_id, ev_id, "space_event", now)
         return space
 
     @router.post("/{space_id}/messages")
@@ -1001,15 +1219,16 @@ def create_spaces_router(
                     "SELECT member_number FROM space_members WHERE space_id = ?",
                     (space_id,),
                 ).fetchall()
-                targets = [str(r["member_number"]) for r in member_rows]
-                sender_name = request.sender_name.strip() or str(sender["display_name"] or sender_num)
+                targets = [_to_virtual(str(r["member_number"])) for r in member_rows]
+                sender_virtual = _to_virtual(str(sender["member_number"]))
+                sender_name = request.sender_name.strip() or str(sender["display_name"] or sender_virtual)
             finally:
                 conn.close()
 
         envelope = {
             "type": "space_message",
             "id": msg_id,
-            "from": sender_num,
+            "from": sender_virtual,
             "to": space_id,
             "status": sender_name,
             "body": request.body,
@@ -1019,7 +1238,7 @@ def create_spaces_router(
         }
         delivery = await _fanout(
             targets=targets,
-            actor_num=sender_num,
+            actor_num=sender_virtual,
             envelope=envelope,
             space_id=space_id,
             event_id=msg_id,
@@ -1060,19 +1279,20 @@ def create_spaces_router(
                     "SELECT member_number FROM space_members WHERE space_id = ?",
                     (space_id,),
                 ).fetchall()
-                targets = [str(r["member_number"]) for r in member_rows]
+                actor_member_num = _to_virtual(str(actor["member_number"]))
+                targets = [_to_virtual(str(r["member_number"])) for r in member_rows]
             finally:
                 conn.close()
         envelope = {
             "type": "space_message_deleted",
             "id": msg_id,
-            "from": actor_num,
+            "from": actor_member_num,
             "to": space_id,
             "timestamp": now,
         }
         await _fanout(
             targets=targets,
-            actor_num=actor_num,
+            actor_num=actor_member_num,
             envelope=envelope,
             space_id=space_id,
             event_id=f"sdel_{msg_id}",

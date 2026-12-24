@@ -106,6 +106,19 @@ class PhoneFirebaseMessagingService : FirebaseMessagingService() {
                 val label = if (duration > 0) "New voicemail (${duration}s) from $displayFrom" else "New voicemail from $displayFrom"
                 postGenericNotification("VoIP Voicemail", label)
             }
+            "space_event", "space_message_deleted" -> {
+                serviceScope.launch {
+                    webRtcCoordinator.syncSpaces()
+                }
+            }
+            "space_message" -> {
+                val senderName = data["sender_name"].orEmpty().ifBlank { "Space message" }
+                val preview = data["body"].orEmpty().ifBlank { "New message in Space" }
+                serviceScope.launch {
+                    webRtcCoordinator.syncSpaces()
+                }
+                postGenericNotification(senderName, preview)
+            }
             else -> {
                 val title = message.notification?.title ?: data["title"].orEmpty().ifBlank { getString(R.string.app_name) }
                 val body = message.notification?.body ?: data["body"].orEmpty()

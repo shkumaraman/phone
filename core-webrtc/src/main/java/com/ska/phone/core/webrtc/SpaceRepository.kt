@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Base64
 import com.ska.phone.core.webrtc.network.AddSpaceMembersRestRequest
+import com.ska.phone.core.webrtc.network.BanSpaceMemberRestRequest
 import com.ska.phone.core.webrtc.network.CreateSpaceRestRequest
 import com.ska.phone.core.webrtc.network.DeleteSpaceMessageRestRequest
 import com.ska.phone.core.webrtc.network.PinSpaceMessageRestRequest
@@ -148,12 +149,17 @@ class SpaceRepository @Inject constructor(
         if (!networkMonitor.checkCurrentlyOnline()) {
             return Result.failure(IllegalStateException("Internet connection required to create a Space"))
         }
+        val ownNums = prefs.ownVoipIdentities()
         val memberDtos = members.map { (num, disp) ->
             SpaceMemberInputDto(
                 memberNumber = IndianVirtualNumberGenerator.normalizeToE164(num),
                 displayName = disp.trim().ifBlank { num }
             )
-        }.filter { it.memberNumber.isNotBlank() }
+        }.filter { it.memberNumber.isNotBlank() && it.memberNumber !in ownNums }
+            .distinctBy { it.memberNumber }
+        if (memberDtos.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Select at least one other participant"))
+        }
 
         return runCatching {
             val dto = apiFor(prefs.signalingRestUrl).createSpace(
@@ -220,13 +226,15 @@ class SpaceRepository @Inject constructor(
 
     suspend fun addMembers(spaceId: String, members: List<Pair<String, String>>): Result<Unit> {
         val prefs = preferencesDataStore.ensureProvisioned()
+        val ownNums = prefs.ownVoipIdentities()
         val inputs = members.map { (num, disp) ->
             SpaceMemberInputDto(
                 memberNumber = IndianVirtualNumberGenerator.normalizeToE164(num),
                 displayName = disp.trim().ifBlank { num }
             )
-        }.filter { it.memberNumber.isNotBlank() }
-        if (inputs.isEmpty()) return Result.success(Unit)
+        }.filter { it.memberNumber.isNotBlank() && it.memberNumber !in ownNums }
+            .distinctBy { it.memberNumber }
+        if (inputs.isEmpty()) return Result.failure(IllegalArgumentException("You are already in this Space"))
         return runCatching {
             val dto = apiFor(prefs.signalingRestUrl).addSpaceMembers(
                 spaceId,
@@ -251,6 +259,37 @@ class SpaceRepository @Inject constructor(
             )
             persistSpaceDto(dto)
             addSystemEvent(spaceId, "Removed member")
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun banMember(spaceId: String, memberNumber: String, displayName: String = ""): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val targetNorm = IndianVirtualNumberGenerator.normalizeToE164(memberNumber)
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).banSpaceMember(
+                spaceId = spaceId,
+                memberNumber = targetNorm,
+                request = BanSpaceMemberRestRequest(
+                    actorNumber = prefs.virtualNumber,
+                    displayName = displayName
+                )
+            )
+            persistSpaceDto(dto)
+            addSystemEvent(spaceId, "Blocked ${displayName.ifBlank { "member" }}")
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun unbanMember(spaceId: String, memberNumber: String): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val targetNorm = IndianVirtualNumberGenerator.normalizeToE164(memberNumber)
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).unbanSpaceMember(
+                spaceId = spaceId,
+                memberNumber = targetNorm,
+                actorNumber = prefs.virtualNumber
+            )
+            persistSpaceDto(dto)
+            addSystemEvent(spaceId, "Unblocked member")
         }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
     }
 
@@ -485,7 +524,7 @@ class SpaceRepository @Inject constructor(
                 val adapter = moshi.adapter(SpaceDto::class.java)
                 val dto = runCatching { adapter.fromJson(spaceJson.toString()) }.getOrNull() ?: return
                 val stillMember = dto.members.any { it.memberNumber in ownNums }
-                if (eventType == "space_member_removed" && !stillMember) {
+                if ((eventType == "space_member_removed" || eventType == "space_member_banned") && !stillMember) {
                     spaceMessageDao.deleteAllForSpace(dto.spaceId)
                     spaceMemberDao.deleteAllForSpace(dto.spaceId)
                     spaceDao.deleteById(dto.spaceId)

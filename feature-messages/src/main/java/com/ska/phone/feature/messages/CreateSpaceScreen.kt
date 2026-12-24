@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.DeviceContact
 import com.ska.phone.core.telecom.normalizePhoneNumber
+import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 import com.ska.phone.core.webrtc.network.PeerAvailability
 
@@ -69,7 +71,8 @@ fun CreateSpaceScreen(
     onCheckSmsipStatus: (String) -> Unit,
     onCreateSpace: (name: String, description: String, members: List<Pair<String, String>>) -> Unit,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    ownNumbers: Set<String> = emptySet()
 ) {
     BackHandler(onBack = onBack)
 
@@ -78,24 +81,51 @@ fun CreateSpaceScreen(
     var searchQuery by remember { mutableStateOf("") }
     val selected = remember { mutableStateMapOf<String, String>() }
 
+    val cleanOwnNumbers = remember(ownNumbers) {
+        ownNumbers.map { IndianVirtualNumberGenerator.normalizeToE164(it) }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
+
+    fun isOwnNumber(raw: String): Boolean {
+        val norm = IndianVirtualNumberGenerator.normalizeToE164(raw)
+        if (norm.isBlank()) return false
+        return cleanOwnNumbers.any { it == norm || phoneNumbersMatch(it, raw) }
+    }
+
+    fun firstSelectableNumber(contact: DeviceContact): String {
+        return contact.numbers
+            .map { it.number }
+            .firstOrNull { it.isNotBlank() && !isOwnNumber(it) }
+            .orEmpty()
+    }
+
     val trimmedQuery = searchQuery.trim()
-    val filteredContacts = remember(contacts, trimmedQuery) {
-        if (trimmedQuery.isEmpty()) contacts
+    val queryIsOwnNumber = remember(trimmedQuery, cleanOwnNumbers) {
+        trimmedQuery.count { it.isDigit() } >= 7 && isOwnNumber(trimmedQuery)
+    }
+
+    val filteredContacts = remember(contacts, trimmedQuery, cleanOwnNumbers) {
+        val nonSelf = contacts.filter { c -> firstSelectableNumber(c).isNotBlank() }
+        if (trimmedQuery.isEmpty()) nonSelf
         else {
             val normQ = normalizePhoneNumber(trimmedQuery)
-            contacts.filter { c ->
+            nonSelf.filter { c ->
                 c.displayName.contains(trimmedQuery, ignoreCase = true) ||
                     c.numbers.any { n ->
-                        n.number.contains(trimmedQuery, ignoreCase = true) ||
-                            (normQ.isNotEmpty() && normalizePhoneNumber(n.number).contains(normQ))
+                        !isOwnNumber(n.number) && (
+                            n.number.contains(trimmedQuery, ignoreCase = true) ||
+                                (normQ.isNotEmpty() && normalizePhoneNumber(n.number).contains(normQ))
+                            )
                     }
             }
         }
     }
 
-    val canAddManualNumber = remember(trimmedQuery, contacts) {
+    val canAddManualNumber = remember(trimmedQuery, contacts, queryIsOwnNumber, cleanOwnNumbers) {
         trimmedQuery.count { it.isDigit() } >= 7 &&
-            contacts.none { c -> c.numbers.any { normalizePhoneNumber(it.number) == normalizePhoneNumber(trimmedQuery) } }
+            !queryIsOwnNumber &&
+            contacts.none { c -> c.numbers.any { phoneNumbersMatch(it.number, trimmedQuery) } }
     }
 
     val unregisteredCount = remember(selected.keys.toList(), smsipStatuses) {
@@ -106,6 +136,7 @@ fun CreateSpaceScreen(
     }
 
     fun toggleMember(rawNumber: String, displayName: String) {
+        if (isOwnNumber(rawNumber)) return
         val norm = IndianVirtualNumberGenerator.normalizeToE164(rawNumber)
         if (norm.isBlank()) return
         if (selected.containsKey(norm)) {
@@ -317,7 +348,13 @@ fun CreateSpaceScreen(
             TextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search contacts or enter number") },
+                placeholder = {
+                    Text(
+                        text = "Search or enter number",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
@@ -327,6 +364,7 @@ fun CreateSpaceScreen(
                     }
                 },
                 singleLine = true,
+                maxLines = 1,
                 colors = TextFieldDefaults.colors(
                     focusedContainerColor = Color.Transparent,
                     unfocusedContainerColor = Color.Transparent,
@@ -335,6 +373,7 @@ fun CreateSpaceScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 50.dp)
                     .testTag("create_space_search_input")
             )
         }
@@ -346,6 +385,44 @@ fun CreateSpaceScreen(
             contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            if (queryIsOwnNumber) {
+                item(key = "own_number_notice") {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("create_space_own_number_notice"),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(18.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "You're already in this Space",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = "Your number is added automatically as Owner.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (canAddManualNumber) {
                 item(key = "manual_number_add") {
                     val norm = IndianVirtualNumberGenerator.normalizeToE164(trimmedQuery)
@@ -396,7 +473,7 @@ fun CreateSpaceScreen(
             }
 
             items(filteredContacts, key = { "cs_${it.id}" }) { contact ->
-                val rawNum = contact.numbers.firstOrNull()?.number.orEmpty()
+                val rawNum = firstSelectableNumber(contact)
                 if (rawNum.isBlank()) return@items
                 val norm = IndianVirtualNumberGenerator.normalizeToE164(rawNum)
                 val isSelected = selected.containsKey(norm)

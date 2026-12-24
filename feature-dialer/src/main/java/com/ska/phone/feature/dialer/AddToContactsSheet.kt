@@ -31,7 +31,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -41,8 +40,6 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -67,7 +64,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.ska.phone.core.telecom.ContactSaveRequest
 import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.telecom.DeviceContact
@@ -83,48 +79,6 @@ data class ContactDraft(
     val selectedTarget: ContactStorageTarget? = null,
     val existingContact: DeviceContact? = null
 )
-
-internal data class CountryCodeOption(
-    val flag: String,
-    val name: String,
-    val dialCode: String
-)
-
-internal val CommonCountryCodes = listOf(
-    CountryCodeOption("🇮🇳", "India", "+91"),
-    CountryCodeOption("🇺🇸", "United States", "+1"),
-    CountryCodeOption("🇬🇧", "United Kingdom", "+44"),
-    CountryCodeOption("🇦🇪", "UAE", "+971"),
-    CountryCodeOption("🇦🇺", "Australia", "+61"),
-    CountryCodeOption("🇸🇬", "Singapore", "+65"),
-    CountryCodeOption("🇩🇪", "Germany", "+49"),
-    CountryCodeOption("🇳🇵", "Nepal", "+977"),
-    CountryCodeOption("🇧🇩", "Bangladesh", "+880"),
-    CountryCodeOption("🇱🇰", "Sri Lanka", "+94")
-)
-
-internal fun detectCountryOption(phoneNumber: String): CountryCodeOption {
-    val trimmed = phoneNumber.trim()
-    return CommonCountryCodes
-        .sortedByDescending { it.dialCode.length }
-        .firstOrNull { trimmed.startsWith(it.dialCode) }
-        ?: CommonCountryCodes.first()
-}
-
-internal fun applyCountryDialCode(phoneNumber: String, newCode: String): String {
-    val trimmed = phoneNumber.trim()
-    val matched = CommonCountryCodes
-        .sortedByDescending { it.dialCode.length }
-        .firstOrNull { trimmed.startsWith(it.dialCode) }
-    val remainder = if (matched != null) {
-        trimmed.removePrefix(matched.dialCode).trimStart()
-    } else if (trimmed.startsWith("+")) {
-        trimmed.dropWhile { it == '+' || it.isDigit() }.trimStart()
-    } else {
-        trimmed
-    }
-    return if (remainder.isBlank()) "$newCode " else "$newCode $remainder"
-}
 
 internal fun splitFullName(fullName: String): Pair<String, String> {
     val cleaned = fullName.trim()
@@ -164,54 +118,6 @@ internal fun StorageAccountAvatarBadge(
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(18.dp)
         )
-    }
-}
-
-@Composable
-internal fun CountryCodeLeadingPicker(
-    phoneNumber: String,
-    onSelectDialCode: (String) -> Unit
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val selectedCountry = remember(phoneNumber) { detectCountryOption(phoneNumber) }
-
-    Box {
-        Row(
-            modifier = Modifier
-                .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .clickable { expanded = true }
-                .padding(start = 10.dp, end = 4.dp)
-                .testTag("contact_country_code_picker"),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = selectedCountry.flag,
-                fontSize = 18.sp
-            )
-            Icon(
-                imageVector = Icons.Filled.ArrowDropDown,
-                contentDescription = "Choose country code",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false }
-        ) {
-            CommonCountryCodes.forEach { option ->
-                DropdownMenuItem(
-                    text = {
-                        Text("${option.flag}  ${option.name} (${option.dialCode})")
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelectDialCode(option.dialCode)
-                    }
-                )
-            }
-        }
     }
 }
 
@@ -615,14 +521,6 @@ fun AddToContactsBottomSheet(
                 value = primaryNumber,
                 onValueChange = { primaryNumber = it },
                 label = { Text("Phone") },
-                leadingIcon = {
-                    CountryCodeLeadingPicker(
-                        phoneNumber = primaryNumber,
-                        onSelectDialCode = { code ->
-                            primaryNumber = applyCountryDialCode(primaryNumber, code)
-                        }
-                    )
-                },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                 shape = RoundedCornerShape(8.dp),

@@ -115,6 +115,20 @@ interface SignalingApi {
         @Query("actor_number") actorNumber: String
     ): SpaceDto
 
+    @POST("api/v1/spaces/{spaceId}/members/{memberNumber}/ban")
+    suspend fun banSpaceMember(
+        @Path("spaceId") spaceId: String,
+        @Path("memberNumber") memberNumber: String,
+        @Body request: BanSpaceMemberRestRequest
+    ): SpaceDto
+
+    @DELETE("api/v1/spaces/{spaceId}/bans/{memberNumber}")
+    suspend fun unbanSpaceMember(
+        @Path("spaceId") spaceId: String,
+        @Path("memberNumber") memberNumber: String,
+        @Query("actor_number") actorNumber: String
+    ): SpaceDto
+
     @PUT("api/v1/spaces/{spaceId}/members/{memberNumber}/role")
     suspend fun updateSpaceMemberRole(
         @Path("spaceId") spaceId: String,

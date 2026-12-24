@@ -61,9 +61,57 @@ data class SpaceEntity(
     val pinnedMessageId: String? = null,
     val pinnedMessagePreview: String? = null,
     val pinnedMessageSender: String? = null,
+    val bannedMembersJson: String = "",
     val createdAtMillis: Long = System.currentTimeMillis(),
     val updatedAtMillis: Long = System.currentTimeMillis()
 )
+
+data class SpaceBannedMember(
+    val spaceId: String,
+    val memberNumber: String,
+    val displayName: String,
+    val bannedBy: String = "",
+    val bannedAtMillis: Long = 0L
+)
+
+fun encodeSpaceBannedMembers(items: List<SpaceBannedMember>): String {
+    if (items.isEmpty()) return ""
+    val array = org.json.JSONArray()
+    items.forEach { item ->
+        val obj = org.json.JSONObject()
+        obj.put("space_id", item.spaceId)
+        obj.put("member_number", item.memberNumber)
+        obj.put("display_name", item.displayName)
+        obj.put("banned_by", item.bannedBy)
+        obj.put("banned_at", item.bannedAtMillis)
+        array.put(obj)
+    }
+    return array.toString()
+}
+
+fun decodeSpaceBannedMembers(rawJson: String): List<SpaceBannedMember> {
+    if (rawJson.isBlank()) return emptyList()
+    return runCatching {
+        val array = org.json.JSONArray(rawJson)
+        buildList {
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val num = obj.optString("member_number").trim()
+                if (num.isNotBlank()) {
+                    add(
+                        SpaceBannedMember(
+                            spaceId = obj.optString("space_id"),
+                            memberNumber = num,
+                            displayName = obj.optString("display_name").ifBlank { num },
+                            bannedBy = obj.optString("banned_by"),
+                            bannedAtMillis = obj.optLong("banned_at", 0L)
+                        )
+                    )
+                }
+            }
+        }
+    }.getOrDefault(emptyList())
+}
 
 @Entity(
     tableName = "space_members",

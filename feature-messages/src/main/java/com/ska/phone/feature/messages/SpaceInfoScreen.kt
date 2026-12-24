@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PushPin
@@ -49,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.ContactPhoneIndex
 import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 import com.ska.phone.core.webrtc.SpaceMemberEntity
 import com.ska.phone.core.webrtc.SpaceRole
@@ -75,12 +77,27 @@ fun SpaceInfoScreen(
     onVideoCall: (String) -> Unit,
     onMessageMember: (String) -> Unit,
     onViewContact: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    ownNumbers: Set<String> = state.ownNumbers,
+    onBanMember: (String, String) -> Unit = { _, _ -> },
+    onUnbanMember: (String) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
     val space = state.activeSpace
     val perms = state.permissions
     val contactIndex = remember(contacts) { ContactPhoneIndex(contacts) }
+
+    val cleanOwnNumbers = remember(ownNumbers, state.ownNumbers) {
+        (ownNumbers + state.ownNumbers)
+            .map { IndianVirtualNumberGenerator.normalizeToE164(it) }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
+
+    fun isSelfNumber(num: String): Boolean {
+        val norm = IndianVirtualNumberGenerator.normalizeToE164(num)
+        return norm.isNotBlank() && cleanOwnNumbers.any { it == norm || phoneNumbersMatch(it, num) }
+    }
 
     var showEditDialog by remember { mutableStateOf(false) }
     var showRulesSheet by remember { mutableStateOf(false) }
@@ -90,6 +107,7 @@ fun SpaceInfoScreen(
     var adminTarget by remember { mutableStateOf<SpaceMemberEntity?>(null) }
     var restrictTarget by remember { mutableStateOf<SpaceMemberEntity?>(null) }
     var transferTarget by remember { mutableStateOf<SpaceMemberEntity?>(null) }
+    var banTarget by remember { mutableStateOf<SpaceMemberEntity?>(null) }
 
     fun resolveName(member: SpaceMemberEntity): String {
         return contactIndex.find(member.memberNumber)?.displayName
@@ -283,7 +301,7 @@ fun SpaceInfoScreen(
 
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             state.members.forEachIndexed { idx, member ->
-                val isSelf = member.memberNumber in state.ownNumbers
+                val isSelf = isSelfNumber(member.memberNumber)
                 val dispName = resolveName(member)
                 val photoUri = resolvePhoto(member)
                 val shape = when {
@@ -339,6 +357,60 @@ fun SpaceInfoScreen(
                 }
             }
         }
+        if (perms?.canRestrictMembers == true && state.bannedMembers.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(18.dp))
+            Text(
+                text = "Blocked members (${state.bannedMembers.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 6.dp, bottom = 8.dp)
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                state.bannedMembers.forEach { banned ->
+                    val bName = contactIndex.find(banned.memberNumber)?.displayName
+                        ?: banned.displayName.ifBlank { IndianVirtualNumberGenerator.formatDisplay(banned.memberNumber) }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(18.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Block,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(bName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = IndianVirtualNumberGenerator.formatDisplay(banned.memberNumber),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = { onUnbanMember(banned.memberNumber) },
+                                modifier = Modifier.testTag("space_unban_${banned.memberNumber}")
+                            ) {
+                                Text("Unblock")
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Spacer(modifier = Modifier.height(28.dp))
     }
 
@@ -347,7 +419,7 @@ fun SpaceInfoScreen(
             member = member,
             photoUri = resolvePhoto(member),
             displayName = resolveName(member),
-            isSelf = member.memberNumber in state.ownNumbers,
+            isSelf = isSelfNumber(member.memberNumber),
             viewerPermissions = perms,
             onDismiss = { selectedParticipant = null },
             onSimCall = onSimCall,
@@ -358,7 +430,8 @@ fun SpaceInfoScreen(
             onOpenAdminRights = { adminTarget = member },
             onOpenRestrictSheet = { restrictTarget = member },
             onRequestTransferOwnership = { transferTarget = member },
-            onRemoveMember = { onRemoveMember(member.memberNumber) }
+            onRemoveMember = { onRemoveMember(member.memberNumber) },
+            onBanMember = { banTarget = member }
         )
     }
 
@@ -408,6 +481,33 @@ fun SpaceInfoScreen(
         )
     }
 
+    banTarget?.let { member ->
+        val name = resolveName(member)
+        AlertDialog(
+            onDismissRequest = { banTarget = null },
+            title = { Text("Block & remove?") },
+            text = { Text("Block $name from this Space? They will be removed and won't be able to be re-added until unblocked.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        banTarget = null
+                        onBanMember(member.memberNumber, name)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_ban_member_button")
+                ) {
+                    Text("Block")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { banTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     if (showEditDialog && space != null) {
         EditSpaceInfoDialog(
             currentName = space.name,
@@ -432,7 +532,9 @@ fun SpaceInfoScreen(
             smsipStatuses = state.smsipStatuses,
             onCheckSmsipStatus = onCheckSmsipStatus,
             onDismiss = { showAddSheet = false },
-            onAddSelected = onAddMembers
+            onAddSelected = onAddMembers,
+            ownNumbers = cleanOwnNumbers,
+            bannedMembers = state.bannedMembers
         )
     }
 

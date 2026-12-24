@@ -8,6 +8,7 @@ import com.ska.phone.core.telecom.MediaCompressionHelper
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
+import com.ska.phone.core.webrtc.SpaceBannedMember
 import com.ska.phone.core.webrtc.SpaceEffectivePermissions
 import com.ska.phone.core.webrtc.SpaceEntity
 import com.ska.phone.core.webrtc.SpaceMemberEntity
@@ -15,6 +16,7 @@ import com.ska.phone.core.webrtc.SpaceMessageEntity
 import com.ska.phone.core.webrtc.SpaceRepository
 import com.ska.phone.core.webrtc.SpaceRole
 import com.ska.phone.core.webrtc.WebRtcCoordinator
+import com.ska.phone.core.webrtc.decodeSpaceBannedMembers
 import com.ska.phone.core.webrtc.evaluateSpacePermissions
 import com.ska.phone.core.webrtc.network.PeerAvailability
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -35,6 +37,7 @@ data class SpaceUiState(
     val activeSpaceId: String = "",
     val activeSpace: SpaceEntity? = null,
     val members: List<SpaceMemberEntity> = emptyList(),
+    val bannedMembers: List<SpaceBannedMember> = emptyList(),
     val messages: List<SpaceMessageEntity> = emptyList(),
     val ownNumbers: Set<String> = emptySet(),
     val selfMember: SpaceMemberEntity? = null,
@@ -114,12 +117,14 @@ class SpacesViewModel @Inject constructor(
                 val own = prefs.ownVoipIdentities()
                 val self = members.firstOrNull { it.memberNumber in own }
                 val perms = space?.let { evaluateSpacePermissions(it, self) }
-                SpaceSnapshot(space, members, messages, own, self, perms)
+                val banned = space?.let { decodeSpaceBannedMembers(it.bannedMembersJson) }.orEmpty()
+                SpaceSnapshot(space, members, banned, messages, own, self, perms)
             }.collect { snap ->
                 _uiState.update {
                     it.copy(
                         activeSpace = snap.space,
                         members = snap.members,
+                        bannedMembers = snap.banned,
                         messages = snap.messages,
                         ownNumbers = snap.own,
                         selfMember = snap.self,
@@ -369,6 +374,26 @@ class SpacesViewModel @Inject constructor(
         }
     }
 
+    fun banMember(memberNumber: String, displayName: String = "") {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.banMember(spaceId, memberNumber, displayName)
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Member blocked") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't block member") } }
+        }
+    }
+
+    fun unbanMember(memberNumber: String) {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.unbanMember(spaceId, memberNumber)
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Member unblocked") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't unblock member") } }
+        }
+    }
+
     fun updateMemberRole(
         memberNumber: String,
         role: SpaceRole,
@@ -441,6 +466,7 @@ class SpacesViewModel @Inject constructor(
     private data class SpaceSnapshot(
         val space: SpaceEntity?,
         val members: List<SpaceMemberEntity>,
+        val banned: List<SpaceBannedMember>,
         val messages: List<SpaceMessageEntity>,
         val own: Set<String>,
         val self: SpaceMemberEntity?,

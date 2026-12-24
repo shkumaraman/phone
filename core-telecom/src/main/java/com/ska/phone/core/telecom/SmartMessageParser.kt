@@ -109,13 +109,9 @@ object SmartMessageParser {
     fun isReadOnlySender(address: String): Boolean {
         val trimmed = address.trim()
         if (trimmed.isBlank()) return false
-        // Alphanumeric DLT/company headers like VK-HDFCBK, AD-AMAZON, JIOINF
-        if (trimmed.any { it.isLetter() }) return true
-        // Transactional numeric short codes (3-6 digits, no '+' country code)
-        if (!trimmed.startsWith("+") && trimmed.all { it.isDigit() } && trimmed.length in 3..6) {
-            return true
-        }
-        return false
+        // Only alphanumeric sender IDs (like VK-HDFCBK, AD-AMAZON, JIOINF) cannot receive SMS replies on GSM networks.
+        // Numeric short codes (e.g., 1909, 121, 56767) stay replyable just like Google Messages.
+        return trimmed.any { it.isLetter() }
     }
 
     fun isCallableSender(address: String): Boolean {

@@ -30,7 +30,9 @@ import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -73,8 +75,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.telecom.DeviceContact
 import com.ska.phone.core.telecom.normalizePhoneNumber
+import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 import com.ska.phone.core.webrtc.SPACE_SLOW_MODE_OPTIONS
+import com.ska.phone.core.webrtc.SpaceBannedMember
 import com.ska.phone.core.webrtc.SpaceEffectivePermissions
 import com.ska.phone.core.webrtc.SpaceEntity
 import com.ska.phone.core.webrtc.SpaceMemberEntity
@@ -98,7 +102,8 @@ fun ParticipantActionSheet(
     onOpenAdminRights: () -> Unit,
     onOpenRestrictSheet: () -> Unit,
     onRequestTransferOwnership: () -> Unit,
-    onRemoveMember: () -> Unit
+    onRemoveMember: () -> Unit,
+    onBanMember: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -229,7 +234,7 @@ fun ParticipantActionSheet(
             }
             if (canRestrict) {
                 SheetListActionRow(
-                    icon = Icons.Filled.Block,
+                    icon = Icons.Filled.DoNotDisturbOn,
                     title = if (member.isRestricted) "Edit restrictions" else "Restrict member",
                     onClick = { onDismiss(); onOpenRestrictSheet() },
                     testTag = "participant_action_restrict"
@@ -250,6 +255,13 @@ fun ParticipantActionSheet(
                     tint = MaterialTheme.colorScheme.error,
                     onClick = { onDismiss(); onRemoveMember() },
                     testTag = "participant_action_remove"
+                )
+                SheetListActionRow(
+                    icon = Icons.Filled.Block,
+                    title = "Block & remove from Space",
+                    tint = MaterialTheme.colorScheme.error,
+                    onClick = { onDismiss(); onBanMember() },
+                    testTag = "participant_action_ban"
                 )
             }
         }
@@ -596,18 +608,79 @@ fun AddSpaceMembersSheet(
     smsipStatuses: Map<String, PeerAvailability>,
     onCheckSmsipStatus: (String) -> Unit,
     onDismiss: () -> Unit,
-    onAddSelected: (List<Pair<String, String>>) -> Unit
+    onAddSelected: (List<Pair<String, String>>) -> Unit,
+    ownNumbers: Set<String> = emptySet(),
+    bannedMembers: List<SpaceBannedMember> = emptyList()
 ) {
     var query by remember { mutableStateOf("") }
     val selected = remember { mutableStateMapOf<String, String>() }
-    val filtered = remember(contacts, existingMemberNumbers, query) {
-        val normExisting = existingMemberNumbers.map { IndianVirtualNumberGenerator.normalizeToE164(it) }.toSet()
-        val q = query.trim()
+
+    val normExisting = remember(existingMemberNumbers) {
+        existingMemberNumbers.map { IndianVirtualNumberGenerator.normalizeToE164(it) }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
+    val normOwn = remember(ownNumbers) {
+        ownNumbers.map { IndianVirtualNumberGenerator.normalizeToE164(it) }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
+    val normBanned = remember(bannedMembers) {
+        bannedMembers.map { IndianVirtualNumberGenerator.normalizeToE164(it.memberNumber) }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
+
+    fun isOwn(raw: String): Boolean {
+        val norm = IndianVirtualNumberGenerator.normalizeToE164(raw)
+        return norm.isNotBlank() && normOwn.any { it == norm || phoneNumbersMatch(it, raw) }
+    }
+
+    fun isExisting(raw: String): Boolean {
+        val norm = IndianVirtualNumberGenerator.normalizeToE164(raw)
+        return norm.isNotBlank() && normExisting.any { it == norm || phoneNumbersMatch(it, raw) }
+    }
+
+    fun isBanned(raw: String): Boolean {
+        val norm = IndianVirtualNumberGenerator.normalizeToE164(raw)
+        return norm.isNotBlank() && normBanned.any { it == norm || phoneNumbersMatch(it, raw) }
+    }
+
+    fun firstEligibleNumber(contact: DeviceContact): String {
+        return contact.numbers
+            .map { it.number }
+            .firstOrNull { it.isNotBlank() && !isOwn(it) && !isExisting(it) }
+            .orEmpty()
+    }
+
+    val trimmedQuery = query.trim()
+    val queryIsOwn = remember(trimmedQuery, normOwn) {
+        trimmedQuery.count { it.isDigit() } >= 7 && isOwn(trimmedQuery)
+    }
+    val queryIsBanned = remember(trimmedQuery, normBanned) {
+        trimmedQuery.count { it.isDigit() } >= 7 && isBanned(trimmedQuery)
+    }
+    val canAddManual = remember(trimmedQuery, contacts, queryIsOwn, queryIsBanned, normExisting) {
+        trimmedQuery.count { it.isDigit() } >= 7 &&
+            !queryIsOwn &&
+            !queryIsBanned &&
+            !isExisting(trimmedQuery) &&
+            contacts.none { c -> c.numbers.any { phoneNumbersMatch(it.number, trimmedQuery) } }
+    }
+
+    val filtered = remember(contacts, normExisting, normOwn, trimmedQuery) {
+        val normQ = normalizePhoneNumber(trimmedQuery)
         contacts.filter { c ->
-            val raw = c.numbers.firstOrNull()?.number.orEmpty()
-            val norm = IndianVirtualNumberGenerator.normalizeToE164(raw)
-            raw.isNotBlank() && norm !in normExisting && (
-                q.isEmpty() || c.displayName.contains(q, true) || raw.contains(q, true)
+            val raw = firstEligibleNumber(c)
+            raw.isNotBlank() && (
+                trimmedQuery.isEmpty() ||
+                    c.displayName.contains(trimmedQuery, true) ||
+                    c.numbers.any { n ->
+                        !isOwn(n.number) && !isExisting(n.number) && (
+                            n.number.contains(trimmedQuery, true) ||
+                                (normQ.isNotEmpty() && normalizePhoneNumber(n.number).contains(normQ))
+                            )
+                    }
                 )
         }
     }
@@ -653,7 +726,13 @@ fun AddSpaceMembersSheet(
                 TextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("Search contacts") },
+                    placeholder = {
+                        Text(
+                            text = "Search or enter number",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                     trailingIcon = {
                         if (query.isNotEmpty()) {
@@ -663,13 +742,17 @@ fun AddSpaceMembersSheet(
                         }
                     },
                     singleLine = true,
+                    maxLines = 1,
                     colors = TextFieldDefaults.colors(
                         focusedContainerColor = Color.Transparent,
                         unfocusedContainerColor = Color.Transparent,
                         focusedIndicatorColor = Color.Transparent,
                         unfocusedIndicatorColor = Color.Transparent
                     ),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .testTag("add_space_members_search_input")
                 )
             }
             Spacer(modifier = Modifier.height(8.dp))
@@ -680,9 +763,82 @@ fun AddSpaceMembersSheet(
                 contentPadding = PaddingValues(vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                if (queryIsOwn) {
+                    item(key = "add_own_notice") {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text(
+                                text = "You're already in this Space.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
+                if (queryIsBanned) {
+                    item(key = "add_banned_notice") {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text(
+                                text = "This number is blocked. Unblock from Space info first.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
+                if (canAddManual) {
+                    item(key = "add_manual_number") {
+                        val norm = IndianVirtualNumberGenerator.normalizeToE164(trimmedQuery)
+                        val isSel = selected.containsKey(norm)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    if (isSel) selected.remove(norm)
+                                    else {
+                                        selected[norm] = trimmedQuery
+                                        onCheckSmsipStatus(norm)
+                                    }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isSel) Icons.Filled.Check else Icons.Filled.PersonAdd,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Add $trimmedQuery", style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Include this number in the Space", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
                 items(filtered, key = { "add_${it.id}" }) { contact ->
-                    val raw = contact.numbers.firstOrNull()?.number.orEmpty()
+                    val raw = firstEligibleNumber(contact)
                     val norm = IndianVirtualNumberGenerator.normalizeToE164(raw)
+                    val blocked = isBanned(raw)
                     val isSel = selected.containsKey(norm)
                     val st = smsipStatuses[norm]
                     val notReg = st == PeerAvailability.UNREGISTERED || st == PeerAvailability.INACTIVE
@@ -690,7 +846,7 @@ fun AddSpaceMembersSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
-                            .clickable {
+                            .clickable(enabled = !blocked) {
                                 if (isSel) selected.remove(norm)
                                 else {
                                     selected[norm] = contact.displayName
@@ -703,10 +859,19 @@ fun AddSpaceMembersSheet(
                         RecipientAvatar(name = contact.displayName, photoUri = contact.photoUri, size = 40.dp)
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(contact.displayName, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                text = contact.displayName,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (blocked) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f) else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(raw, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (isSel && notReg) {
+                                if (blocked) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("· Blocked", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                } else if (isSel && notReg) {
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Icon(Icons.Filled.WarningAmber, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(2.dp))
@@ -714,7 +879,7 @@ fun AddSpaceMembersSheet(
                                 }
                             }
                         }
-                        if (isSel) {
+                        if (isSel && !blocked) {
                             Box(
                                 modifier = Modifier.size(26.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary),
                                 contentAlignment = Alignment.Center

@@ -420,7 +420,7 @@ interface CallRecordingDao {
         SpaceMemberEntity::class,
         SpaceMessageEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class PhoneDatabase : RoomDatabase() {

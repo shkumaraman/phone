@@ -555,6 +555,18 @@ def are_same_device(num_a: str, num_b: str) -> bool:
     )
 
 
+def resolve_primary_virtual_number(number: str) -> str:
+    norm = normalize_number(number)
+    if not norm:
+        return ""
+    record = get_device_record(norm)
+    if record and record["is_active"] and record["device_id"]:
+        nums = get_active_numbers_for_device(str(record["device_id"]))
+        if nums:
+            return nums[0]
+    return norm
+
+
 def get_health_counts() -> Tuple[int, int]:
     with db_lock:
         conn = get_db()
@@ -930,6 +942,7 @@ app.include_router(
         resolve_peer_status=resolve_peer_status,
         resolve_device_numbers_for_identity=resolve_device_numbers_for_identity,
         are_same_device=are_same_device,
+        resolve_primary_virtual_number=resolve_primary_virtual_number,
         manager=manager,
         send_fcm_data=send_fcm_data,
     )

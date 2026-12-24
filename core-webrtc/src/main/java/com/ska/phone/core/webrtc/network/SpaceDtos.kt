@@ -1,7 +1,9 @@
 package com.ska.phone.core.webrtc.network
 
+import com.ska.phone.core.webrtc.SpaceBannedMember
 import com.ska.phone.core.webrtc.SpaceEntity
 import com.ska.phone.core.webrtc.SpaceMemberEntity
+import com.ska.phone.core.webrtc.encodeSpaceBannedMembers
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
 
@@ -53,6 +55,23 @@ data class SpaceMemberDto(
 }
 
 @JsonClass(generateAdapter = true)
+data class SpaceBannedMemberDto(
+    @Json(name = "space_id") val spaceId: String = "",
+    @Json(name = "member_number") val memberNumber: String = "",
+    @Json(name = "display_name") val displayName: String = "",
+    @Json(name = "banned_by") val bannedBy: String = "",
+    @Json(name = "banned_at") val bannedAt: Long = 0L
+) {
+    fun toModel(fallbackSpaceId: String): SpaceBannedMember = SpaceBannedMember(
+        spaceId = spaceId.ifBlank { fallbackSpaceId },
+        memberNumber = memberNumber,
+        displayName = displayName.ifBlank { memberNumber },
+        bannedBy = bannedBy,
+        bannedAtMillis = bannedAt
+    )
+}
+
+@JsonClass(generateAdapter = true)
 data class SpaceDto(
     @Json(name = "space_id") val spaceId: String = "",
     val name: String = "",
@@ -71,7 +90,8 @@ data class SpaceDto(
     @Json(name = "pinned_message_sender") val pinnedMessageSender: String? = null,
     @Json(name = "created_at") val createdAt: Long = 0L,
     @Json(name = "updated_at") val updatedAt: Long = 0L,
-    val members: List<SpaceMemberDto> = emptyList()
+    val members: List<SpaceMemberDto> = emptyList(),
+    @Json(name = "banned_members") val bannedMembers: List<SpaceBannedMemberDto> = emptyList()
 ) {
     fun toEntity(): SpaceEntity = SpaceEntity(
         spaceId = spaceId,
@@ -89,6 +109,7 @@ data class SpaceDto(
         pinnedMessageId = pinnedMessageId,
         pinnedMessagePreview = pinnedMessagePreview,
         pinnedMessageSender = pinnedMessageSender,
+        bannedMembersJson = encodeSpaceBannedMembers(bannedMembers.map { it.toModel(spaceId) }),
         createdAtMillis = createdAt,
         updatedAtMillis = updatedAt
     )
@@ -192,4 +213,10 @@ data class DeleteSpaceMessageRestRequest(
 data class SendSpaceMessageResponse(
     val status: String = "ok",
     val id: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class BanSpaceMemberRestRequest(
+    @Json(name = "actor_number") val actorNumber: String,
+    @Json(name = "display_name") val displayName: String = ""
 )

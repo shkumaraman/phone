@@ -717,10 +717,14 @@ fun PhoneAppScaffold(
                         }
 
                         composable<RouteCreateSpace> {
+                            val combinedOwnNumbers = remember(spaceState.ownNumbers, messagesState.simSlots) {
+                                spaceState.ownNumbers + messagesState.simSlots.map { it.number }.filter { it.isNotBlank() }
+                            }
                             CreateSpaceScreen(
                                 contacts = messagesState.contacts,
                                 smsipStatuses = spaceState.smsipStatuses,
                                 isBusy = spaceState.isBusy,
+                                ownNumbers = combinedOwnNumbers,
                                 onCheckSmsipStatus = spacesViewModel::checkSmsipStatus,
                                 onCreateSpace = { name, description, members ->
                                     spacesViewModel.createSpace(name, description, members) {
@@ -753,14 +757,20 @@ fun PhoneAppScaffold(
                         }
 
                         composable<RouteSpaceInfo> {
+                            val combinedOwnNumbers = remember(spaceState.ownNumbers, messagesState.simSlots) {
+                                spaceState.ownNumbers + messagesState.simSlots.map { it.number }.filter { it.isNotBlank() }
+                            }
                             SpaceInfoScreen(
                                 state = spaceState,
                                 contacts = messagesState.contacts,
+                                ownNumbers = combinedOwnNumbers,
                                 onBack = { navController.popBackStack() },
                                 onUpdateInfo = spacesViewModel::updateSpaceInfo,
                                 onUpdateRules = spacesViewModel::updateSpaceRules,
                                 onAddMembers = spacesViewModel::addMembers,
                                 onRemoveMember = spacesViewModel::removeMember,
+                                onBanMember = spacesViewModel::banMember,
+                                onUnbanMember = spacesViewModel::unbanMember,
                                 onMakeOrUpdateAdmin = { num, e, d, r, p, a, m ->
                                     spacesViewModel.updateMemberRole(
                                         memberNumber = num,

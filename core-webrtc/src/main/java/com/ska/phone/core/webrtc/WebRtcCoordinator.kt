@@ -555,6 +555,10 @@ class WebRtcCoordinator @Inject constructor(
         }
     }
 
+    suspend fun syncSpaces() {
+        runCatching { spaceRepository.syncPendingEventsAndSpaces() }
+    }
+
     suspend fun syncVoicemailInbox(prefsOverride: AppPreferencesState? = null) {
         val prefs = prefsOverride ?: preferencesDataStore.ensureProvisioned()
         if (!networkMonitor.checkCurrentlyOnline() || prefs.virtualNumber.isBlank()) return

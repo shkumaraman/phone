@@ -607,14 +607,6 @@ private fun DynamicPhoneNumberRow(
             value = row.number,
             onValueChange = onNumberChange,
             label = { Text("Phone") },
-            leadingIcon = {
-                CountryCodeLeadingPicker(
-                    phoneNumber = row.number,
-                    onSelectDialCode = { code ->
-                        onNumberChange(applyCountryDialCode(row.number, code))
-                    }
-                )
-            },
             trailingIcon = if (canRemove) {
                 {
                     IconButton(
