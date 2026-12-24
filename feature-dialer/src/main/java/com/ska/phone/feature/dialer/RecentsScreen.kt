@@ -915,7 +915,7 @@ private fun RecentCallCard(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = entry.name,
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.bodyLarge,
                                 color = if (entry.direction == CallDirection.MISSED || isMarkedSpam) {
                                     MaterialTheme.colorScheme.error
                                 } else {
@@ -933,11 +933,11 @@ private fun RecentCallCard(
                                 imageVector = directionIcon,
                                 contentDescription = entry.direction.name,
                                 tint = directionColor,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                             Text(
                                 text = "$timeLabel · ${formatDuration(entry.durationSeconds)}",
-                                style = MaterialTheme.typography.bodySmall,
+                                style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis

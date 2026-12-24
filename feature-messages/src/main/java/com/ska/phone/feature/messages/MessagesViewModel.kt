@@ -36,6 +36,14 @@ import com.ska.phone.core.webrtc.allNumberPairs
 import com.ska.phone.core.webrtc.WebRtcMessageStatus
 import com.ska.phone.core.webrtc.network.PeerAvailability
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
+import android.provider.OpenableColumns
+import com.ska.phone.core.webrtc.PhoneStorageHelper
+import com.ska.phone.core.webrtc.VoicemailAudioManager
+import com.ska.phone.core.webrtc.VoicemailPlaybackState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -55,7 +63,8 @@ data class PendingMediaAttachment(
     val mimeType: String,
     val sizeBytes: Int,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val displayName: String? = null
 )
 
 data class PendingMmsFallback(
@@ -117,6 +126,9 @@ data class MessagesUiState(
     val activeDisappearingSeconds: Long = 0L,
     val messageTextZoomScale: Float = 1.0f,
     val isCompressingMedia: Boolean = false,
+    val isRecordingVoice: Boolean = false,
+    val voiceRecordingSeconds: Int = 0,
+    val voicePlaybackState: VoicemailPlaybackState = VoicemailPlaybackState(),
     val pendingFallbackBody: String? = null,
     val pendingFallbackAttachment: PendingMediaAttachment? = null,
     val pendingFallbackPhotoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS,
@@ -140,7 +152,8 @@ class MessagesViewModel @Inject constructor(
     private val webRtcCoordinator: WebRtcCoordinator,
     private val linkPreviewFetcher: LinkPreviewFetcher,
     private val scheduledMessageScheduler: ScheduledMessageScheduler,
-    private val spaceRepository: SpaceRepository
+    private val spaceRepository: SpaceRepository,
+    private val voicemailAudioManager: VoicemailAudioManager
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MessagesUiState())
@@ -153,9 +166,15 @@ class MessagesViewModel @Inject constructor(
     private val deviceContactsFlow = MutableStateFlow<List<DeviceContact>>(emptyList())
     private val activePeerFlow = MutableStateFlow("")
     private var peerLookupJob: Job? = null
+    private var voiceTimerJob: Job? = null
     private val requestedPreviewUrls = mutableSetOf<String>()
 
     init {
+        viewModelScope.launch {
+            voicemailAudioManager.playbackState.collect { playback ->
+                _uiState.update { it.copy(voicePlaybackState = playback) }
+            }
+        }
         refreshInbox()
         viewModelScope.launch {
             combine(
@@ -310,13 +329,19 @@ class MessagesViewModel @Inject constructor(
                     val latest = list.maxByOrNull { it.timestampMillis } ?: list.first()
                     val matched = contactIndex.find(latest.peerNumber)
                     val mode = PhotoTimerMode.fromRaw(latest.photoTimerMode)
+                    val mimeLower = latest.mediaMimeType?.lowercase().orEmpty()
+                    val mediaLabel = when {
+                        mimeLower.startsWith("audio/") -> "Voice message"
+                        !latest.mediaUri.isNullOrBlank() && !mimeLower.startsWith("image/") && mimeLower.isNotBlank() -> "File"
+                        else -> "Photo"
+                    }
                     val snippetText = when {
                         latest.deletedForEveryone -> "This message was deleted"
                         latest.photoExpired -> "Photo expired"
                         !latest.mediaUri.isNullOrBlank() && mode != PhotoTimerMode.ALWAYS ->
                             if (mode == PhotoTimerMode.ONCE) "View-once photo" else "Timed photo (${mode.shortBadge})"
-                        !latest.mediaUri.isNullOrBlank() && latest.body.isNotBlank() -> "Photo · ${latest.body}"
-                        !latest.mediaUri.isNullOrBlank() -> "Photo"
+                        !latest.mediaUri.isNullOrBlank() && latest.body.isNotBlank() -> "$mediaLabel · ${latest.body}"
+                        !latest.mediaUri.isNullOrBlank() -> mediaLabel
                         else -> latest.body
                     }
                     UnifiedThreadItem(
@@ -549,6 +574,8 @@ class MessagesViewModel @Inject constructor(
     }
 
     fun closeThread() {
+        cancelVoiceRecording()
+        voicemailAudioManager.stopPlayback()
         peerLookupJob?.cancel()
         peerLookupJob = null
         activePeerFlow.value = ""
@@ -700,6 +727,214 @@ class MessagesViewModel @Inject constructor(
         }
     }
 
+    fun attachFile(uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCompressingMedia = true) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val resolver = context.contentResolver
+                    val mimeType = resolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                    var displayName = "Document"
+                    var reportedSize = -1L
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (nameIdx >= 0) {
+                                c.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                            }
+                            val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                                reportedSize = c.getLong(sizeIdx)
+                            }
+                        }
+                    }
+                    val maxBytes = 600_000
+                    if (reportedSize > maxBytes) {
+                        throw IllegalArgumentException("File too large (max 600 KB for SMSIP)")
+                    }
+                    val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(64)
+                    val isAudio = mimeType.startsWith("audio/", ignoreCase = true)
+                    val targetDir = if (isAudio) {
+                        PhoneStorageHelper.voicemailDir(context)
+                    } else {
+                        PhoneStorageHelper.mediaDir(context)
+                    }
+                    val outFile = File(targetDir, "file_${System.currentTimeMillis()}_$safeName")
+                    var totalCopied = 0L
+                    resolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            val buf = ByteArray(8192)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                totalCopied += read
+                                if (totalCopied > maxBytes) {
+                                    output.close()
+                                    outFile.delete()
+                                    throw IllegalArgumentException("File too large (max 600 KB for SMSIP)")
+                                }
+                                output.write(buf, 0, read)
+                            }
+                            output.flush()
+                        }
+                    } ?: throw IllegalArgumentException("Unable to read selected file")
+                    if (totalCopied <= 0L) {
+                        outFile.delete()
+                        throw IllegalArgumentException("Selected file is empty")
+                    }
+                    PendingMediaAttachment(
+                        localUri = Uri.fromFile(outFile).toString(),
+                        mimeType = mimeType,
+                        sizeBytes = totalCopied.toInt(),
+                        width = 0,
+                        height = 0,
+                        displayName = displayName
+                    )
+                }
+            }
+            result.onSuccess { fileAttachment ->
+                val previous = _uiState.value.pendingAttachment?.localUri
+                if (previous != null && previous != fileAttachment.localUri) {
+                    MediaCompressionHelper.deleteLocalFileIfOwned(context, previous)
+                }
+                _uiState.update {
+                    val smsipAllowed = it.isSelfChat || (
+                        it.activePeerAvailability != PeerAvailability.UNREGISTERED &&
+                            it.activePeerAvailability != PeerAvailability.INACTIVE
+                        )
+                    it.copy(
+                        isCompressingMedia = false,
+                        pendingAttachment = fileAttachment,
+                        composerChannel = if (!it.isSelfChat && !fileAttachment.mimeType.startsWith("image/") && smsipAllowed) {
+                            CallChannel.VOIP
+                        } else {
+                            it.composerChannel
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isCompressingMedia = false,
+                        statusMessage = err.message ?: "Unable to attach file"
+                    )
+                }
+            }
+        }
+    }
+
+    fun startVoiceRecording() {
+        val state = _uiState.value
+        if (state.isRecordingVoice) return
+        val smsipAllowed = state.isSelfChat || (
+            state.activePeerAvailability != PeerAvailability.UNREGISTERED &&
+                state.activePeerAvailability != PeerAvailability.INACTIVE
+            )
+        if (!smsipAllowed) {
+            _uiState.update { it.copy(statusMessage = "Voice messages work on SMSIP chats") }
+            return
+        }
+        val outFile = voicemailAudioManager.createTempRecordingFile(prefix = "msg_voice")
+        val res = voicemailAudioManager.startRecording(outFile)
+        res.onSuccess {
+            voiceTimerJob?.cancel()
+            _uiState.update { it.copy(isRecordingVoice = true, voiceRecordingSeconds = 0) }
+            voiceTimerJob = viewModelScope.launch {
+                while (true) {
+                    delay(1000L)
+                    val next = _uiState.value.voiceRecordingSeconds + 1
+                    _uiState.update { it.copy(voiceRecordingSeconds = next) }
+                    if (next >= 120) {
+                        stopAndSendVoiceNote()
+                        break
+                    }
+                }
+            }
+        }.onFailure {
+            _uiState.update { it.copy(statusMessage = "Unable to start microphone recording") }
+        }
+    }
+
+    fun cancelVoiceRecording() {
+        voiceTimerJob?.cancel()
+        voiceTimerJob = null
+        if (_uiState.value.isRecordingVoice) {
+            voicemailAudioManager.cancelRecording()
+            _uiState.update { it.copy(isRecordingVoice = false, voiceRecordingSeconds = 0) }
+        }
+    }
+
+    fun stopAndSendVoiceNote() {
+        voiceTimerJob?.cancel()
+        voiceTimerJob = null
+        if (!_uiState.value.isRecordingVoice) return
+        val recorded = voicemailAudioManager.stopRecording()
+        _uiState.update { it.copy(isRecordingVoice = false, voiceRecordingSeconds = 0) }
+        if (recorded == null) {
+            _uiState.update { it.copy(statusMessage = "Recording too short") }
+            return
+        }
+        val sizeBytes = recorded.file.length().toInt()
+        if (sizeBytes > 600_000) {
+            runCatching { recorded.file.delete() }
+            _uiState.update { it.copy(statusMessage = "Voice note too large (max 600 KB)") }
+            return
+        }
+        val peer = _uiState.value.activePeerAddress
+        if (peer.isBlank()) {
+            runCatching { recorded.file.delete() }
+            return
+        }
+        val attachment = PendingMediaAttachment(
+            localUri = Uri.fromFile(recorded.file).toString(),
+            mimeType = "audio/mp4",
+            sizeBytes = sizeBytes,
+            width = 0,
+            height = 0,
+            displayName = "Voice note (${formatVoiceDuration(recorded.durationSeconds)})"
+        )
+        val isSelf = _uiState.value.isSelfChat
+        if (isSelf) {
+            sendViaSmsip(peer, "", attachment, PhotoTimerMode.ALWAYS, isSelfChat = true)
+            return
+        }
+        _uiState.update { it.copy(composerChannel = CallChannel.VOIP) }
+        if (!webRtcCoordinator.isSignalingOnline() && !webRtcCoordinator.isP2pDataChannelOpen.value) {
+            viewModelScope.launch {
+                webRtcCoordinator.queueVoipMessage(
+                    peerNumber = peer,
+                    body = "",
+                    mediaUri = attachment.localUri,
+                    mediaMimeType = attachment.mimeType,
+                    mediaSizeBytes = attachment.sizeBytes,
+                    photoTimerMode = PhotoTimerMode.ALWAYS
+                )
+                _uiState.update { it.copy(statusMessage = "Voice note queued for SMSIP") }
+            }
+            return
+        }
+        sendViaSmsip(peer, "", attachment, PhotoTimerMode.ALWAYS)
+    }
+
+    fun toggleVoicePlayback(uriOrPath: String) {
+        val raw = uriOrPath.trim()
+        if (raw.isBlank()) return
+        val path = if (raw.startsWith("file://", ignoreCase = true)) {
+            Uri.parse(raw).path.orEmpty()
+        } else {
+            raw
+        }
+        if (path.isNotBlank()) {
+            voicemailAudioManager.togglePlayback(path)
+        }
+    }
+
+    private fun formatVoiceDuration(seconds: Int): String {
+        val m = seconds / 60
+        val s = seconds % 60
+        return String.format("%d:%02d", m, s)
+    }
+
     fun clearAttachment() {
         val previous = _uiState.value.pendingAttachment?.localUri
         _uiState.update { it.copy(pendingAttachment = null) }
@@ -719,7 +954,8 @@ class MessagesViewModel @Inject constructor(
         }
 
         val isSelf = _uiState.value.isSelfChat
-        val selectedTimerMode = if (!isSelf && attachment != null) {
+        val isImageAttachment = attachment == null || attachment.mimeType.startsWith("image/", ignoreCase = true)
+        val selectedTimerMode = if (!isSelf && attachment != null && isImageAttachment) {
             _uiState.value.photoTimerMode
         } else {
             PhotoTimerMode.ALWAYS
@@ -754,6 +990,17 @@ class MessagesViewModel @Inject constructor(
                 return
             }
             sendViaSmsip(peer, trimmed, attachment, selectedTimerMode)
+        } else if (attachment != null && !isImageAttachment) {
+            _uiState.update {
+                it.copy(
+                    pendingMmsFallback = PendingMmsFallback(
+                        address = peer,
+                        caption = trimmed,
+                        attachment = attachment,
+                        reason = "Files and voice notes can be sent via SMSIP or shared using another app."
+                    )
+                )
+            }
         } else if (attachment != null) {
             sendViaMms(peer, trimmed, attachment)
         } else {
@@ -769,7 +1016,8 @@ class MessagesViewModel @Inject constructor(
         isSelfChat: Boolean = false
     ) {
         viewModelScope.launch {
-            val resolvedAttachment = if (attachment != null) {
+            val isImage = attachment == null || attachment.mimeType.startsWith("image/", ignoreCase = true)
+            val resolvedAttachment = if (attachment != null && isImage) {
                 val relocated = if (photoTimerMode != PhotoTimerMode.ALWAYS) {
                     MediaCompressionHelper.moveFileToTimedCache(context, attachment.localUri)
                 } else {
@@ -777,7 +1025,7 @@ class MessagesViewModel @Inject constructor(
                 }
                 if (relocated != null) attachment.copy(localUri = relocated) else attachment
             } else {
-                null
+                attachment
             }
             val base64 = if (isSelfChat) {
                 null
@@ -800,6 +1048,12 @@ class MessagesViewModel @Inject constructor(
                     return@launch
                 }
             }
+            val sentLabel = when {
+                attachment == null -> null
+                attachment.mimeType.startsWith("audio/", ignoreCase = true) -> "Voice note sent via SMSIP"
+                attachment.mimeType.startsWith("image/", ignoreCase = true) -> "Photo sent via SMSIP"
+                else -> "File sent via SMSIP"
+            }
             _uiState.update {
                 it.copy(
                     statusMessage = when (result.status) {
@@ -809,7 +1063,7 @@ class MessagesViewModel @Inject constructor(
                             "Recipient offline — message queued"
                         }
                         WebRtcMessageStatus.FAILED -> "Failed to send message"
-                        else -> if (attachment != null) "Photo sent via SMSIP" else null
+                        else -> sentLabel
                     }
                 )
             }
@@ -1095,6 +1349,8 @@ class MessagesViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        cancelVoiceRecording()
+        voicemailAudioManager.stopPlayback()
         webRtcCoordinator.setActiveOpenChatPeer("")
         super.onCleared()
     }

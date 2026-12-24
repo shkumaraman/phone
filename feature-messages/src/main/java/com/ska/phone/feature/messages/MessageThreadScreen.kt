@@ -150,12 +150,25 @@ fun MessageThreadScreen(
     onDeleteScheduled: (String) -> Unit = {},
     onCopyMessage: (String) -> Unit = {},
     onOpenContact: () -> Unit = {},
+    onAttachFile: (Uri) -> Unit = {},
+    onStartVoiceRecording: () -> Unit = {},
+    onCancelVoiceRecording: () -> Unit = {},
+    onStopAndSendVoiceNote: () -> Unit = {},
+    onToggleVoicePlayback: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    BackHandler(onBack = onBack)
+    var draft by remember { mutableStateOf("") }
+    var isAttachmentDrawerOpen by remember { mutableStateOf(false) }
+    var showContactPickerSheet by remember { mutableStateOf(false) }
+    BackHandler {
+        when {
+            state.isRecordingVoice -> onCancelVoiceRecording()
+            isAttachmentDrawerOpen -> isAttachmentDrawerOpen = false
+            else -> onBack()
+        }
+    }
     val context = LocalContext.current
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
-    var draft by remember { mutableStateOf("") }
     var deleteConfirmTarget by remember { mutableStateOf<UnifiedMessageItem?>(null) }
     var showMediaPickerSheet by remember { mutableStateOf(false) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
@@ -223,6 +236,86 @@ fun MessageThreadScreen(
             takePictureLauncher.launch(captureUri)
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            isAttachmentDrawerOpen = false
+            onAttachFile(uri)
+        }
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            isAttachmentDrawerOpen = false
+            onStartVoiceRecording()
+        } else {
+            onCopyMessage("Microphone permission is needed to record voice notes")
+        }
+    }
+
+    val requestVoiceRecording: () -> Unit = {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            isAttachmentDrawerOpen = false
+            onStartVoiceRecording()
+        } else {
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val insertOneTimeLocation: () -> Unit = {
+        onCopyMessage("Getting current location...")
+        fetchOneTimeLocation(
+            context = context,
+            onLocation = { lat, lng ->
+                val url = String.format(Locale.US, "https://maps.google.com/?q=%.6f,%.6f", lat, lng)
+                draft = if (draft.isBlank()) url else "${draft.trimEnd()}\n$url"
+                isAttachmentDrawerOpen = false
+                onCopyMessage("Location added to message")
+            },
+            onError = { msg -> onCopyMessage(msg) }
+        )
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val granted = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            insertOneTimeLocation()
+        } else {
+            onCopyMessage("Location permission is needed to share your location")
+        }
+    }
+
+    val requestOneTimeLocation: () -> Unit = {
+        val hasFine = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasFine || hasCoarse) {
+            insertOneTimeLocation()
+        } else {
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                )
+            )
         }
     }
 
@@ -424,7 +517,9 @@ fun MessageThreadScreen(
                         linkPreviews = state.linkPreviews,
                         loadPreviewBitmap = loadPreviewBitmap,
                         onImageClick = {
-                            if (!msg.photoExpired && !msg.deletedForEveryone && !msg.mediaUri.isNullOrBlank()) {
+                            val mime = msg.mediaMimeType?.lowercase().orEmpty()
+                            val isImage = mime.isBlank() || mime.startsWith("image/")
+                            if (isImage && !msg.photoExpired && !msg.deletedForEveryone && !msg.mediaUri.isNullOrBlank()) {
                                 viewerItem = msg
                             }
                         },
@@ -447,7 +542,25 @@ fun MessageThreadScreen(
                                 onCopyMessage("Message copied")
                             }
                         },
-                        onRequestDelete = { deleteConfirmTarget = msg }
+                        onRequestDelete = { deleteConfirmTarget = msg },
+                        voicePlaybackState = state.voicePlaybackState,
+                        onToggleVoicePlayback = onToggleVoicePlayback,
+                        onOpenFile = { uriString, mimeType ->
+                            val shareUri = MediaCompressionHelper.toShareableUri(context, uriString)
+                            if (shareUri != null) {
+                                runCatching {
+                                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(shareUri, mimeType ?: "*/*")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(viewIntent)
+                                }.onFailure {
+                                    onCopyMessage("No app found to open this file")
+                                }
+                            } else {
+                                onCopyMessage("File unavailable")
+                            }
+                        }
                     )
                 }
             }
@@ -472,224 +585,213 @@ fun MessageThreadScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .navigationBarsPadding()
             ) {
-                val smsipDisabled = !state.isSelfChat && (
-                    state.activePeerAvailability == PeerAvailability.UNREGISTERED ||
-                        state.activePeerAvailability == PeerAvailability.INACTIVE
-                    )
-                val statusHint = if (state.isSelfChat) {
-                    null
-                } else {
-                    when (state.activePeerAvailability) {
-                        PeerAvailability.UNREGISTERED -> "Not on SMSIP · Using SIM"
-                        PeerAvailability.INACTIVE -> "Number inactive on SMSIP · Using SIM"
-                        PeerAvailability.OFFLINE -> if (state.composerChannel == CallChannel.VOIP) {
-                            "Recipient offline · Messages will queue"
-                        } else {
-                            null
-                        }
-                        else -> null
-                    }
-                }
-                if (statusHint != null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 4.dp)
-                            .testTag("smsip_status_hint"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Info,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = statusHint,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                if (!state.isSelfChat) {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(bottom = 6.dp)
-                    ) {
-                        if (state.simSlots.isEmpty()) {
-                            item(key = "composer_sim_default") {
-                                FilterChip(
-                                    selected = state.composerChannel == CallChannel.SIM,
-                                    onClick = { onSelectChannel(CallChannel.SIM) },
-                                    label = { Text(if (hasAttachment) "MMS" else "SMS") },
-                                    leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
-                                    modifier = Modifier.testTag("composer_mode_sim")
-                                )
-                            }
-                        } else {
-                            items(state.simSlots, key = { "sim_${it.subscriptionId}" }) { slot ->
-                                val isSelected = state.composerChannel == CallChannel.SIM &&
-                                    state.selectedSimId == slot.subscriptionId
-                                val label = if (hasAttachment) "${slot.shortLabel} MMS" else slot.shortLabel
-                                FilterChip(
-                                    selected = isSelected,
-                                    onClick = {
-                                        onSelectChannel(CallChannel.SIM)
-                                        onSelectSim(slot.subscriptionId)
-                                    },
-                                    label = { Text(label) },
-                                    leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
-                                    modifier = Modifier.testTag("composer_mode_sim_${slot.slotIndex + 1}")
-                                )
-                            }
-                        }
-                        item(key = "composer_smsip") {
-                            val smsipLabel = when (state.activePeerAvailability) {
-                                PeerAvailability.UNREGISTERED -> "Not on SMSIP"
-                                PeerAvailability.INACTIVE -> "Inactive"
-                                else -> "SMSIP"
-                            }
-                            FilterChip(
-                                selected = !smsipDisabled && state.composerChannel == CallChannel.VOIP,
-                                enabled = !smsipDisabled,
-                                onClick = { onSelectChannel(CallChannel.VOIP) },
-                                label = { Text(smsipLabel) },
-                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Chat, null, Modifier.size(16.dp)) },
-                                modifier = Modifier.testTag("composer_mode_voip")
-                            )
-                        }
-                    }
-                }
-
-                AnimatedVisibility(visible = state.isCompressingMedia || state.pendingAttachment != null) {
-                    AttachmentPreviewStrip(
-                        attachment = state.pendingAttachment,
-                        isCompressing = state.isCompressingMedia,
-                        modeLabel = if (state.isSelfChat) {
-                            "Photo"
-                        } else if (state.composerChannel == CallChannel.VOIP) {
-                            "SMSIP"
-                        } else {
-                            "MMS"
-                        },
-                        photoTimerBadge = if (!state.isSelfChat && state.composerChannel == CallChannel.VOIP && state.photoTimerMode != PhotoTimerMode.ALWAYS) {
-                            state.photoTimerMode.displayLabel
-                        } else {
-                            null
-                        },
-                        onRemove = onRemoveAttachment
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    IconButton(
-                        onClick = { showMediaPickerSheet = true },
-                        modifier = Modifier.testTag("attach_image_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.AddPhotoAlternate,
-                            contentDescription = "Attach image",
-                            tint = MaterialTheme.colorScheme.primary
+                    val smsipDisabled = !state.isSelfChat && (
+                        state.activePeerAvailability == PeerAvailability.UNREGISTERED ||
+                            state.activePeerAvailability == PeerAvailability.INACTIVE
                         )
-                    }
-                    Surface(
-                        modifier = Modifier.weight(1f),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(28.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TextField(
-                                value = draft,
-                                onValueChange = { draft = it },
-                                placeholder = {
-                                    Text(
-                                        when {
-                                            hasAttachment -> "Add caption (optional)"
-                                            state.isSelfChat -> "Message"
-                                            state.composerChannel == CallChannel.VOIP -> "SMSIP message"
-                                            else -> "Text message"
-                                        }
-                                    )
-                                },
-                                colors = TextFieldDefaults.colors(
-                                    focusedContainerColor = Color.Transparent,
-                                    unfocusedContainerColor = Color.Transparent,
-                                    focusedIndicatorColor = Color.Transparent,
-                                    unfocusedIndicatorColor = Color.Transparent
-                                ),
-                                maxLines = 4,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("message_composer_input")
-                            )
-                            if (!state.isSelfChat && state.composerChannel == CallChannel.VOIP && !smsipDisabled) {
-                                DottedPhotoTimerBadge(
-                                    mode = state.photoTimerMode,
-                                    onTapCycle = onCyclePhotoTimerMode,
-                                    onSelectMode = onSelectPhotoTimerMode
-                                )
+                    val statusHint = if (state.isSelfChat) {
+                        null
+                    } else {
+                        when (state.activePeerAvailability) {
+                            PeerAvailability.UNREGISTERED -> "Not on SMSIP · Using SIM"
+                            PeerAvailability.INACTIVE -> "Number inactive on SMSIP · Using SIM"
+                            PeerAvailability.OFFLINE -> if (state.composerChannel == CallChannel.VOIP) {
+                                "Recipient offline · Messages will queue"
+                            } else {
+                                null
                             }
+                            else -> null
                         }
                     }
-                    if (draft.isNotBlank()) {
-                        IconButton(
-                            onClick = { showScheduleSheet = true },
-                            modifier = Modifier.testTag("schedule_message_button")
+                    if (statusHint != null && !state.isRecordingVoice) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 4.dp)
+                                .testTag("smsip_status_hint"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Schedule,
-                                contentDescription = "Schedule message",
-                                tint = MaterialTheme.colorScheme.primary
+                                imageVector = Icons.Filled.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = statusHint,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                    Surface(
-                        onClick = {
+                    if (!state.isSelfChat && !state.isRecordingVoice && !isAttachmentDrawerOpen) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        ) {
+                            if (state.simSlots.isEmpty()) {
+                                item(key = "composer_sim_default") {
+                                    FilterChip(
+                                        selected = state.composerChannel == CallChannel.SIM,
+                                        onClick = { onSelectChannel(CallChannel.SIM) },
+                                        label = { Text(if (hasAttachment) "MMS" else "SMS") },
+                                        leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
+                                        modifier = Modifier.testTag("composer_mode_sim")
+                                    )
+                                }
+                            } else {
+                                items(state.simSlots, key = { "sim_${it.subscriptionId}" }) { slot ->
+                                    val isSelected = state.composerChannel == CallChannel.SIM &&
+                                        state.selectedSimId == slot.subscriptionId
+                                    val label = if (hasAttachment) "${slot.shortLabel} MMS" else slot.shortLabel
+                                    FilterChip(
+                                        selected = isSelected,
+                                        onClick = {
+                                            onSelectChannel(CallChannel.SIM)
+                                            onSelectSim(slot.subscriptionId)
+                                        },
+                                        label = { Text(label) },
+                                        leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
+                                        modifier = Modifier.testTag("composer_mode_sim_${slot.slotIndex + 1}")
+                                    )
+                                }
+                            }
+                            item(key = "composer_smsip") {
+                                val smsipLabel = when (state.activePeerAvailability) {
+                                    PeerAvailability.UNREGISTERED -> "Not on SMSIP"
+                                    PeerAvailability.INACTIVE -> "Inactive"
+                                    else -> "SMSIP"
+                                }
+                                FilterChip(
+                                    selected = !smsipDisabled && state.composerChannel == CallChannel.VOIP,
+                                    enabled = !smsipDisabled,
+                                    onClick = { onSelectChannel(CallChannel.VOIP) },
+                                    label = { Text(smsipLabel) },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Chat, null, Modifier.size(16.dp)) },
+                                    modifier = Modifier.testTag("composer_mode_voip")
+                                )
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = state.isCompressingMedia || state.pendingAttachment != null) {
+                        val isImageAtt = state.pendingAttachment == null ||
+                            state.pendingAttachment.mimeType.startsWith("image/", ignoreCase = true)
+                        AttachmentPreviewStrip(
+                            attachment = state.pendingAttachment,
+                            isCompressing = state.isCompressingMedia,
+                            modeLabel = when {
+                                state.isSelfChat -> if (isImageAtt) "Photo" else "Saved"
+                                state.composerChannel == CallChannel.VOIP -> "SMSIP"
+                                else -> "MMS"
+                            },
+                            photoTimerBadge = if (!state.isSelfChat && isImageAtt && state.composerChannel == CallChannel.VOIP && state.photoTimerMode != PhotoTimerMode.ALWAYS) {
+                                state.photoTimerMode.displayLabel
+                            } else {
+                                null
+                            },
+                            onRemove = onRemoveAttachment
+                        )
+                    }
+
+                    GoogleStyleComposerBar(
+                        draft = draft,
+                        onDraftChange = { draft = it },
+                        placeholder = when {
+                            hasAttachment -> "Add caption"
+                            state.isSelfChat -> "Message"
+                            state.composerChannel == CallChannel.VOIP -> "SMSIP message"
+                            else -> "Text message"
+                        },
+                        isAttachmentDrawerOpen = isAttachmentDrawerOpen,
+                        onToggleAttachments = {
+                            isAttachmentDrawerOpen = !isAttachmentDrawerOpen
+                        },
+                        onQuickGalleryClick = {
+                            isAttachmentDrawerOpen = false
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        showPhotoTimerBadge = !state.isSelfChat && state.composerChannel == CallChannel.VOIP && !smsipDisabled,
+                        photoTimerMode = state.photoTimerMode,
+                        onCyclePhotoTimerMode = onCyclePhotoTimerMode,
+                        onSelectPhotoTimerMode = onSelectPhotoTimerMode,
+                        hasAttachment = hasAttachment,
+                        canSend = canSend,
+                        isVoipChannel = state.composerChannel == CallChannel.VOIP,
+                        isRecordingVoice = state.isRecordingVoice,
+                        voiceRecordingSeconds = state.voiceRecordingSeconds,
+                        onStartVoiceRecord = requestVoiceRecording,
+                        onCancelVoiceRecord = onCancelVoiceRecording,
+                        onStopAndSendVoiceRecord = onStopAndSendVoiceNote,
+                        onSend = {
                             if (canSend) {
                                 onSend(draft)
                                 draft = ""
+                                isAttachmentDrawerOpen = false
+                            }
+                        }
+                    )
+                }
+
+                AnimatedVisibility(visible = isAttachmentDrawerOpen && !state.isRecordingVoice) {
+                    DraggableAttachmentDrawer(
+                        onDismiss = { isAttachmentDrawerOpen = false },
+                        onGalleryClick = {
+                            isAttachmentDrawerOpen = false
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onCameraClick = {
+                            isAttachmentDrawerOpen = false
+                            launchCamera()
+                        },
+                        onFilesClick = {
+                            filePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        onContactsClick = {
+                            isAttachmentDrawerOpen = false
+                            showContactPickerSheet = true
+                        },
+                        onScheduleClick = {
+                            if (draft.isBlank()) {
+                                onCopyMessage("Type a message first to schedule")
+                            } else {
+                                isAttachmentDrawerOpen = false
+                                showScheduleSheet = true
                             }
                         },
-                        enabled = canSend,
-                        color = if (state.composerChannel == CallChannel.VOIP) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.secondary
-                        },
-                        shape = CircleShape,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("send_message_button")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Send message",
-                                tint = if (state.composerChannel == CallChannel.VOIP) {
-                                    MaterialTheme.colorScheme.onPrimary
-                                } else {
-                                    MaterialTheme.colorScheme.onSecondary
-                                },
-                                modifier = Modifier.size(20.dp)
-                            )
+                        onLocationClick = {
+                            requestOneTimeLocation()
                         }
-                    }
+                    )
                 }
             }
         }
         }
+    }
+
+    if (showContactPickerSheet) {
+        ComposerContactPickerSheet(
+            contacts = state.contacts,
+            onSelectContact = { name, number ->
+                val formatted = if (name != number) "$name\n$number" else number
+                draft = if (draft.isBlank()) formatted else "${draft.trimEnd()}\n$formatted"
+            },
+            onDismiss = { showContactPickerSheet = false }
+        )
     }
 
     selectedPhoneNumber?.let { phone ->
@@ -943,7 +1045,11 @@ fun MessageThreadScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(14.dp))
-                Text("Carrier MMS unavailable", style = MaterialTheme.typography.titleLarge)
+                val isImageFallback = fallback.attachment.mimeType.startsWith("image/", ignoreCase = true)
+                Text(
+                    text = if (isImageFallback) "Carrier MMS unavailable" else "Cannot send via SIM SMS",
+                    style = MaterialTheme.typography.titleLarge
+                )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = fallback.reason,
@@ -968,9 +1074,9 @@ fun MessageThreadScreen(
                         onDismissMmsFallback()
                         if (intent != null) {
                             runCatching {
-                                context.startActivity(Intent.createChooser(intent, "Send photo"))
+                                context.startActivity(Intent.createChooser(intent, if (isImageFallback) "Send photo" else "Share file"))
                             }.onFailure {
-                                onCopyMessage("No compatible MMS app found")
+                                onCopyMessage("No compatible app found")
                             }
                         }
                     },
@@ -980,7 +1086,7 @@ fun MessageThreadScreen(
                         .height(48.dp)
                         .testTag("mms_fallback_system_button")
                 ) {
-                    Text("Open system MMS / Share")
+                    Text(if (isImageFallback) "Open system MMS / Share" else "Share via another app")
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(
@@ -1000,7 +1106,7 @@ fun MessageThreadScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DottedPhotoTimerBadge(
+internal fun DottedPhotoTimerBadge(
     mode: PhotoTimerMode,
     onTapCycle: () -> Unit,
     onSelectMode: (PhotoTimerMode) -> Unit
@@ -1158,7 +1264,10 @@ private fun MessageBubble(
     onPhoneClick: (String) -> Unit,
     onUrlClick: (String) -> Unit,
     onCopy: () -> Unit,
-    onRequestDelete: () -> Unit
+    onRequestDelete: () -> Unit,
+    voicePlaybackState: com.ska.phone.core.webrtc.VoicemailPlaybackState = com.ska.phone.core.webrtc.VoicemailPlaybackState(),
+    onToggleVoicePlayback: (String) -> Unit = {},
+    onOpenFile: (String, String?) -> Unit = { _, _ -> }
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val detectedOtp = remember(item.id, item.body, item.isOutgoing, item.deletedForEveryone) {
@@ -1279,20 +1388,43 @@ private fun MessageBubble(
                         }
                         else -> {
                             val mediaUri = item.mediaUri
+                            val mimeLower = item.mediaMimeType?.lowercase().orEmpty()
+                            val isAudio = !mediaUri.isNullOrBlank() && mimeLower.startsWith("audio/")
+                            val isFile = !mediaUri.isNullOrBlank() && mimeLower.isNotBlank() &&
+                                !mimeLower.startsWith("image/") && !mimeLower.startsWith("audio/")
                             if (!mediaUri.isNullOrBlank()) {
-                                if (item.photoTimerMode != PhotoTimerMode.ALWAYS) {
-                                    MaskedTimedPhotoCard(
-                                        mode = item.photoTimerMode,
-                                        isOutgoing = item.isOutgoing,
-                                        contentColor = contentColor,
-                                        textScale = metaTextScale,
-                                        onClick = onImageClick
-                                    )
-                                } else {
-                                    InlineBubbleImage(
-                                        uriString = mediaUri,
-                                        onClick = onImageClick
-                                    )
+                                when {
+                                    isAudio -> {
+                                        VoiceMessageBubble(
+                                            uriString = mediaUri,
+                                            playbackState = voicePlaybackState,
+                                            contentColor = contentColor,
+                                            onTogglePlay = onToggleVoicePlayback
+                                        )
+                                    }
+                                    isFile -> {
+                                        FileAttachmentBubble(
+                                            uriString = mediaUri,
+                                            mimeType = item.mediaMimeType,
+                                            contentColor = contentColor,
+                                            onOpenFile = { onOpenFile(mediaUri, item.mediaMimeType) }
+                                        )
+                                    }
+                                    item.photoTimerMode != PhotoTimerMode.ALWAYS -> {
+                                        MaskedTimedPhotoCard(
+                                            mode = item.photoTimerMode,
+                                            isOutgoing = item.isOutgoing,
+                                            contentColor = contentColor,
+                                            textScale = metaTextScale,
+                                            onClick = onImageClick
+                                        )
+                                    }
+                                    else -> {
+                                        InlineBubbleImage(
+                                            uriString = mediaUri,
+                                            onClick = onImageClick
+                                        )
+                                    }
                                 }
                                 if (item.body.isNotBlank()) {
                                     Spacer(modifier = Modifier.height(6.dp))
@@ -1311,7 +1443,7 @@ private fun MessageBubble(
                                     onUrlClick = onUrlClick,
                                     onLongPress = { menuExpanded = true },
                                     modifier = Modifier.padding(
-                                        horizontal = if (item.mediaUri != null && item.photoTimerMode == PhotoTimerMode.ALWAYS) 6.dp else 0.dp
+                                        horizontal = if (item.mediaUri != null && !isAudio && !isFile && item.photoTimerMode == PhotoTimerMode.ALWAYS) 6.dp else 0.dp
                                     )
                                 )
                             }

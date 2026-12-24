@@ -1427,19 +1427,50 @@ class WebRtcCoordinator @Inject constructor(
             val clean = base64Data.substringAfter("base64,", base64Data).trim()
             val bytes = Base64.decode(clean, Base64.DEFAULT)
             if (bytes.isEmpty()) return@runCatching null
-            val ext = if (mimeType?.contains("png", ignoreCase = true) == true) "png" else "jpg"
-            val dir = if (photoTimerMode == PhotoTimerMode.ALWAYS) {
-                PhoneStorageHelper.mediaDir(context)
-            } else {
-                PhoneStorageHelper.timedMediaDir(context)
+            val normalizedMime = mimeType?.lowercase().orEmpty()
+            val ext = resolveExtensionForMime(normalizedMime)
+            val isAudio = normalizedMime.startsWith("audio/")
+            val dir = when {
+                photoTimerMode != PhotoTimerMode.ALWAYS -> PhoneStorageHelper.timedMediaDir(context)
+                isAudio -> PhoneStorageHelper.voicemailDir(context)
+                else -> PhoneStorageHelper.mediaDir(context)
             }
-            val outFile = File(dir, "rx_${UUID.randomUUID()}.$ext")
+            val prefix = if (isAudio) "voice_rx_" else "rx_"
+            val outFile = File(dir, "$prefix${UUID.randomUUID()}.$ext")
             FileOutputStream(outFile).use { fos ->
                 fos.write(bytes)
                 fos.flush()
             }
             Uri.fromFile(outFile).toString()
         }.getOrNull()
+    }
+
+    private fun resolveExtensionForMime(mime: String): String {
+        return when {
+            mime.contains("mp4") && mime.startsWith("audio/") -> "m4a"
+            mime.contains("m4a") || mime.contains("aac") -> "m4a"
+            mime.contains("mpeg") && mime.startsWith("audio/") -> "mp3"
+            mime.contains("ogg") -> "ogg"
+            mime.contains("wav") -> "wav"
+            mime.contains("3gpp") -> "3gp"
+            mime.contains("png") -> "png"
+            mime.contains("webp") -> "webp"
+            mime.contains("gif") -> "gif"
+            mime.contains("pdf") -> "pdf"
+            mime.contains("plain") -> "txt"
+            mime.contains("csv") -> "csv"
+            mime.contains("json") -> "json"
+            mime.contains("zip") -> "zip"
+            mime.contains("wordprocessingml") -> "docx"
+            mime.contains("msword") -> "doc"
+            mime.contains("spreadsheetml") -> "xlsx"
+            mime.contains("ms-excel") -> "xls"
+            mime.contains("presentationml") -> "pptx"
+            mime.contains("ms-powerpoint") -> "ppt"
+            mime.startsWith("image/") -> "jpg"
+            mime.startsWith("audio/") -> "m4a"
+            else -> "bin"
+        }
     }
 
     private fun observeSignalingEvents() {

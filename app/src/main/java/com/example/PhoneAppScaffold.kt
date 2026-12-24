@@ -867,6 +867,11 @@ fun PhoneAppScaffold(
                                 onRescheduleMessage = messagesViewModel::rescheduleMessage,
                                 onDeleteScheduled = messagesViewModel::deleteScheduledMessage,
                                 onCopyMessage = toastMessage,
+                                onAttachFile = messagesViewModel::attachFile,
+                                onStartVoiceRecording = messagesViewModel::startVoiceRecording,
+                                onCancelVoiceRecording = messagesViewModel::cancelVoiceRecording,
+                                onStopAndSendVoiceNote = messagesViewModel::stopAndSendVoiceNote,
+                                onToggleVoicePlayback = messagesViewModel::toggleVoicePlayback,
                                 onOpenContact = {
                                     val addr = messagesState.activePeerAddress.trim()
                                     if (addr.isNotEmpty()) {

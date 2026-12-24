@@ -32,7 +32,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.CircularProgressIndicator
@@ -244,40 +246,65 @@ internal fun AttachmentPreviewStrip(
                     modifier = Modifier.weight(1f)
                 )
             } else if (attachment != null) {
-                val bmp = rememberLocalImageBitmap(attachment.localUri, maxDim = 256)
-                Box(
-                    modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp,
-                            contentDescription = "Selected photo preview",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                val mimeLower = attachment.mimeType.lowercase()
+                val isImage = mimeLower.startsWith("image/")
+                val isAudio = mimeLower.startsWith("audio/")
+                if (isImage) {
+                    val bmp = rememberLocalImageBitmap(attachment.localUri, maxDim = 256)
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription = "Selected photo preview",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(Icons.Filled.BrokenImage, contentDescription = null)
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isAudio) Icons.Filled.Mic else Icons.Filled.Description,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer
                         )
-                    } else {
-                        Icon(Icons.Filled.BrokenImage, contentDescription = null)
                     }
                 }
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (photoTimerBadge != null) {
-                            "Ready to send via $modeLabel · $photoTimerBadge"
-                        } else {
-                            "Ready to send via $modeLabel"
+                        text = when {
+                            !isImage && !attachment.displayName.isNullOrBlank() -> attachment.displayName
+                            photoTimerBadge != null -> "Ready to send via $modeLabel · $photoTimerBadge"
+                            else -> "Ready to send via $modeLabel"
                         },
                         style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
                     )
                     Text(
-                        text = "Compressed · ${MediaCompressionHelper.formatFileSize(attachment.sizeBytes)}",
+                        text = if (isImage) {
+                            "Compressed · ${MediaCompressionHelper.formatFileSize(attachment.sizeBytes)}"
+                        } else {
+                            "${if (isAudio) "Audio" else "File"} · ${MediaCompressionHelper.formatFileSize(attachment.sizeBytes)} · $modeLabel"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
                     )
                 }
                 IconButton(
