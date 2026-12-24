@@ -90,6 +90,9 @@ interface SignalingApi {
     @GET("api/v1/spaces/{spaceId}")
     suspend fun getSpace(@Path("spaceId") spaceId: String): SpaceDto
 
+    @GET("api/v1/spaces/{spaceId}/avatar")
+    suspend fun getSpaceAvatar(@Path("spaceId") spaceId: String): SpaceAvatarResponse
+
     @PUT("api/v1/spaces/{spaceId}/info")
     suspend fun updateSpaceInfo(
         @Path("spaceId") spaceId: String,

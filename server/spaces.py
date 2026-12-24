@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 MAX_SPACE_MEDIA_BASE64_CHARS = 900_000
+MAX_SPACE_AVATAR_BASE64_CHARS = 260_000
 MAX_PENDING_SPACE_EVENTS_PER_USER = 300
 ALLOWED_SLOW_MODES = {0, 10, 30, 60, 300, 900, 3600}
 
@@ -43,6 +44,9 @@ class UpdateSpaceInfoRequest(BaseModel):
     actor_number: str
     name: str
     description: str = ""
+    avatar_tint_index: Optional[int] = None
+    avatar_base64: Optional[str] = None
+    remove_avatar: bool = False
 
 
 class UpdateSpaceRulesRequest(BaseModel):
@@ -129,11 +133,21 @@ def init_space_tables(conn) -> None:
             pinned_message_id TEXT,
             pinned_message_preview TEXT,
             pinned_message_sender TEXT,
+            avatar_base64 TEXT,
+            avatar_updated_at INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         )
         """
     )
+    existing_cols = {
+        str(r["name"]) if hasattr(r, "keys") else str(r[1])
+        for r in conn.execute("PRAGMA table_info(spaces)").fetchall()
+    }
+    if "avatar_base64" not in existing_cols:
+        conn.execute("ALTER TABLE spaces ADD COLUMN avatar_base64 TEXT")
+    if "avatar_updated_at" not in existing_cols:
+        conn.execute("ALTER TABLE spaces ADD COLUMN avatar_updated_at INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS space_members (
@@ -220,6 +234,7 @@ def _row_to_space_dict(row, members: List[dict], banned_members: Optional[List[d
         "description": str(row["description"] or ""),
         "owner_number": owner_override if owner_override else str(row["owner_number"]),
         "avatar_tint_index": int(row["avatar_tint_index"] or 0),
+        "avatar_updated_at": int(row["avatar_updated_at"] or 0) if ("avatar_updated_at" in row.keys()) else 0,
         "can_send_messages": bool(row["can_send_messages"]),
         "can_send_media": bool(row["can_send_media"]),
         "can_send_links": bool(row["can_send_links"]),
@@ -478,6 +493,7 @@ def create_spaces_router(
         timestamp: int,
         message_id: Optional[str] = None,
         skip_actor_device: bool = True,
+        space_name: Optional[str] = None,
     ) -> Dict[str, str]:
         results: Dict[str, str] = {}
         seen = set()
@@ -521,7 +537,9 @@ def create_spaces_router(
                 }
                 if event_type == "space_message":
                     fcm_data["body"] = str(envelope.get("body") or "")[:200]
-                    fcm_data["sender_name"] = str(envelope.get("sender_name") or "")[:80]
+                    fcm_data["sender_name"] = str(envelope.get("sender_name") or envelope.get("status") or "")[:80]
+                    if space_name:
+                        fcm_data["space_name"] = str(space_name)[:80]
                 send_fcm_data(target, fcm_data, high_priority=True)
                 results[target] = "queued"
         return results
@@ -714,12 +732,36 @@ def create_spaces_router(
             raise HTTPException(status_code=404, detail="Space not found")
         return space
 
+    @router.get("/{space_id}/avatar")
+    async def get_space_avatar(space_id: str):
+        with db_lock:
+            conn = get_db()
+            try:
+                row = conn.execute(
+                    "SELECT space_id, avatar_base64, avatar_updated_at FROM spaces WHERE space_id = ?",
+                    (space_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None or not row["avatar_base64"]:
+            raise HTTPException(status_code=404, detail="Space avatar not found")
+        return {
+            "space_id": str(row["space_id"]),
+            "avatar_base64": str(row["avatar_base64"]),
+            "avatar_updated_at": int(row["avatar_updated_at"] or 0),
+        }
+
     @router.put("/{space_id}/info")
     async def update_space_info(space_id: str, request: UpdateSpaceInfoRequest):
         actor_num = normalize_number(request.actor_number)
         name = request.name.strip()
         if not name:
             raise HTTPException(status_code=400, detail="Space name cannot be empty")
+        cleaned_avatar: Optional[str] = None
+        if request.avatar_base64 is not None and not request.remove_avatar:
+            cleaned_avatar = request.avatar_base64.strip()
+            if len(cleaned_avatar) > MAX_SPACE_AVATAR_BASE64_CHARS:
+                raise HTTPException(status_code=413, detail="Space avatar image is too large")
         now = _now_ms()
         with db_lock:
             conn = get_db()
@@ -739,10 +781,26 @@ def create_spaces_router(
                 if not allowed:
                     raise HTTPException(status_code=403, detail="You do not have permission to edit Space info")
                 actor_member_num = _to_virtual_conn(conn, str(actor["member_number"]))
-                conn.execute(
-                    "UPDATE spaces SET name = ?, description = ?, updated_at = ? WHERE space_id = ?",
-                    (name, request.description.strip(), now, space_id),
+                next_tint = (
+                    max(0, min(5, int(request.avatar_tint_index)))
+                    if request.avatar_tint_index is not None
+                    else int(s_row["avatar_tint_index"] or 0)
                 )
+                if request.remove_avatar:
+                    conn.execute(
+                        "UPDATE spaces SET name = ?, description = ?, avatar_tint_index = ?, avatar_base64 = NULL, avatar_updated_at = 0, updated_at = ? WHERE space_id = ?",
+                        (name, request.description.strip(), next_tint, now, space_id),
+                    )
+                elif cleaned_avatar is not None and cleaned_avatar != "":
+                    conn.execute(
+                        "UPDATE spaces SET name = ?, description = ?, avatar_tint_index = ?, avatar_base64 = ?, avatar_updated_at = ?, updated_at = ? WHERE space_id = ?",
+                        (name, request.description.strip(), next_tint, cleaned_avatar, now, now, space_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE spaces SET name = ?, description = ?, avatar_tint_index = ?, updated_at = ? WHERE space_id = ?",
+                        (name, request.description.strip(), next_tint, now, space_id),
+                    )
                 conn.commit()
                 space = _load_space_full(conn, space_id)
             finally:
@@ -1299,6 +1357,7 @@ def create_spaces_router(
                 targets = [_to_virtual_conn(conn, str(r["member_number"])) for r in member_rows]
                 sender_virtual = _to_virtual_conn(conn, str(sender["member_number"]))
                 sender_name = request.sender_name.strip() or str(sender["display_name"] or sender_virtual)
+                space_name = str(s_row["name"] or "")
             finally:
                 conn.close()
 
@@ -1322,6 +1381,7 @@ def create_spaces_router(
             event_type="space_message",
             timestamp=now,
             message_id=msg_id,
+            space_name=space_name,
         )
         return {"status": "ok", "id": msg_id, "delivery": delivery}
 

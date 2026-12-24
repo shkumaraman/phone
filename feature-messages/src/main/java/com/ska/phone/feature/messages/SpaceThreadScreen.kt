@@ -1,7 +1,10 @@
 package com.ska.phone.feature.messages
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
@@ -24,22 +27,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PushPin
@@ -52,8 +53,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -72,11 +73,22 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.ska.phone.core.telecom.ContactPhoneIndex
+import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.MediaCompressionHelper
+import com.ska.phone.core.telecom.phoneNumbersMatch
+import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
+import com.ska.phone.core.webrtc.PhotoTimerMode
 import com.ska.phone.core.webrtc.SpaceMessageEntity
+import com.ska.phone.core.webrtc.VoicemailPlaybackState
 import com.ska.phone.core.webrtc.containsUrl
 import com.ska.phone.core.webrtc.formatSlowModeLabel
 import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Locale
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -92,21 +104,164 @@ fun SpaceThreadScreen(
     onDeleteForMe: (String) -> Unit,
     onDeleteForEveryone: (SpaceMessageEntity) -> Unit,
     onToast: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    contacts: List<DeviceContact> = emptyList(),
+    onOpenSenderContact: (String) -> Unit = {},
+    onAttachFile: (Uri) -> Unit = {},
+    onStartVoiceRecording: () -> Unit = {},
+    onCancelVoiceRecording: () -> Unit = {},
+    onStopAndSendVoiceNote: () -> Unit = {},
+    onToggleVoicePlayback: (String) -> Unit = {}
 ) {
-    BackHandler(onBack = onBack)
     val context = LocalContext.current
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
     val space = state.activeSpace
     val perms = state.permissions
+    val contactIndex = remember(contacts) { ContactPhoneIndex(contacts) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf("") }
+    var isAttachmentDrawerOpen by remember { mutableStateOf(false) }
+    var showContactPickerSheet by remember { mutableStateOf(false) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+    BackHandler {
+        when {
+            state.isRecordingVoice -> onCancelVoiceRecording()
+            isAttachmentDrawerOpen -> isAttachmentDrawerOpen = false
+            else -> onBack()
+        }
+    }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) onAttachMedia(uri)
+        if (uri != null) {
+            isAttachmentDrawerOpen = false
+            onAttachMedia(uri)
+        }
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val captured = pendingCameraUri
+        pendingCameraUri = null
+        if (success && captured != null) {
+            onAttachMedia(captured)
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val captureUri = MediaCompressionHelper.createCameraCaptureUri(context)
+            pendingCameraUri = captureUri
+            takePictureLauncher.launch(captureUri)
+        } else {
+            onToast("Camera permission is needed to take a photo")
+        }
+    }
+
+    val launchCamera: () -> Unit = {
+        isAttachmentDrawerOpen = false
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            val captureUri = MediaCompressionHelper.createCameraCaptureUri(context)
+            pendingCameraUri = captureUri
+            takePictureLauncher.launch(captureUri)
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            isAttachmentDrawerOpen = false
+            onAttachFile(uri)
+        }
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            isAttachmentDrawerOpen = false
+            onStartVoiceRecording()
+        } else {
+            onToast("Microphone permission is needed to record voice notes")
+        }
+    }
+
+    val requestVoiceRecording: () -> Unit = {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            isAttachmentDrawerOpen = false
+            onStartVoiceRecording()
+        } else {
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val canLinksNow = perms?.canSendLinks ?: true
+    val insertOneTimeLocation: () -> Unit = {
+        if (!canLinksNow) {
+            onToast("Sending links is disabled in this Space")
+        } else {
+            onToast("Getting current location...")
+            fetchOneTimeLocation(
+                context = context,
+                onLocation = { lat, lng ->
+                    val url = String.format(Locale.US, "https://maps.google.com/?q=%.6f,%.6f", lat, lng)
+                    draft = if (draft.isBlank()) url else "${draft.trimEnd()}\n$url"
+                    isAttachmentDrawerOpen = false
+                    onToast("Location added to message")
+                },
+                onError = { msg -> onToast(msg) }
+            )
+        }
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grantedMap ->
+        val granted = grantedMap[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grantedMap[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            insertOneTimeLocation()
+        } else {
+            onToast("Location permission is needed to share your location")
+        }
+    }
+
+    val requestOneTimeLocation: () -> Unit = {
+        val hasFine = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasFine || hasCoarse) {
+            insertOneTimeLocation()
+        } else {
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                )
+            )
+        }
     }
 
     LaunchedEffect(state.messages.size) {
@@ -119,9 +274,7 @@ fun SpaceThreadScreen(
         modifier = modifier
             .fillMaxSize()
             .widthIn(max = 720.dp)
-            .imePadding()
     ) {
-        // Header bar (tap to open Space Info)
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             tonalElevation = 1.dp
@@ -150,6 +303,8 @@ fun SpaceThreadScreen(
                     SpaceAvatar(
                         name = space?.name.orEmpty(),
                         tintIndex = space?.avatarTintIndex ?: 0,
+                        avatarLocalUri = space?.avatarLocalUri,
+                        versionKey = space?.avatarUpdatedAtMillis ?: 0L,
                         size = 40.dp
                     )
                     Spacer(modifier = Modifier.width(10.dp))
@@ -187,7 +342,6 @@ fun SpaceThreadScreen(
             }
         }
 
-        // Pinned message banner
         AnimatedVisibility(visible = !space?.pinnedMessageId.isNullOrBlank()) {
             Surface(
                 modifier = Modifier
@@ -247,14 +401,13 @@ fun SpaceThreadScreen(
             }
         }
 
-        // Messages list
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             if (state.messages.isEmpty()) {
                 item(key = "space_empty_hint") {
@@ -267,6 +420,8 @@ fun SpaceThreadScreen(
                         SpaceAvatar(
                             name = space?.name.orEmpty(),
                             tintIndex = space?.avatarTintIndex ?: 0,
+                            avatarLocalUri = space?.avatarLocalUri,
+                            versionKey = space?.avatarUpdatedAtMillis ?: 0L,
                             size = 64.dp
                         )
                         Spacer(modifier = Modifier.height(12.dp))
@@ -286,12 +441,18 @@ fun SpaceThreadScreen(
                     }
                 }
             }
-            items(state.messages, key = { it.id }) { msg ->
+            itemsIndexed(state.messages, key = { _, it -> it.id }) { index, msg ->
+                val prev = state.messages.getOrNull(index - 1)
+                val isFirstInGroup = prev == null ||
+                    prev.isSystemEvent ||
+                    prev.isOutgoing != msg.isOutgoing ||
+                    (!msg.isOutgoing && !phoneNumbersMatch(prev.senderNumber, msg.senderNumber))
+                val topGap = if (index == 0) 0.dp else if (isFirstInGroup) 8.dp else 2.dp
                 if (msg.isSystemEvent) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 4.dp),
+                            .padding(top = topGap, bottom = 4.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Surface(
@@ -307,12 +468,60 @@ fun SpaceThreadScreen(
                         }
                     }
                 } else {
+                    val matchedContact = if (!msg.isOutgoing && msg.senderNumber.isNotBlank()) {
+                        contactIndex.find(msg.senderNumber)
+                    } else {
+                        null
+                    }
+                    val resolvedName = matchedContact?.displayName?.takeIf { it.isNotBlank() }
+                        ?: msg.senderName.takeIf { it.isNotBlank() }
+                        ?: IndianVirtualNumberGenerator.formatDisplay(msg.senderNumber).ifBlank { msg.senderNumber }
+                    val formattedPhone = IndianVirtualNumberGenerator.formatDisplay(msg.senderNumber)
+                        .ifBlank { msg.senderNumber }
+                    val showSubtleNumber = matchedContact != null &&
+                        formattedPhone.isNotBlank() &&
+                        !phoneNumbersMatch(resolvedName, formattedPhone)
                     SpaceMessageBubble(
                         message = msg,
+                        showSenderHeader = !msg.isOutgoing && isFirstInGroup && !msg.deletedForEveryone,
+                        showSenderAvatar = !msg.isOutgoing && isFirstInGroup,
+                        senderDisplayName = resolvedName,
+                        senderSubtitleNumber = if (showSubtleNumber) formattedPhone else null,
+                        senderPhotoUri = matchedContact?.photoUri,
                         canPin = perms?.canPinMessages == true && !msg.deletedForEveryone,
                         canDeleteEveryone = !msg.deletedForEveryone &&
                             (msg.isOutgoing || perms?.canDeleteAnyMessage == true),
                         isPinned = space?.pinnedMessageId == msg.id,
+                        voicePlaybackState = state.voicePlaybackState,
+                        modifier = Modifier.padding(top = topGap),
+                        onSenderClick = {
+                            if (msg.senderNumber.isNotBlank()) {
+                                onOpenSenderContact(msg.senderNumber)
+                            }
+                        },
+                        onToggleVoicePlayback = onToggleVoicePlayback,
+                        onOpenFile = { uriString, mimeType ->
+                            runCatching {
+                                val rawPath = if (uriString.startsWith("file://", ignoreCase = true)) {
+                                    Uri.parse(uriString).path.orEmpty()
+                                } else {
+                                    uriString
+                                }
+                                val file = File(rawPath)
+                                val contentUri = FileProvider.getUriForFile(
+                                    context,
+                                    MediaCompressionHelper.fileProviderAuthority(context),
+                                    file
+                                )
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(contentUri, mimeType?.takeIf { it.isNotBlank() } ?: "*/*")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(intent)
+                            }.onFailure {
+                                onToast("No app available to open this file")
+                            }
+                        },
                         onCopy = {
                             if (msg.body.isNotBlank()) {
                                 clipboard?.setPrimaryClip(ClipData.newPlainText("Message", msg.body))
@@ -329,7 +538,6 @@ fun SpaceThreadScreen(
             }
         }
 
-        // Composer or rule-enforced read-only bar
         val canSend = perms?.canSendMessages ?: true
         val canMedia = perms?.canSendMedia ?: true
         val canLinks = perms?.canSendLinks ?: true
@@ -372,6 +580,7 @@ fun SpaceThreadScreen(
                 AnimatedVisibility(visible = state.pendingAttachment != null) {
                     val att = state.pendingAttachment
                     if (att != null) {
+                        val isImage = att.mimeType.startsWith("image/", ignoreCase = true)
                         Row(
                             modifier = Modifier
                                 .padding(bottom = 6.dp, start = 4.dp)
@@ -380,37 +589,71 @@ fun SpaceThreadScreen(
                                 .padding(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val previewBitmap = rememberLocalImageBitmap(att.localUri, maxDim = 256)
-                            if (previewBitmap != null) {
-                                Image(
-                                    bitmap = previewBitmap,
-                                    contentDescription = "Selected photo",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(56.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                )
+                            if (isImage) {
+                                val previewBitmap = rememberLocalImageBitmap(att.localUri, maxDim = 256)
+                                if (previewBitmap != null) {
+                                    Image(
+                                        bitmap = previewBitmap,
+                                        contentDescription = "Selected photo",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    }
+                                }
                             } else {
                                 Box(
                                     modifier = Modifier
-                                        .size(56.dp)
+                                        .size(48.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                        .background(MaterialTheme.colorScheme.secondaryContainer),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    Icon(
+                                        imageVector = Icons.Filled.Description,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
                                 }
                             }
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = "Photo ready",
+                                text = att.displayName?.takeIf { it.isNotBlank() }
+                                    ?: if (isImage) "Photo ready" else "File ready",
                                 style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
                             IconButton(onClick = onClearAttachment) {
                                 Icon(Icons.Filled.Close, contentDescription = "Remove attachment")
                             }
                         }
+                    }
+                }
+
+                AnimatedVisibility(visible = state.isCompressingMedia) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = "Preparing attachment...",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
 
@@ -435,92 +678,79 @@ fun SpaceThreadScreen(
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(
-                        modifier = Modifier.weight(1f),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(28.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (state.isCompressingMedia) {
-                                Box(
-                                    modifier = Modifier.size(48.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                                }
-                            } else if (canMedia) {
-                                IconButton(
-                                    onClick = {
-                                        photoPicker.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
-                                    },
-                                    modifier = Modifier.testTag("space_attach_media_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.AttachFile,
-                                        contentDescription = "Attach photo",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            TextField(
-                                value = draft,
-                                onValueChange = { draft = it },
-                                placeholder = { Text("Message Space") },
-                                maxLines = 4,
-                                colors = TextFieldDefaults.colors(
-                                    focusedContainerColor = Color.Transparent,
-                                    unfocusedContainerColor = Color.Transparent,
-                                    focusedIndicatorColor = Color.Transparent,
-                                    unfocusedIndicatorColor = Color.Transparent
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(start = if (canMedia) 0.dp else 10.dp)
-                                    .testTag("space_message_input")
-                            )
-                        }
-                    }
+                val canSubmit = slowRemaining <= 0 && !state.isCompressingMedia &&
+                    (draft.isNotBlank() || state.pendingAttachment != null)
 
-                    val canSubmit = slowRemaining <= 0 && (draft.isNotBlank() || state.pendingAttachment != null)
-                    Surface(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = canSubmit) {
-                                val textToSend = draft.trim()
-                                if (!canLinks && containsUrl(textToSend)) {
-                                    onToast("Sending links is disabled in this Space")
-                                    return@clickable
-                                }
-                                draft = ""
-                                onSendMessage(textToSend)
-                            }
-                            .testTag("space_send_button"),
-                        color = if (canSubmit) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
-                        shape = CircleShape
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Send",
-                                tint = if (canSubmit) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(22.dp)
-                            )
+                GoogleStyleComposerBar(
+                    draft = draft,
+                    onDraftChange = { draft = it },
+                    placeholder = "Message Space",
+                    isAttachmentDrawerOpen = isAttachmentDrawerOpen,
+                    onToggleAttachments = { isAttachmentDrawerOpen = !isAttachmentDrawerOpen },
+                    onQuickGalleryClick = {
+                        isAttachmentDrawerOpen = false
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    showPhotoTimerBadge = false,
+                    photoTimerMode = PhotoTimerMode.ALWAYS,
+                    onCyclePhotoTimerMode = {},
+                    onSelectPhotoTimerMode = {},
+                    hasAttachment = state.pendingAttachment != null,
+                    canSend = canSubmit,
+                    isVoipChannel = true,
+                    isRecordingVoice = state.isRecordingVoice,
+                    voiceRecordingSeconds = state.voiceRecordingSeconds,
+                    onStartVoiceRecord = requestVoiceRecording,
+                    onCancelVoiceRecord = onCancelVoiceRecording,
+                    onStopAndSendVoiceRecord = onStopAndSendVoiceNote,
+                    onSend = {
+                        val textToSend = draft.trim()
+                        if (!canLinks && containsUrl(textToSend)) {
+                            onToast("Sending links is disabled in this Space")
+                            return@GoogleStyleComposerBar
                         }
-                    }
-                }
+                        draft = ""
+                        isAttachmentDrawerOpen = false
+                        onSendMessage(textToSend)
+                    },
+                    showQuickGallery = canMedia,
+                    showMicWhenEmpty = canMedia && slowRemaining <= 0
+                )
+            }
+
+            AnimatedVisibility(visible = isAttachmentDrawerOpen && !state.isRecordingVoice) {
+                DraggableAttachmentDrawer(
+                    onDismiss = { isAttachmentDrawerOpen = false },
+                    onGalleryClick = {
+                        isAttachmentDrawerOpen = false
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onCameraClick = launchCamera,
+                    onFilesClick = {
+                        isAttachmentDrawerOpen = false
+                        filePickerLauncher.launch(arrayOf("*/*"))
+                    },
+                    onContactsClick = {
+                        isAttachmentDrawerOpen = false
+                        showContactPickerSheet = true
+                    },
+                    onScheduleClick = null,
+                    onLocationClick = requestOneTimeLocation,
+                    allowMedia = canMedia
+                )
             }
         }
+    }
+
+    if (showContactPickerSheet) {
+        ComposerContactPickerSheet(
+            contacts = contacts,
+            onSelectContact = { name, number ->
+                val snippet = if (name == number) number else "$name: $number"
+                draft = if (draft.isBlank()) snippet else "${draft.trimEnd()}\n$snippet"
+            },
+            onDismiss = { showContactPickerSheet = false }
+        )
     }
 }
 
@@ -528,9 +758,19 @@ fun SpaceThreadScreen(
 @Composable
 private fun SpaceMessageBubble(
     message: SpaceMessageEntity,
+    showSenderHeader: Boolean,
+    showSenderAvatar: Boolean,
+    senderDisplayName: String,
+    senderSubtitleNumber: String?,
+    senderPhotoUri: String?,
     canPin: Boolean,
     canDeleteEveryone: Boolean,
     isPinned: Boolean,
+    voicePlaybackState: VoicemailPlaybackState,
+    modifier: Modifier = Modifier,
+    onSenderClick: () -> Unit,
+    onToggleVoicePlayback: (String) -> Unit,
+    onOpenFile: (String, String?) -> Unit,
     onCopy: () -> Unit,
     onPin: () -> Unit,
     onDeleteForMe: () -> Unit,
@@ -556,98 +796,181 @@ private fun SpaceMessageBubble(
     } else {
         MaterialTheme.colorScheme.onSurface
     }
+    val senderTint = remember(message.senderNumber) {
+        val idx = kotlin.math.abs(message.senderNumber.hashCode()) % SpaceAvatarPalette.size
+        SpaceAvatarPalette[idx].first
+    }
+    val bubbleShape = remember(message.isOutgoing, showSenderAvatar) {
+        if (message.isOutgoing) {
+            RoundedCornerShape(topStart = 18.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+        } else if (showSenderAvatar) {
+            RoundedCornerShape(topStart = 6.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+        } else {
+            RoundedCornerShape(18.dp)
+        }
+    }
 
-    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = align) {
-        Box {
-            Surface(
-                modifier = Modifier
-                    .widthIn(max = 290.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .combinedClickable(
-                        onClick = {},
-                        onLongClick = { menuExpanded = true }
-                    ),
-                color = bgColor,
-                shape = RoundedCornerShape(20.dp)
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    if (!message.isOutgoing && !message.deletedForEveryone) {
-                        Text(
-                            text = message.senderName.ifBlank { message.senderNumber },
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
+    Box(modifier = modifier.fillMaxWidth(), contentAlignment = align) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = if (message.isOutgoing) Arrangement.End else Arrangement.Start
+        ) {
+            if (!message.isOutgoing) {
+                if (showSenderAvatar) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onSenderClick)
+                            .testTag("space_sender_avatar"),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        Box(modifier = Modifier.padding(top = 2.dp)) {
+                            RecipientAvatar(
+                                name = senderDisplayName,
+                                photoUri = senderPhotoUri,
+                                size = 32.dp
+                            )
+                        }
                     }
-                    if (message.deletedForEveryone) {
-                        Text(
-                            text = "This message was deleted",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontStyle = FontStyle.Italic,
-                            color = fgColor.copy(alpha = 0.65f)
-                        )
-                    } else {
-                        if (!message.mediaUri.isNullOrBlank()) {
-                            val mediaBitmap = rememberLocalImageBitmap(message.mediaUri, maxDim = 900)
-                            if (mediaBitmap != null) {
-                                Image(
-                                    bitmap = mediaBitmap,
-                                    contentDescription = "Photo",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 220.dp)
-                                        .clip(RoundedCornerShape(14.dp))
+                } else {
+                    Spacer(modifier = Modifier.width(48.dp))
+                }
+            }
+
+            Box {
+                Surface(
+                    modifier = Modifier
+                        .widthIn(max = if (message.isOutgoing) 290.dp else 264.dp)
+                        .clip(bubbleShape)
+                        .combinedClickable(
+                            onClick = {},
+                            onLongClick = { menuExpanded = true }
+                        ),
+                    color = bgColor,
+                    shape = bubbleShape
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)) {
+                        if (showSenderHeader) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(onClick = onSenderClick)
+                                    .padding(vertical = 2.dp)
+                                    .testTag("space_sender_header"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = senderDisplayName,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = senderTint,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(140.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                                if (!senderSubtitleNumber.isNullOrBlank()) {
+                                    Text(
+                                        text = senderSubtitleNumber,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                        }
+                        if (message.deletedForEveryone) {
+                            Text(
+                                text = "This message was deleted",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontStyle = FontStyle.Italic,
+                                color = fgColor.copy(alpha = 0.65f)
+                            )
+                        } else {
+                            val mediaUri = message.mediaUri
+                            if (!mediaUri.isNullOrBlank()) {
+                                val mime = message.mediaMimeType.orEmpty().lowercase()
+                                when {
+                                    mime.startsWith("audio/") -> {
+                                        VoiceMessageBubble(
+                                            uriString = mediaUri,
+                                            playbackState = voicePlaybackState,
+                                            contentColor = fgColor,
+                                            onTogglePlay = onToggleVoicePlayback
+                                        )
+                                    }
+                                    mime.isNotBlank() && !mime.startsWith("image/") -> {
+                                        FileAttachmentBubble(
+                                            uriString = mediaUri,
+                                            mimeType = message.mediaMimeType,
+                                            contentColor = fgColor,
+                                            onOpenFile = { onOpenFile(mediaUri, message.mediaMimeType) }
+                                        )
+                                    }
+                                    else -> {
+                                        val mediaBitmap = rememberLocalImageBitmap(mediaUri, maxDim = 900)
+                                        if (mediaBitmap != null) {
+                                            Image(
+                                                bitmap = mediaBitmap,
+                                                contentDescription = "Photo",
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(max = 220.dp)
+                                                    .clip(RoundedCornerShape(14.dp))
+                                            )
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(140.dp)
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                                            }
+                                        }
+                                    }
+                                }
+                                if (message.body.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(6.dp))
                                 }
                             }
                             if (message.body.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = message.body,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = fgColor
+                                )
                             }
                         }
-                        if (message.body.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(
+                            modifier = Modifier.align(Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (isPinned) {
+                                Icon(
+                                    imageVector = Icons.Filled.PushPin,
+                                    contentDescription = "Pinned",
+                                    tint = fgColor.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
                             Text(
-                                text = message.body,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = fgColor
+                                text = timeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = fgColor.copy(alpha = 0.65f)
                             )
                         }
-                    }
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Row(
-                        modifier = Modifier.align(Alignment.End),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (isPinned) {
-                            Icon(
-                                imageVector = Icons.Filled.PushPin,
-                                contentDescription = "Pinned",
-                                tint = fgColor.copy(alpha = 0.65f),
-                                modifier = Modifier.size(12.dp)
-                            )
-                        }
-                        Text(
-                            text = timeLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = fgColor.copy(alpha = 0.65f)
-                        )
                     }
                 }
-            }
 
             DropdownMenu(
                 expanded = menuExpanded,
@@ -679,6 +1002,7 @@ private fun SpaceMessageBubble(
                     )
                 }
             }
+        }
         }
     }
 }

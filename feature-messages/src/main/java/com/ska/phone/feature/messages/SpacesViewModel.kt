@@ -2,12 +2,14 @@ package com.ska.phone.feature.messages
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ska.phone.core.telecom.MediaCompressionHelper
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
+import com.ska.phone.core.webrtc.PhoneStorageHelper
 import com.ska.phone.core.webrtc.SpaceBannedMember
 import com.ska.phone.core.webrtc.SpaceEffectivePermissions
 import com.ska.phone.core.webrtc.SpaceEntity
@@ -15,6 +17,8 @@ import com.ska.phone.core.webrtc.SpaceMemberEntity
 import com.ska.phone.core.webrtc.SpaceMessageEntity
 import com.ska.phone.core.webrtc.SpaceRepository
 import com.ska.phone.core.webrtc.SpaceRole
+import com.ska.phone.core.webrtc.VoicemailAudioManager
+import com.ska.phone.core.webrtc.VoicemailPlaybackState
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import com.ska.phone.core.webrtc.decodeSpaceBannedMembers
 import com.ska.phone.core.webrtc.evaluateSpacePermissions
@@ -31,6 +35,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import javax.inject.Inject
 
 data class SpaceUiState(
@@ -46,6 +53,10 @@ data class SpaceUiState(
     val pendingAttachment: PendingMediaAttachment? = null,
     val isCompressingMedia: Boolean = false,
     val isBusy: Boolean = false,
+    val isSavingSpaceInfo: Boolean = false,
+    val isRecordingVoice: Boolean = false,
+    val voiceRecordingSeconds: Int = 0,
+    val voicePlaybackState: VoicemailPlaybackState = VoicemailPlaybackState(),
     val smsipStatuses: Map<String, PeerAvailability> = emptyMap(),
     val toastMessage: String? = null
 )
@@ -55,7 +66,8 @@ class SpacesViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val spaceRepository: SpaceRepository,
     private val webRtcCoordinator: WebRtcCoordinator,
-    private val preferencesDataStore: AppPreferencesDataStore
+    private val preferencesDataStore: AppPreferencesDataStore,
+    private val voicemailAudioManager: VoicemailAudioManager
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SpaceUiState())
@@ -63,6 +75,7 @@ class SpacesViewModel @Inject constructor(
 
     private var observeJob: Job? = null
     private var slowModeTickerJob: Job? = null
+    private var voiceTimerJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -73,6 +86,11 @@ class SpacesViewModel @Inject constructor(
                     val perms = state.activeSpace?.let { evaluateSpacePermissions(it, self) }
                     state.copy(ownNumbers = own, selfMember = self, permissions = perms)
                 }
+            }
+        }
+        viewModelScope.launch {
+            voicemailAudioManager.playbackState.collect { playback ->
+                _uiState.update { it.copy(voicePlaybackState = playback) }
             }
         }
     }
@@ -141,6 +159,7 @@ class SpacesViewModel @Inject constructor(
     }
 
     fun closeSpace() {
+        cancelVoiceRecording()
         spaceRepository.activeOpenSpaceId = ""
         observeJob?.cancel()
         slowModeTickerJob?.cancel()
@@ -151,6 +170,11 @@ class SpacesViewModel @Inject constructor(
                 slowModeRemainingSeconds = 0
             )
         }
+    }
+
+    override fun onCleared() {
+        cancelVoiceRecording()
+        super.onCleared()
     }
 
     private fun restartSlowModeTicker(
@@ -249,6 +273,182 @@ class SpacesViewModel @Inject constructor(
         }
     }
 
+    fun attachFile(uri: Uri) {
+        val perms = _uiState.value.permissions
+        if (perms != null && !perms.canSendMedia) {
+            _uiState.update { it.copy(toastMessage = "Sending media is disabled in this Space") }
+            return
+        }
+        _uiState.update { it.copy(isCompressingMedia = true) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val resolver = context.contentResolver
+                    val mimeType = resolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                    var displayName = "Document"
+                    var reportedSize = -1L
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (nameIdx >= 0) {
+                                c.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                            }
+                            val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                                reportedSize = c.getLong(sizeIdx)
+                            }
+                        }
+                    }
+                    val maxBytes = 600_000
+                    if (reportedSize > maxBytes) {
+                        throw IllegalArgumentException("File too large (max 600 KB)")
+                    }
+                    val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(64)
+                    val isAudio = mimeType.startsWith("audio/", ignoreCase = true)
+                    val targetDir = if (isAudio) {
+                        PhoneStorageHelper.voicemailDir(context)
+                    } else {
+                        PhoneStorageHelper.mediaDir(context)
+                    }
+                    val outFile = File(targetDir, "sp_file_${System.currentTimeMillis()}_$safeName")
+                    var totalCopied = 0L
+                    resolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            val buf = ByteArray(8192)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                totalCopied += read
+                                if (totalCopied > maxBytes) {
+                                    output.close()
+                                    outFile.delete()
+                                    throw IllegalArgumentException("File too large (max 600 KB)")
+                                }
+                                output.write(buf, 0, read)
+                            }
+                            output.flush()
+                        }
+                    } ?: throw IllegalArgumentException("Unable to read selected file")
+                    if (totalCopied <= 0L) {
+                        outFile.delete()
+                        throw IllegalArgumentException("Selected file is empty")
+                    }
+                    PendingMediaAttachment(
+                        localUri = Uri.fromFile(outFile).toString(),
+                        mimeType = mimeType,
+                        sizeBytes = totalCopied.toInt(),
+                        width = 0,
+                        height = 0,
+                        displayName = displayName
+                    )
+                }
+            }
+            result.onSuccess { fileAttachment ->
+                val previous = _uiState.value.pendingAttachment?.localUri
+                if (previous != null && previous != fileAttachment.localUri) {
+                    MediaCompressionHelper.deleteLocalFileIfOwned(context, previous)
+                }
+                _uiState.update {
+                    it.copy(
+                        isCompressingMedia = false,
+                        pendingAttachment = fileAttachment
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isCompressingMedia = false,
+                        toastMessage = err.message ?: "Unable to attach file"
+                    )
+                }
+            }
+        }
+    }
+
+    fun startVoiceRecording() {
+        val perms = _uiState.value.permissions
+        if (perms != null && (!perms.canSendMessages || !perms.canSendMedia)) {
+            _uiState.update { it.copy(toastMessage = perms.disabledReason ?: "Sending voice notes is disabled in this Space") }
+            return
+        }
+        val outFile = voicemailAudioManager.createTempRecordingFile(prefix = "sp_voice")
+        voicemailAudioManager.startRecording(outFile).onSuccess {
+            voiceTimerJob?.cancel()
+            _uiState.update { it.copy(isRecordingVoice = true, voiceRecordingSeconds = 0) }
+            voiceTimerJob = viewModelScope.launch {
+                while (true) {
+                    delay(1000L)
+                    val next = _uiState.value.voiceRecordingSeconds + 1
+                    _uiState.update { it.copy(voiceRecordingSeconds = next) }
+                    if (next >= 120) {
+                        stopAndSendVoiceNote()
+                        break
+                    }
+                }
+            }
+        }.onFailure {
+            _uiState.update { it.copy(toastMessage = "Unable to start microphone recording") }
+        }
+    }
+
+    fun cancelVoiceRecording() {
+        voiceTimerJob?.cancel()
+        voiceTimerJob = null
+        if (_uiState.value.isRecordingVoice) {
+            voicemailAudioManager.cancelRecording()
+            _uiState.update { it.copy(isRecordingVoice = false, voiceRecordingSeconds = 0) }
+        }
+    }
+
+    fun stopAndSendVoiceNote() {
+        voiceTimerJob?.cancel()
+        voiceTimerJob = null
+        if (!_uiState.value.isRecordingVoice) return
+        val recorded = voicemailAudioManager.stopRecording()
+        _uiState.update { it.copy(isRecordingVoice = false, voiceRecordingSeconds = 0) }
+        if (recorded == null) {
+            _uiState.update { it.copy(toastMessage = "Recording too short") }
+            return
+        }
+        val sizeBytes = recorded.file.length().toInt()
+        if (sizeBytes > 600_000) {
+            runCatching { recorded.file.delete() }
+            _uiState.update { it.copy(toastMessage = "Voice note too large (max 600 KB)") }
+            return
+        }
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) {
+            runCatching { recorded.file.delete() }
+            return
+        }
+        val uriString = Uri.fromFile(recorded.file).toString()
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = spaceRepository.sendMessage(
+                spaceId = spaceId,
+                body = "",
+                mediaUri = uriString,
+                mediaMimeType = "audio/mp4",
+                mediaSizeBytes = sizeBytes
+            )
+            res.onFailure { err ->
+                _uiState.update { it.copy(toastMessage = err.message ?: "Voice note not sent") }
+            }
+        }
+    }
+
+    fun toggleVoicePlayback(uriOrPath: String) {
+        val raw = uriOrPath.trim()
+        if (raw.isBlank()) return
+        val path = if (raw.startsWith("file://", ignoreCase = true)) {
+            Uri.parse(raw).path.orEmpty()
+        } else {
+            raw
+        }
+        if (path.isNotBlank()) {
+            voicemailAudioManager.togglePlayback(path)
+        }
+    }
+
     fun clearAttachment() {
         val previous = _uiState.value.pendingAttachment?.localUri
         _uiState.update { it.copy(pendingAttachment = null) }
@@ -295,9 +495,15 @@ class SpacesViewModel @Inject constructor(
     fun pinMessage(message: SpaceMessageEntity) {
         val spaceId = _uiState.value.activeSpaceId
         if (spaceId.isBlank()) return
+        val mime = message.mediaMimeType.orEmpty().lowercase()
+        val mediaLabel = when {
+            mime.startsWith("audio/") -> "Voice note"
+            mime.isNotBlank() && !mime.startsWith("image/") -> "File"
+            else -> "Photo"
+        }
         val preview = when {
-            !message.mediaUri.isNullOrBlank() && message.body.isNotBlank() -> "Photo · ${message.body}"
-            !message.mediaUri.isNullOrBlank() -> "Photo"
+            !message.mediaUri.isNullOrBlank() && message.body.isNotBlank() -> "$mediaLabel · ${message.body}"
+            !message.mediaUri.isNullOrBlank() -> mediaLabel
             else -> message.body
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -317,13 +523,33 @@ class SpacesViewModel @Inject constructor(
         }
     }
 
-    fun updateSpaceInfo(name: String, description: String) {
+    fun updateSpaceInfo(
+        name: String,
+        description: String,
+        avatarTintIndex: Int? = null,
+        avatarLocalTempPath: String? = null,
+        removeAvatar: Boolean = false,
+        onSuccess: () -> Unit = {}
+    ) {
         val spaceId = _uiState.value.activeSpaceId
         if (spaceId.isBlank()) return
+        _uiState.update { it.copy(isSavingSpaceInfo = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            spaceRepository.updateSpaceInfo(spaceId, name, description)
-                .onSuccess { _uiState.update { it.copy(toastMessage = "Space info updated") } }
-                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't update info") } }
+            val result = spaceRepository.updateSpaceInfo(
+                spaceId = spaceId,
+                name = name,
+                description = description,
+                avatarTintIndex = avatarTintIndex,
+                avatarLocalTempPath = avatarLocalTempPath,
+                removeAvatar = removeAvatar
+            )
+            _uiState.update { it.copy(isSavingSpaceInfo = false) }
+            result.onSuccess {
+                _uiState.update { it.copy(toastMessage = "Space info updated") }
+                launch(Dispatchers.Main) { onSuccess() }
+            }.onFailure { err ->
+                _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't update info") }
+            }
         }
     }
 

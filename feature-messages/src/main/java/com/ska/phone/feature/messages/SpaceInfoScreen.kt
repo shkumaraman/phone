@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -61,7 +62,7 @@ fun SpaceInfoScreen(
     state: SpaceUiState,
     contacts: List<DeviceContact>,
     onBack: () -> Unit,
-    onUpdateInfo: (String, String) -> Unit,
+    onUpdateInfo: (name: String, description: String, avatarTintIndex: Int?, avatarLocalTempPath: String?, removeAvatar: Boolean, onSuccess: () -> Unit) -> Unit,
     onUpdateRules: (Boolean, Boolean, Boolean, Boolean, Boolean, Boolean, Int) -> Unit,
     onAddMembers: (List<Pair<String, String>>) -> Unit,
     onRemoveMember: (String) -> Unit,
@@ -80,7 +81,8 @@ fun SpaceInfoScreen(
     modifier: Modifier = Modifier,
     ownNumbers: Set<String> = state.ownNumbers,
     onBanMember: (String, String) -> Unit = { _, _ -> },
-    onUnbanMember: (String) -> Unit = {}
+    onUnbanMember: (String) -> Unit = {},
+    onToast: (String) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
     val space = state.activeSpace
@@ -159,7 +161,20 @@ fun SpaceInfoScreen(
         SpaceAvatar(
             name = space?.name.orEmpty(),
             tintIndex = space?.avatarTintIndex ?: 0,
-            size = 86.dp
+            avatarLocalUri = space?.avatarLocalUri,
+            versionKey = space?.avatarUpdatedAtMillis ?: 0L,
+            size = 92.dp,
+            modifier = Modifier
+                .clip(CircleShape)
+                .then(
+                    if (perms?.canEditInfo == true) {
+                        Modifier
+                            .clickable { showEditDialog = true }
+                            .testTag("space_info_hero_avatar_edit")
+                    } else {
+                        Modifier
+                    }
+                )
         )
         Spacer(modifier = Modifier.height(12.dp))
         Text(
@@ -509,11 +524,21 @@ fun SpaceInfoScreen(
     }
 
     if (showEditDialog && space != null) {
-        EditSpaceInfoDialog(
-            currentName = space.name,
-            currentDescription = space.description,
+        SpaceEditSheet(
+            space = space,
+            canManageRules = perms?.canManageRules == true,
+            isSaving = state.isSavingSpaceInfo,
             onDismiss = { showEditDialog = false },
-            onSave = onUpdateInfo
+            onOpenRules = {
+                showEditDialog = false
+                showRulesSheet = true
+            },
+            onSave = { nextName, nextDesc, nextTint, tempAvatarPath, removeAvatar ->
+                onUpdateInfo(nextName, nextDesc, nextTint, tempAvatarPath, removeAvatar) {
+                    showEditDialog = false
+                }
+            },
+            onError = onToast
         )
     }
 

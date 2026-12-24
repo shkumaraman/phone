@@ -3,6 +3,7 @@ package com.ska.phone.core.webrtc
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import com.ska.phone.core.webrtc.network.AddSpaceMembersRestRequest
 import com.ska.phone.core.webrtc.network.BanSpaceMemberRestRequest
 import com.ska.phone.core.webrtc.network.CreateSpaceRestRequest
@@ -80,14 +81,74 @@ class SpaceRepository @Inject constructor(
         return t.message?.takeIf { it.isNotBlank() } ?: "Unable to reach server"
     }
 
-    private suspend fun persistSpaceDto(dto: SpaceDto) {
-        if (dto.spaceId.isBlank()) return
-        spaceDao.upsert(dto.toEntity())
+    private fun safeAvatarFile(spaceId: String): File {
+        val safe = spaceId.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifBlank { "space" }
+        return File(PhoneStorageHelper.spaceAvatarsDir(context), "$safe.jpg")
+    }
+
+    private fun deleteLocalAvatarFile(spaceId: String, currentPath: String?) {
+        runCatching {
+            if (!currentPath.isNullOrBlank()) {
+                PhoneStorageHelper.deleteMediaFileIfLocal(context, currentPath)
+            }
+            val file = safeAvatarFile(spaceId)
+            if (file.exists()) file.delete()
+        }
+    }
+
+    private suspend fun fetchAndCacheSpaceAvatar(spaceId: String, expectedUpdatedAt: Long): String? {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        if (!networkMonitor.checkCurrentlyOnline() || spaceId.isBlank()) return null
+        return runCatching {
+            val response = apiFor(prefs.signalingRestUrl).getSpaceAvatar(spaceId)
+            val clean = response.avatarBase64.substringAfter("base64,", response.avatarBase64).trim()
+            val bytes = Base64.decode(clean, Base64.DEFAULT)
+            if (bytes.isEmpty()) return@runCatching null
+            val outFile = safeAvatarFile(spaceId)
+            FileOutputStream(outFile).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+            }
+            val ts = response.avatarUpdatedAt.takeIf { it > 0L } ?: expectedUpdatedAt
+            spaceDao.updateAvatarLocal(spaceId, outFile.absolutePath, ts)
+            outFile.absolutePath
+        }.getOrNull()
+    }
+
+    private suspend fun persistSpaceDto(dto: SpaceDto, skipAvatarFetch: Boolean = false): SpaceEntity {
+        if (dto.spaceId.isBlank()) return dto.toEntity()
+        val existing = spaceDao.getById(dto.spaceId)
+        val localPath = existing?.avatarLocalUri
+        val localFileExists = !localPath.isNullOrBlank() && File(Uri.parse(localPath).path ?: localPath).let { it.exists() && it.length() > 0L }
+        val serverAvatarTs = dto.avatarUpdatedAt
+
+        val keptPath = if (serverAvatarTs > 0L && localFileExists) localPath else null
+        val keptTs = if (serverAvatarTs > 0L && localFileExists) existing?.avatarUpdatedAtMillis ?: 0L else 0L
+        val entity = dto.toEntity(
+            existingAvatarLocalUri = keptPath,
+            existingAvatarUpdatedAtMillis = keptTs
+        )
+        spaceDao.upsert(entity)
         val members = dto.toMemberEntities()
         spaceMemberDao.deleteAllForSpace(dto.spaceId)
         if (members.isNotEmpty()) {
             spaceMemberDao.upsertAll(members)
         }
+
+        if (serverAvatarTs <= 0L) {
+            if (!localPath.isNullOrBlank()) {
+                deleteLocalAvatarFile(dto.spaceId, localPath)
+            }
+            return entity
+        }
+
+        if (!skipAvatarFetch && (!localFileExists || serverAvatarTs > (existing?.avatarUpdatedAtMillis ?: 0L))) {
+            val fetchedPath = fetchAndCacheSpaceAvatar(dto.spaceId, serverAvatarTs)
+            if (!fetchedPath.isNullOrBlank()) {
+                return entity.copy(avatarLocalUri = fetchedPath, avatarUpdatedAtMillis = serverAvatarTs)
+            }
+        }
+        return entity
     }
 
     private suspend fun addSystemEvent(spaceId: String, text: String, timestamp: Long = System.currentTimeMillis()) {
@@ -133,7 +194,6 @@ class SpaceRepository @Inject constructor(
         return runCatching {
             val dto = apiFor(prefs.signalingRestUrl).getSpace(spaceId)
             persistSpaceDto(dto)
-            dto.toEntity()
         }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
     }
 
@@ -172,24 +232,63 @@ class SpaceRepository @Inject constructor(
                     members = memberDtos
                 )
             )
-            persistSpaceDto(dto)
+            val saved = persistSpaceDto(dto)
             addSystemEvent(dto.spaceId, "You created \"$cleanName\"", dto.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis())
-            dto.toEntity()
+            saved
         }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
     }
 
-    suspend fun updateSpaceInfo(spaceId: String, name: String, description: String): Result<Unit> {
+    suspend fun updateSpaceInfo(
+        spaceId: String,
+        name: String,
+        description: String,
+        avatarTintIndex: Int? = null,
+        avatarLocalTempPath: String? = null,
+        removeAvatar: Boolean = false
+    ): Result<Unit> {
         val prefs = preferencesDataStore.ensureProvisioned()
+        val tempFile = avatarLocalTempPath?.takeIf { it.isNotBlank() && !removeAvatar }?.let {
+            File(Uri.parse(it).path ?: it)
+        }?.takeIf { it.exists() && it.length() > 0L }
+        val encodedAvatar = tempFile?.let { file ->
+            runCatching { Base64.encodeToString(file.readBytes(), Base64.NO_WRAP) }.getOrNull()
+        }
+        if (encodedAvatar != null && encodedAvatar.length > MAX_SPACE_AVATAR_BASE64_CHARS) {
+            return Result.failure(IllegalArgumentException("Space photo is too large. Please pick another image."))
+        }
         return runCatching {
             val dto = apiFor(prefs.signalingRestUrl).updateSpaceInfo(
                 spaceId,
                 UpdateSpaceInfoRestRequest(
                     actorNumber = prefs.virtualNumber,
                     name = name.trim(),
-                    description = description.trim()
+                    description = description.trim(),
+                    avatarTintIndex = avatarTintIndex,
+                    avatarBase64 = encodedAvatar,
+                    removeAvatar = removeAvatar
                 )
             )
-            persistSpaceDto(dto)
+            if (removeAvatar) {
+                deleteLocalAvatarFile(spaceId, spaceDao.getById(spaceId)?.avatarLocalUri)
+                persistSpaceDto(dto, skipAvatarFetch = true)
+                spaceDao.updateAvatarLocal(spaceId, null, 0L)
+            } else if (tempFile != null) {
+                val destFile = safeAvatarFile(spaceId)
+                runCatching {
+                    if (tempFile.canonicalPath != destFile.canonicalPath) {
+                        tempFile.copyTo(destFile, overwrite = true)
+                        tempFile.delete()
+                    }
+                }
+                persistSpaceDto(dto, skipAvatarFetch = true)
+                spaceDao.updateAvatarLocal(
+                    spaceId,
+                    destFile.absolutePath,
+                    dto.avatarUpdatedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+                )
+            } else {
+                persistSpaceDto(dto)
+            }
             addSystemEvent(spaceId, "Space info updated")
         }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
     }
@@ -310,6 +409,8 @@ class SpaceRepository @Inject constructor(
                     throw IllegalStateException(parseHttpError(err))
                 }
             }
+            val existingAvatar = spaceDao.getById(spaceId)?.avatarLocalUri
+            deleteLocalAvatarFile(spaceId, existingAvatar)
             spaceMessageDao.deleteAllForSpace(spaceId)
             spaceMemberDao.deleteAllForSpace(spaceId)
             spaceDao.deleteById(spaceId)
@@ -353,6 +454,7 @@ class SpaceRepository @Inject constructor(
                 )
             )
             persistSpaceDto(dto)
+            Unit
         }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
     }
 
@@ -512,58 +614,83 @@ class SpaceRepository @Inject constructor(
         spaceMessageDao.markSpaceRead(spaceId)
     }
 
-    suspend fun handleIncomingEnvelope(envelope: SignalingEnvelope) {
+    suspend fun handleIncomingEnvelope(envelope: SignalingEnvelope): LiveNotificationEvent.SpaceMessage? {
         val prefs = preferencesDataStore.ensureProvisioned()
         val ownNums = prefs.ownVoipIdentities()
         when (envelope.type) {
             "space_event" -> {
-                val json = runCatching { JSONObject(envelope.body.orEmpty()) }.getOrNull() ?: return
+                val json = runCatching { JSONObject(envelope.body.orEmpty()) }.getOrNull() ?: return null
                 val eventType = json.optString("event_type")
                 val note = json.optString("note")
-                val spaceJson = json.optJSONObject("space") ?: return
+                val spaceJson = json.optJSONObject("space") ?: return null
                 val adapter = moshi.adapter(SpaceDto::class.java)
-                val dto = runCatching { adapter.fromJson(spaceJson.toString()) }.getOrNull() ?: return
+                val dto = runCatching { adapter.fromJson(spaceJson.toString()) }.getOrNull() ?: return null
                 val stillMember = dto.members.any { it.memberNumber in ownNums }
                 if ((eventType == "space_member_removed" || eventType == "space_member_banned") && !stillMember) {
+                    val existingAvatar = spaceDao.getById(dto.spaceId)?.avatarLocalUri
+                    deleteLocalAvatarFile(dto.spaceId, existingAvatar)
                     spaceMessageDao.deleteAllForSpace(dto.spaceId)
                     spaceMemberDao.deleteAllForSpace(dto.spaceId)
                     spaceDao.deleteById(dto.spaceId)
-                    return
+                    return null
                 }
                 persistSpaceDto(dto)
                 if (note.isNotBlank()) {
                     addSystemEvent(dto.spaceId, note, envelope.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis())
                 }
+                return null
             }
             "space_message" -> {
                 val spaceId = envelope.to.trim()
-                if (spaceId.isBlank()) return
+                if (spaceId.isBlank()) return null
                 val senderNorm = IndianVirtualNumberGenerator.normalizeToE164(envelope.from)
+                val isOwn = senderNorm in ownNums
                 val savedMedia = envelope.mediaBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
                     saveSpaceMedia(b64, envelope.mediaMimeType)
                 }
                 val isOpen = activeOpenSpaceId == spaceId
                 val ts = envelope.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
+                val senderName = envelope.status?.takeIf { it.isNotBlank() }
+                    ?: IndianVirtualNumberGenerator.formatDisplay(senderNorm)
+                val bodyText = envelope.body.orEmpty()
                 spaceMessageDao.upsert(
                     SpaceMessageEntity(
                         id = envelope.id.ifBlank { "smsg_${UUID.randomUUID()}" },
                         spaceId = spaceId,
                         senderNumber = senderNorm,
-                        senderName = envelope.status?.takeIf { it.isNotBlank() }
-                            ?: IndianVirtualNumberGenerator.formatDisplay(senderNorm),
-                        body = envelope.body.orEmpty(),
-                        isOutgoing = senderNorm in ownNums,
+                        senderName = senderName,
+                        body = bodyText,
+                        isOutgoing = isOwn,
                         status = WebRtcMessageStatus.DELIVERED.name,
-                        isRead = isOpen || senderNorm in ownNums,
+                        isRead = isOpen || isOwn,
                         timestampMillis = ts,
                         mediaUri = savedMedia,
                         mediaMimeType = if (savedMedia != null) envelope.mediaMimeType ?: "image/jpeg" else null
                     )
                 )
                 spaceDao.touchUpdatedAt(spaceId, ts)
-                if (spaceDao.getById(spaceId) == null) {
-                    refreshSpace(spaceId)
+                val space = spaceDao.getById(spaceId) ?: refreshSpace(spaceId).getOrNull()
+                if (!isOpen && !isOwn) {
+                    val mime = envelope.mediaMimeType.orEmpty().lowercase()
+                    val mediaLabel = when {
+                        mime.startsWith("audio/") -> "Voice note"
+                        mime.isNotBlank() && !mime.startsWith("image/") -> "File"
+                        else -> "Photo"
+                    }
+                    val preview = when {
+                        !savedMedia.isNullOrBlank() && bodyText.isNotBlank() -> "$mediaLabel · $bodyText"
+                        !savedMedia.isNullOrBlank() -> mediaLabel
+                        else -> bodyText.ifBlank { "New message" }
+                    }
+                    return LiveNotificationEvent.SpaceMessage(
+                        spaceId = spaceId,
+                        spaceName = space?.name.orEmpty().ifBlank { "Space" },
+                        senderNumber = senderNorm,
+                        senderName = senderName,
+                        preview = preview
+                    )
                 }
+                return null
             }
             "space_message_deleted" -> {
                 val msgId = envelope.id.trim()
@@ -574,7 +701,9 @@ class SpaceRepository @Inject constructor(
                     }
                     spaceMessageDao.markDeletedForEveryone(msgId)
                 }
+                return null
             }
+            else -> return null
         }
     }
 
@@ -583,13 +712,35 @@ class SpaceRepository @Inject constructor(
             val clean = base64Data.substringAfter("base64,", base64Data).trim()
             val bytes = Base64.decode(clean, Base64.DEFAULT)
             if (bytes.isEmpty()) return@runCatching null
-            val ext = if (mimeType?.contains("png", ignoreCase = true) == true) "png" else "jpg"
-            val outFile = File(PhoneStorageHelper.mediaDir(context), "sp_${UUID.randomUUID()}.$ext")
+            val mime = mimeType?.trim()?.lowercase().orEmpty()
+            val isAudio = mime.startsWith("audio/")
+            val ext = when {
+                mime == "audio/mp4" || mime == "audio/x-m4a" || mime == "audio/aac" -> "m4a"
+                mime == "audio/mpeg" -> "mp3"
+                mime == "audio/ogg" -> "ogg"
+                mime == "audio/wav" || mime == "audio/x-wav" -> "wav"
+                mime.contains("png") -> "png"
+                mime.contains("webp") -> "webp"
+                mime.startsWith("image/") -> "jpg"
+                mime.isNotBlank() -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.takeIf { it.isNotBlank() } ?: "bin"
+                else -> "jpg"
+            }
+            val dir = if (isAudio) PhoneStorageHelper.voicemailDir(context) else PhoneStorageHelper.mediaDir(context)
+            val prefix = when {
+                isAudio -> "sp_voice_"
+                mime.isNotBlank() && !mime.startsWith("image/") -> "sp_file_"
+                else -> "sp_"
+            }
+            val outFile = File(dir, "$prefix${UUID.randomUUID()}.$ext")
             FileOutputStream(outFile).use { fos ->
                 fos.write(bytes)
                 fos.flush()
             }
             Uri.fromFile(outFile).toString()
         }.getOrNull()
+    }
+
+    companion object {
+        const val MAX_SPACE_AVATAR_BASE64_CHARS = 260_000
     }
 }

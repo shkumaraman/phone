@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -98,6 +99,7 @@ import com.ska.phone.feature.settings.CallingAccountsScreen
 import com.ska.phone.feature.settings.PermissionsManagerScreen
 import com.ska.phone.feature.settings.SettingsScreen
 import com.ska.phone.feature.settings.SettingsViewModel
+import com.ska.phone.core.webrtc.LiveNotificationEvent
 import com.ska.phone.feature.settings.SoundVibrationScreen
 import com.ska.phone.feature.settings.VoicemailSettingsScreen
 import kotlinx.coroutines.launch
@@ -145,6 +147,7 @@ fun PhoneAppScaffold(
     initialDialNumber: String? = null,
     initialSmsAddress: String? = null,
     initialSmsPreferVoip: Boolean = false,
+    initialSpaceId: String? = null,
     isInPipMode: Boolean = false,
     onEnterPip: () -> Boolean = { false }
 ) {
@@ -301,6 +304,38 @@ fun PhoneAppScaffold(
         }
     }
 
+    LaunchedEffect(initialSpaceId) {
+        if (!initialSpaceId.isNullOrBlank()) {
+            spacesViewModel.openSpace(initialSpaceId)
+            navController.navigate(RouteSpaceThread) { launchSingleTop = true }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        callViewModel.liveNotificationEvents.collect { event ->
+            when (event) {
+                is LiveNotificationEvent.ChatMessage -> {
+                    MessageNotificationHelper.postChatMessage(
+                        context = context,
+                        fromNumber = event.fromNumber,
+                        preview = event.preview,
+                        rawBody = event.rawBody
+                    )
+                }
+                is LiveNotificationEvent.SpaceMessage -> {
+                    MessageNotificationHelper.postSpaceMessage(
+                        context = context,
+                        spaceId = event.spaceId,
+                        spaceName = event.spaceName,
+                        senderNumber = event.senderNumber,
+                        senderName = event.senderName,
+                        preview = event.preview
+                    )
+                }
+            }
+        }
+    }
+
     LaunchedEffect(dialerState.statusMessage) {
         dialerState.statusMessage?.let {
             snackbarHostState.showSnackbar(it)
@@ -368,6 +403,7 @@ fun PhoneAppScaffold(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
             ) {
                 if (isTopLevel && useRail) {
                     NavigationRail {
@@ -740,6 +776,7 @@ fun PhoneAppScaffold(
                         composable<RouteSpaceThread> {
                             SpaceThreadScreen(
                                 state = spaceState,
+                                contacts = messagesState.contacts,
                                 onBack = {
                                     spacesViewModel.closeSpace()
                                     navController.popBackStack()
@@ -747,12 +784,32 @@ fun PhoneAppScaffold(
                                 onOpenInfo = { navController.navigate(RouteSpaceInfo) },
                                 onSendMessage = spacesViewModel::sendMessage,
                                 onAttachMedia = spacesViewModel::attachMedia,
+                                onAttachFile = spacesViewModel::attachFile,
+                                onStartVoiceRecording = spacesViewModel::startVoiceRecording,
+                                onCancelVoiceRecording = spacesViewModel::cancelVoiceRecording,
+                                onStopAndSendVoiceNote = spacesViewModel::stopAndSendVoiceNote,
+                                onToggleVoicePlayback = spacesViewModel::toggleVoicePlayback,
                                 onClearAttachment = spacesViewModel::clearAttachment,
                                 onPinMessage = spacesViewModel::pinMessage,
                                 onUnpinMessage = spacesViewModel::unpinMessage,
                                 onDeleteForMe = spacesViewModel::deleteMessageForMe,
                                 onDeleteForEveryone = spacesViewModel::deleteMessageForEveryone,
-                                onToast = toastMessage
+                                onToast = toastMessage,
+                                onOpenSenderContact = { addr ->
+                                    val saved = dialerState.contacts.findByPhoneNumber(addr)
+                                    val target = saved ?: DeviceContact(
+                                        id = "unsaved:${normalizePhoneNumber(addr)}",
+                                        rawContactId = null,
+                                        firstName = "",
+                                        lastName = "",
+                                        displayName = addr,
+                                        numbers = listOf(LabeledPhoneNumber(number = addr, label = "Mobile")),
+                                        isFavorite = dialerState.favoriteNumbers.any { phoneNumbersMatch(it, addr) },
+                                        isSaved = false
+                                    )
+                                    selectedContact = target
+                                    navController.navigate(RouteContactDetail)
+                                }
                             )
                         }
 
@@ -766,6 +823,7 @@ fun PhoneAppScaffold(
                                 ownNumbers = combinedOwnNumbers,
                                 onBack = { navController.popBackStack() },
                                 onUpdateInfo = spacesViewModel::updateSpaceInfo,
+                                onToast = toastMessage,
                                 onUpdateRules = spacesViewModel::updateSpaceRules,
                                 onAddMembers = spacesViewModel::addMembers,
                                 onRemoveMember = spacesViewModel::removeMember,

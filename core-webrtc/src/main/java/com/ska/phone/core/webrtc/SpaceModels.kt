@@ -51,6 +51,8 @@ data class SpaceEntity(
     val description: String = "",
     val ownerNumber: String,
     val avatarTintIndex: Int = 0,
+    val avatarLocalUri: String? = null,
+    val avatarUpdatedAtMillis: Long = 0L,
     val canSendMessages: Boolean = true,
     val canSendMedia: Boolean = true,
     val canSendLinks: Boolean = true,
@@ -276,6 +278,9 @@ interface SpaceDao {
 
     @Query("UPDATE spaces SET updatedAtMillis = :updatedAtMillis WHERE spaceId = :spaceId")
     suspend fun touchUpdatedAt(spaceId: String, updatedAtMillis: Long)
+
+    @Query("UPDATE spaces SET avatarLocalUri = :avatarLocalUri, avatarUpdatedAtMillis = :avatarUpdatedAtMillis WHERE spaceId = :spaceId")
+    suspend fun updateAvatarLocal(spaceId: String, avatarLocalUri: String?, avatarUpdatedAtMillis: Long)
 }
 
 @Dao

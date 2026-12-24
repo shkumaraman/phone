@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
     private var dialNumberState by mutableStateOf<String?>(null)
     private var smsAddressState by mutableStateOf<String?>(null)
     private var smsVoipState by mutableStateOf(false)
+    private var spaceIdState by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -53,6 +54,7 @@ class MainActivity : ComponentActivity() {
                     initialDialNumber = dialNumberState,
                     initialSmsAddress = smsAddressState,
                     initialSmsPreferVoip = smsVoipState,
+                    initialSpaceId = spaceIdState,
                     isInPipMode = isInPipMode,
                     onEnterPip = ::enterVideoPip
                 )
@@ -95,6 +97,10 @@ class MainActivity : ComponentActivity() {
         if (!sms.isNullOrBlank()) {
             smsAddressState = sms
             smsVoipState = intent.getBooleanExtra(PhoneFirebaseMessagingService.EXTRA_SMS_CHANNEL_VOIP, false)
+        }
+        val extraSpaceId = intent.getStringExtra(PhoneFirebaseMessagingService.EXTRA_SPACE_ID)
+        if (!extraSpaceId.isNullOrBlank()) {
+            spaceIdState = extraSpaceId
         }
     }
 

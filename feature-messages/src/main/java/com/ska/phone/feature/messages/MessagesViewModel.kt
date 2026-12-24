@@ -215,6 +215,7 @@ class MessagesViewModel @Inject constructor(
                         timestampMillis = latest?.timestampMillis ?: space.updatedAtMillis,
                         unreadCount = unread,
                         channel = CallChannel.VOIP,
+                        photoUri = space.avatarLocalUri,
                         isSpace = true,
                         spaceId = space.spaceId,
                         memberCount = memberCount,

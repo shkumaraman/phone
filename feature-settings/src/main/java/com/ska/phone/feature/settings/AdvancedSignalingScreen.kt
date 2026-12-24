@@ -203,6 +203,109 @@ fun AdvancedSignalingScreen(
                 }
             }
 
+            item {
+                val hasToken = state.pushStatus.hasFcmToken || state.preferences.fcmToken.isNotBlank()
+                val tokenLabel = when {
+                    hasToken -> "Ready"
+                    !state.pushStatus.lastTokenError.isNullOrBlank() -> "Error"
+                    else -> "Missing"
+                }
+                val tokenDotColor = when {
+                    hasToken -> Color(0xFF00875A)
+                    !state.pushStatus.lastTokenError.isNullOrBlank() -> MaterialTheme.colorScheme.error
+                    else -> Color(0xFFB26B00)
+                }
+                val serverFcmLabel = when (state.pushStatus.serverFcmConfigured) {
+                    true -> "Ready"
+                    false -> "Not configured on server"
+                    null -> "Tap Test to check"
+                }
+                val serverFcmDotColor = when (state.pushStatus.serverFcmConfigured) {
+                    true -> Color(0xFF00875A)
+                    false -> MaterialTheme.colorScheme.error
+                    null -> MaterialTheme.colorScheme.outline
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(24.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Push Status (FCM)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Device token",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(tokenDotColor)
+                                )
+                                Text(
+                                    text = tokenLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("push_status_token_label")
+                                )
+                            }
+                        }
+                        if (!hasToken && !state.pushStatus.lastTokenError.isNullOrBlank()) {
+                            Text(
+                                text = state.pushStatus.lastTokenError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Server push",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(serverFcmDotColor)
+                                )
+                                Text(
+                                    text = serverFcmLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("push_status_server_label")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             item { Spacer(modifier = Modifier.height(24.dp)) }
         }
     }

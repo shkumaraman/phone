@@ -84,6 +84,29 @@ data class VoicemailPromptEvent(
     val reason: String
 )
 
+data class PushDiagnosticStatus(
+    val hasFcmToken: Boolean = false,
+    val lastTokenError: String? = null,
+    val serverFcmConfigured: Boolean? = null
+)
+
+sealed interface LiveNotificationEvent {
+    data class ChatMessage(
+        val id: String,
+        val fromNumber: String,
+        val preview: String,
+        val rawBody: String
+    ) : LiveNotificationEvent
+
+    data class SpaceMessage(
+        val spaceId: String,
+        val spaceName: String,
+        val senderNumber: String,
+        val senderName: String,
+        val preview: String
+    ) : LiveNotificationEvent
+}
+
 @Singleton
 class WebRtcCoordinator @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -112,6 +135,15 @@ class WebRtcCoordinator @Inject constructor(
 
     private val _peerStatusEvents = MutableSharedFlow<Pair<String, PeerAvailability>>(extraBufferCapacity = 16)
     val peerStatusEvents: SharedFlow<Pair<String, PeerAvailability>> = _peerStatusEvents.asSharedFlow()
+
+    private val _liveNotificationEvents = MutableSharedFlow<LiveNotificationEvent>(extraBufferCapacity = 24)
+    val liveNotificationEvents: SharedFlow<LiveNotificationEvent> = _liveNotificationEvents.asSharedFlow()
+
+    private val _pushStatus = MutableStateFlow(PushDiagnosticStatus())
+    val pushStatus: StateFlow<PushDiagnosticStatus> = _pushStatus.asStateFlow()
+
+    @Volatile
+    var onRequestFcmTokenRefresh: (() -> Unit)? = null
 
     val localVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.localVideoTrack
     val remoteVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.remoteVideoTrack
@@ -243,9 +275,14 @@ class WebRtcCoordinator @Inject constructor(
         return false
     }
 
+    fun reportFcmTokenError(error: String?) {
+        _pushStatus.update { it.copy(lastTokenError = error) }
+    }
+
     fun updateFcmToken(token: String) {
         val cleaned = token.trim()
         if (cleaned.isEmpty()) return
+        _pushStatus.update { it.copy(hasFcmToken = true, lastTokenError = null) }
         scope.launch {
             preferencesDataStore.setFcmToken(cleaned)
             val prefs = preferencesDataStore.ensureProvisioned()
@@ -317,7 +354,25 @@ class WebRtcCoordinator @Inject constructor(
     fun isInternetAvailable(): Boolean = networkMonitor.checkCurrentlyOnline()
 
     suspend fun testHealth(restUrl: String): Result<String> {
-        return signalingRepository.checkHealth(restUrl).map { "Online (${it.status})" }
+        return signalingRepository.checkHealth(restUrl).map { response ->
+            _pushStatus.update { it.copy(serverFcmConfigured = response.fcmConfigured) }
+            val fcmLabel = when (response.fcmConfigured) {
+                true -> "FCM Ready"
+                false -> "FCM Missing"
+                null -> "FCM Unknown"
+            }
+            "Online (${response.status}) · $fcmLabel"
+        }
+    }
+
+    fun refreshServerHealthStatus() {
+        scope.launch {
+            val prefs = preferencesDataStore.ensureProvisioned()
+            if (!networkMonitor.checkCurrentlyOnline()) return@launch
+            signalingRepository.checkHealth(prefs.signalingRestUrl).onSuccess { response ->
+                _pushStatus.update { it.copy(serverFcmConfigured = response.fcmConfigured) }
+            }
+        }
     }
 
     private fun observeNetworkChanges() {
@@ -389,6 +444,14 @@ class WebRtcCoordinator @Inject constructor(
         syncPendingReceipts(syncedPrefs)
         flushQueuedMessages(syncedPrefs)
         syncVoicemailInbox(syncedPrefs)
+        if (prefs.fcmToken.isBlank()) {
+            runCatching { onRequestFcmTokenRefresh?.invoke() }
+        } else {
+            _pushStatus.update { it.copy(hasFcmToken = true) }
+        }
+        signalingRepository.checkHealth(latestPrefs.signalingRestUrl).onSuccess { response ->
+            _pushStatus.update { it.copy(serverFcmConfigured = response.fcmConfigured) }
+        }
         runCatching { spaceRepository.syncPendingEventsAndSpaces() }
         runCatching { localDataRepository.purgeExpiredDisappearingMessages() }
     }
@@ -1637,6 +1700,24 @@ class WebRtcCoordinator @Inject constructor(
                                     peerNumber = normalizedFrom,
                                     status = WebRtcMessageStatus.READ
                                 )
+                            } else {
+                                val hasMedia = !savedMediaUri.isNullOrBlank()
+                                val preview = when {
+                                    hasMedia && photoMode == PhotoTimerMode.ONCE -> "View-once photo"
+                                    hasMedia && photoMode == PhotoTimerMode.SEC_10 -> "Timed photo (10s)"
+                                    hasMedia && photoMode == PhotoTimerMode.SEC_30 -> "Timed photo (30s)"
+                                    hasMedia && body.isNotBlank() -> "Photo · $body"
+                                    hasMedia -> "Photo"
+                                    else -> body.ifBlank { "New SMSIP message" }
+                                }
+                                _liveNotificationEvents.tryEmit(
+                                    LiveNotificationEvent.ChatMessage(
+                                        id = msgId,
+                                        fromNumber = normalizedFrom,
+                                        preview = preview,
+                                        rawBody = body
+                                    )
+                                )
                             }
                         }
                     }
@@ -1646,7 +1727,10 @@ class WebRtcCoordinator @Inject constructor(
                         }
                     }
                     "space_event", "space_message", "space_message_deleted" -> {
-                        runCatching { spaceRepository.handleIncomingEnvelope(envelope) }
+                        val notif = runCatching { spaceRepository.handleIncomingEnvelope(envelope) }.getOrNull()
+                        if (notif != null) {
+                            _liveNotificationEvents.tryEmit(notif)
+                        }
                     }
                     "delivery_ack" -> {
                         if (envelope.id.isNotBlank()) {
@@ -1832,6 +1916,24 @@ class WebRtcCoordinator @Inject constructor(
                                             }
                                             if (isCurrentlyOpen) {
                                                 sendReceipt("read_receipt", msgId, currentPeer, WebRtcMessageStatus.READ)
+                                            } else {
+                                                val hasMedia = !savedMediaUri.isNullOrBlank()
+                                                val preview = when {
+                                                    hasMedia && photoModeEnum == PhotoTimerMode.ONCE -> "View-once photo"
+                                                    hasMedia && photoModeEnum == PhotoTimerMode.SEC_10 -> "Timed photo (10s)"
+                                                    hasMedia && photoModeEnum == PhotoTimerMode.SEC_30 -> "Timed photo (30s)"
+                                                    hasMedia && msgBody.isNotBlank() -> "Photo · $msgBody"
+                                                    hasMedia -> "Photo"
+                                                    else -> msgBody.ifBlank { "New SMSIP message" }
+                                                }
+                                                _liveNotificationEvents.tryEmit(
+                                                    LiveNotificationEvent.ChatMessage(
+                                                        id = msgId,
+                                                        fromNumber = currentPeer,
+                                                        preview = preview,
+                                                        rawBody = msgBody
+                                                    )
+                                                )
                                             }
                                         }
                                     }

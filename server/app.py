@@ -205,7 +205,10 @@ def init_db() -> None:
 
 def init_fcm() -> None:
     global fcm_initialized
-    if fcm_initialized or firebase_admin is None:
+    if fcm_initialized:
+        return
+    if firebase_admin is None:
+        print("[FCM] firebase_admin package not installed", flush=True)
         return
     raw_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "").strip()
     cred_path = os.getenv("FIREBASE_CREDENTIALS_PATH", "").strip()
@@ -215,12 +218,17 @@ def init_fcm() -> None:
             cred = credentials.Certificate(cert_dict)
             firebase_admin.initialize_app(cred)
             fcm_initialized = True
+            print("[FCM] initialized from FIREBASE_CREDENTIALS_JSON", flush=True)
         elif cred_path and os.path.exists(cred_path):
             cred = credentials.Certificate(cred_path)
             firebase_admin.initialize_app(cred)
             fcm_initialized = True
-    except Exception:
+            print(f"[FCM] initialized from {cred_path}", flush=True)
+        else:
+            print("[FCM] not configured (missing FIREBASE_CREDENTIALS_JSON / FIREBASE_CREDENTIALS_PATH)", flush=True)
+    except Exception as exc:
         fcm_initialized = False
+        print(f"[FCM] init failed: {exc}", flush=True)
 
 
 def register_or_restore_device(
@@ -842,9 +850,11 @@ def pop_pending_deletes(to_numbers: List[str]) -> List[dict]:
 
 def send_fcm_data(to_number: str, data_payload: Dict[str, str], high_priority: bool = True) -> bool:
     if not fcm_initialized or messaging is None:
+        print(f"[FCM] skipped send to {to_number}: not initialized", flush=True)
         return False
     token = get_fcm_token(to_number)
     if not token:
+        print(f"[FCM] skipped send to {to_number}: no fcm_token registered", flush=True)
         return False
     safe_data = {k: str(v) for k, v in data_payload.items() if v is not None}
     total_size = sum(len(k) + len(v) for k, v in safe_data.items())
@@ -860,7 +870,8 @@ def send_fcm_data(to_number: str, data_payload: Dict[str, str], high_priority: b
         )
         messaging.send(msg)
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[FCM] send failed for {to_number}: {exc}", flush=True)
         return False
 
 
@@ -1018,6 +1029,7 @@ async def health():
         "active_numbers": active_count,
         "inactive_numbers": inactive_count,
         "retention_days": INACTIVE_RETENTION_DAYS,
+        "fcm_configured": bool(fcm_initialized),
     }
 
 

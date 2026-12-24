@@ -25,7 +25,8 @@ data class HealthResponse(
     val version: String? = null,
     @Json(name = "active_numbers") val activeNumbers: Int? = null,
     @Json(name = "inactive_numbers") val inactiveNumbers: Int? = null,
-    @Json(name = "retention_days") val retentionDays: Int? = null
+    @Json(name = "retention_days") val retentionDays: Int? = null,
+    @Json(name = "fcm_configured") val fcmConfigured: Boolean? = null
 )
 
 @JsonClass(generateAdapter = true)

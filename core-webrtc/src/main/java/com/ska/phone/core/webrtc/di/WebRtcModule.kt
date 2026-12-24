@@ -3,6 +3,7 @@ package com.ska.phone.core.webrtc.di
 import android.content.Context
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.ska.phone.core.webrtc.BlockedNumberDao
 import com.ska.phone.core.webrtc.CachedLinkPreviewDao
@@ -72,6 +73,7 @@ object WebRtcProvidesModule {
             PhoneDatabase::class.java,
             dbName
         )
+            .addMigrations(MIGRATION_2_3)
             .fallbackToDestructiveMigration(dropAllTables = true)
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .addCallback(object : RoomDatabase.Callback() {
@@ -128,6 +130,13 @@ object WebRtcProvidesModule {
 
     @Provides
     fun provideSpaceMessageDao(db: PhoneDatabase): SpaceMessageDao = db.spaceMessageDao()
+
+    private val MIGRATION_2_3 = object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE spaces ADD COLUMN avatarLocalUri TEXT")
+            db.execSQL("ALTER TABLE spaces ADD COLUMN avatarUpdatedAtMillis INTEGER NOT NULL DEFAULT 0")
+        }
+    }
 }
 
 @Module

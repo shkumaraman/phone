@@ -121,7 +121,9 @@ internal fun GoogleStyleComposerBar(
     onStartVoiceRecord: () -> Unit,
     onCancelVoiceRecord: () -> Unit,
     onStopAndSendVoiceRecord: () -> Unit,
-    onSend: () -> Unit
+    onSend: () -> Unit,
+    showQuickGallery: Boolean = true,
+    showMicWhenEmpty: Boolean = true
 ) {
     if (isRecordingVoice) {
         VoiceRecordingComposerRow(
@@ -203,16 +205,18 @@ internal fun GoogleStyleComposerBar(
                         .testTag("message_composer_input")
                 )
 
-                IconButton(
-                    onClick = onQuickGalleryClick,
-                    modifier = Modifier.testTag("composer_gallery_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.PhotoLibrary,
-                        contentDescription = "Open gallery",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp)
-                    )
+                if (showQuickGallery) {
+                    IconButton(
+                        onClick = onQuickGalleryClick,
+                        modifier = Modifier.testTag("composer_gallery_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.PhotoLibrary,
+                            contentDescription = "Open gallery",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
 
                 if (showPhotoTimerBadge) {
@@ -225,36 +229,39 @@ internal fun GoogleStyleComposerBar(
             }
         }
 
+        val showMic = !showSend && showMicWhenEmpty
         val actionContainerColor = when {
             showSend && isVoipChannel -> MaterialTheme.colorScheme.primary
             showSend -> MaterialTheme.colorScheme.secondary
-            else -> MaterialTheme.colorScheme.tertiaryContainer
+            showMic -> MaterialTheme.colorScheme.tertiaryContainer
+            else -> MaterialTheme.colorScheme.surfaceContainerHighest
         }
         val actionIconColor = when {
             showSend && isVoipChannel -> MaterialTheme.colorScheme.onPrimary
             showSend -> MaterialTheme.colorScheme.onSecondary
-            else -> MaterialTheme.colorScheme.onTertiaryContainer
+            showMic -> MaterialTheme.colorScheme.onTertiaryContainer
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
         }
 
         Surface(
             onClick = {
                 if (showSend) {
                     if (canSend) onSend()
-                } else {
+                } else if (showMic) {
                     onStartVoiceRecord()
                 }
             },
-            enabled = if (showSend) canSend else true,
+            enabled = if (showSend) canSend else showMic,
             color = actionContainerColor,
             shape = CircleShape,
             modifier = Modifier
                 .size(50.dp)
-                .testTag(if (showSend) "send_message_button" else "record_voice_button")
+                .testTag(if (showMic) "record_voice_button" else "send_message_button")
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = if (showSend) Icons.AutoMirrored.Filled.Send else Icons.Filled.Mic,
-                    contentDescription = if (showSend) "Send message" else "Record voice message",
+                    imageVector = if (showMic) Icons.Filled.Mic else Icons.AutoMirrored.Filled.Send,
+                    contentDescription = if (showMic) "Record voice message" else "Send message",
                     tint = actionIconColor,
                     modifier = Modifier.size(22.dp)
                 )
@@ -358,8 +365,9 @@ internal fun DraggableAttachmentDrawer(
     onCameraClick: () -> Unit,
     onFilesClick: () -> Unit,
     onContactsClick: () -> Unit,
-    onScheduleClick: () -> Unit,
-    onLocationClick: () -> Unit
+    onScheduleClick: (() -> Unit)? = null,
+    onLocationClick: () -> Unit,
+    allowMedia: Boolean = true
 ) {
     val collapsedHeight = 236.dp
     val expandedHeight = 368.dp
@@ -376,15 +384,19 @@ internal fun DraggableAttachmentDrawer(
         label = "drawer_height"
     )
 
-    val actions = remember(onGalleryClick, onCameraClick, onFilesClick, onContactsClick, onScheduleClick, onLocationClick) {
-        listOf(
-            DrawerActionItem("gallery", "Gallery", Icons.Outlined.PhotoLibrary, onGalleryClick),
-            DrawerActionItem("camera", "Camera", Icons.Outlined.CameraAlt, onCameraClick),
-            DrawerActionItem("files", "Files", Icons.Filled.AttachFile, onFilesClick),
-            DrawerActionItem("contacts", "Contacts", Icons.Outlined.PersonOutline, onContactsClick),
-            DrawerActionItem("schedule", "Schedule send", Icons.Filled.Schedule, onScheduleClick),
-            DrawerActionItem("location", "One-time location", Icons.Outlined.LocationOn, onLocationClick)
-        )
+    val actions = remember(onGalleryClick, onCameraClick, onFilesClick, onContactsClick, onScheduleClick, onLocationClick, allowMedia) {
+        buildList {
+            if (allowMedia) {
+                add(DrawerActionItem("gallery", "Gallery", Icons.Outlined.PhotoLibrary, onGalleryClick))
+                add(DrawerActionItem("camera", "Camera", Icons.Outlined.CameraAlt, onCameraClick))
+                add(DrawerActionItem("files", "Files", Icons.Filled.AttachFile, onFilesClick))
+            }
+            add(DrawerActionItem("contacts", "Contacts", Icons.Outlined.PersonOutline, onContactsClick))
+            if (onScheduleClick != null) {
+                add(DrawerActionItem("schedule", "Schedule send", Icons.Filled.Schedule, onScheduleClick))
+            }
+            add(DrawerActionItem("location", "One-time location", Icons.Outlined.LocationOn, onLocationClick))
+        }
     }
 
     Surface(

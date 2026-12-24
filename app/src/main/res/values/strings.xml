@@ -24,6 +24,7 @@
     <string name="channel_incoming_calls">Incoming Calls</string>
     <string name="channel_active_call">Active Call</string>
     <string name="channel_messages">Messages</string>
+    <string name="channel_messages_high">SMSIP &amp; Space Messages</string>
     <string name="save_to_label">Save to</string>
     <string name="save_to_phone">Phone</string>
     <string name="save_to_voip">VoIP Virtual</string>

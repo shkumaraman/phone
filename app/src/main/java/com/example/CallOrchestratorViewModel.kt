@@ -63,6 +63,7 @@ class CallOrchestratorViewModel @Inject constructor(
     val remoteVideoTrack: StateFlow<VideoTrack?> = webRtcCoordinator.remoteVideoTrack
     val voicemailPlaybackState: StateFlow<VoicemailPlaybackState> = voicemailAudioManager.playbackState
     val recordingState: StateFlow<ActiveCallRecordingState> = callRecordingManager.recordingState
+    val liveNotificationEvents = webRtcCoordinator.liveNotificationEvents
 
     private var autoRecordAttemptedForCallKey: String = ""
 

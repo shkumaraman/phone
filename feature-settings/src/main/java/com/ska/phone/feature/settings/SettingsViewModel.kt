@@ -16,6 +16,7 @@ import com.ska.phone.core.webrtc.CallRecordingManager
 import com.ska.phone.core.webrtc.CallRecordingPlaybackState
 import com.ska.phone.core.webrtc.LocalDataRepository
 import com.ska.phone.core.webrtc.PreferredCallMode
+import com.ska.phone.core.webrtc.PushDiagnosticStatus
 import com.ska.phone.core.webrtc.ThemeMode
 import com.ska.phone.core.webrtc.VoicemailAudioManager
 import com.ska.phone.core.webrtc.VoicemailEntity
@@ -40,6 +41,7 @@ data class SettingsUiState(
     val blockedNumbers: List<BlockedNumberEntity> = emptyList(),
     val signalingStatus: SignalingConnectionStatus = SignalingConnectionStatus.DISCONNECTED,
     val signalingError: String? = null,
+    val pushStatus: PushDiagnosticStatus = PushDiagnosticStatus(),
     val healthCheckResult: String? = null,
     val isTestingHealth: Boolean = false,
     val voicemails: List<VoicemailEntity> = emptyList(),
@@ -96,6 +98,11 @@ class SettingsViewModel @Inject constructor(
                 _uiState.update { it.copy(callRecordings = items) }
             }
         }
+        viewModelScope.launch {
+            webRtcCoordinator.pushStatus.collect { push ->
+                _uiState.update { it.copy(pushStatus = push) }
+            }
+        }
     }
 
     fun refreshSystemState() {
@@ -111,6 +118,7 @@ class SettingsViewModel @Inject constructor(
                 )
             }
             webRtcCoordinator.syncSimIdentities()
+            webRtcCoordinator.refreshServerHealthStatus()
         }
     }
 

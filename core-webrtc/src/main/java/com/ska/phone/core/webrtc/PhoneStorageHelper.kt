@@ -94,6 +94,12 @@ object PhoneStorageHelper {
             ensureNoMedia(this)
         }
 
+    fun spaceAvatarsDir(context: Context): File =
+        File(File(externalMediaRoot(context), "Media"), "Phone Space DPs").apply {
+            runCatching { mkdirs() }
+            ensureNoMedia(this)
+        }
+
     fun mediaDatabasesBackupDir(context: Context): File =
         File(externalMediaRoot(context), "Databases").apply {
             runCatching { mkdirs() }
@@ -109,6 +115,7 @@ object PhoneStorageHelper {
         runCatching { mediaDir(context) }
         runCatching { voicemailDir(context) }
         runCatching { callRecordingsDir(context) }
+        runCatching { spaceAvatarsDir(context) }
         runCatching { mediaDatabasesBackupDir(context) }
         runCatching {
             val legacy = File(externalDataRoot(context), "TimedMedia")

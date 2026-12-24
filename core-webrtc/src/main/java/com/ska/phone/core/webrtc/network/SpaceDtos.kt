@@ -78,6 +78,7 @@ data class SpaceDto(
     val description: String = "",
     @Json(name = "owner_number") val ownerNumber: String = "",
     @Json(name = "avatar_tint_index") val avatarTintIndex: Int = 0,
+    @Json(name = "avatar_updated_at") val avatarUpdatedAt: Long = 0L,
     @Json(name = "can_send_messages") val canSendMessages: Boolean = true,
     @Json(name = "can_send_media") val canSendMedia: Boolean = true,
     @Json(name = "can_send_links") val canSendLinks: Boolean = true,
@@ -93,12 +94,17 @@ data class SpaceDto(
     val members: List<SpaceMemberDto> = emptyList(),
     @Json(name = "banned_members") val bannedMembers: List<SpaceBannedMemberDto> = emptyList()
 ) {
-    fun toEntity(): SpaceEntity = SpaceEntity(
+    fun toEntity(
+        existingAvatarLocalUri: String? = null,
+        existingAvatarUpdatedAtMillis: Long = 0L
+    ): SpaceEntity = SpaceEntity(
         spaceId = spaceId,
         name = name,
         description = description,
         ownerNumber = ownerNumber,
         avatarTintIndex = avatarTintIndex,
+        avatarLocalUri = if (avatarUpdatedAt > 0L) existingAvatarLocalUri else null,
+        avatarUpdatedAtMillis = if (avatarUpdatedAt > 0L) existingAvatarUpdatedAtMillis else 0L,
         canSendMessages = canSendMessages,
         canSendMedia = canSendMedia,
         canSendLinks = canSendLinks,
@@ -139,7 +145,17 @@ data class CreateSpaceRestRequest(
 data class UpdateSpaceInfoRestRequest(
     @Json(name = "actor_number") val actorNumber: String,
     val name: String,
-    val description: String = ""
+    val description: String = "",
+    @Json(name = "avatar_tint_index") val avatarTintIndex: Int? = null,
+    @Json(name = "avatar_base64") val avatarBase64: String? = null,
+    @Json(name = "remove_avatar") val removeAvatar: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class SpaceAvatarResponse(
+    @Json(name = "space_id") val spaceId: String = "",
+    @Json(name = "avatar_base64") val avatarBase64: String = "",
+    @Json(name = "avatar_updated_at") val avatarUpdatedAt: Long = 0L
 )
 
 @JsonClass(generateAdapter = true)

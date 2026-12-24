@@ -63,14 +63,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.compose.runtime.produceState
 import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.webrtc.ScheduledMessageStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -436,6 +444,7 @@ private fun ThreadRowCard(
                     SpaceAvatar(
                         name = thread.displayName,
                         tintIndex = thread.avatarTintIndex,
+                        avatarLocalUri = thread.photoUri,
                         size = 46.dp
                     )
                 } else {
@@ -552,25 +561,72 @@ internal val SpaceAvatarPalette = listOf(
 )
 
 @Composable
+internal fun rememberSpaceAvatarBitmap(
+    pathOrUri: String?,
+    versionKey: Long = 0L,
+    maxDim: Int = 512
+): ImageBitmap? {
+    val state by produceState<ImageBitmap?>(initialValue = null, pathOrUri, versionKey, maxDim) {
+        if (pathOrUri.isNullOrBlank()) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val path = if (pathOrUri.startsWith("file://", ignoreCase = true)) {
+                    Uri.parse(pathOrUri).path ?: pathOrUri
+                } else {
+                    pathOrUri
+                }
+                val file = File(path)
+                if (!file.exists() || !file.isFile || file.length() <= 0L) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                var sample = 1
+                while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeFile(file.absolutePath, opts)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    return state
+}
+
+@Composable
 internal fun SpaceAvatar(
     name: String,
     tintIndex: Int = 0,
-    size: androidx.compose.ui.unit.Dp = 44.dp
+    size: androidx.compose.ui.unit.Dp = 44.dp,
+    avatarLocalUri: String? = null,
+    versionKey: Long = 0L,
+    modifier: Modifier = Modifier
 ) {
     val paletteIdx = if (tintIndex >= 0) tintIndex % SpaceAvatarPalette.size else 0
     val (fg, bg) = SpaceAvatarPalette[paletteIdx]
+    val bitmap = rememberSpaceAvatarBitmap(pathOrUri = avatarLocalUri, versionKey = versionKey)
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size(size)
             .clip(CircleShape)
             .background(bg),
         contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = Icons.Filled.Groups,
-            contentDescription = name.ifBlank { "Space" },
-            tint = fg,
-            modifier = Modifier.size(size * 0.54f)
-        )
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = name.ifBlank { "Space" },
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Filled.Groups,
+                contentDescription = name.ifBlank { "Space" },
+                tint = fg,
+                modifier = Modifier.size(size * 0.54f)
+            )
+        }
     }
 }
