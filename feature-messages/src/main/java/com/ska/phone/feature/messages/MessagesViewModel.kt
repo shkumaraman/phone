@@ -36,7 +36,12 @@ import com.ska.phone.core.webrtc.allNumberPairs
 import com.ska.phone.core.webrtc.WebRtcMessageStatus
 import com.ska.phone.core.webrtc.network.PeerAvailability
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Telephony
+import kotlin.math.abs
 import com.ska.phone.core.webrtc.PhoneStorageHelper
 import com.ska.phone.core.webrtc.VoicemailAudioManager
 import com.ska.phone.core.webrtc.VoicemailPlaybackState
@@ -161,15 +166,19 @@ class MessagesViewModel @Inject constructor(
 
     private val smsThreadsFlow = MutableStateFlow<List<UnifiedThreadItem>>(emptyList())
     private val smsThreadMessagesFlow = MutableStateFlow<List<UnifiedMessageItem>>(emptyList())
+    private val pendingLocalSmsFlow = MutableStateFlow<List<PendingLocalSms>>(emptyList())
     private val baseThreadsFlow = MutableStateFlow<List<UnifiedThreadItem>>(emptyList())
     private val spaceThreadsFlow = MutableStateFlow<List<UnifiedThreadItem>>(emptyList())
     private val deviceContactsFlow = MutableStateFlow<List<DeviceContact>>(emptyList())
     private val activePeerFlow = MutableStateFlow("")
     private var peerLookupJob: Job? = null
     private var voiceTimerJob: Job? = null
+    private var smsObserverJob: Job? = null
+    private var smsContentObserver: ContentObserver? = null
     private val requestedPreviewUrls = mutableSetOf<String>()
 
     init {
+        registerSmsContentObserver()
         viewModelScope.launch {
             voicemailAudioManager.playbackState.collect { playback ->
                 _uiState.update { it.copy(voicePlaybackState = playback) }
@@ -402,8 +411,9 @@ class MessagesViewModel @Inject constructor(
             combine(
                 activePeerFlow,
                 smsThreadMessagesFlow,
+                pendingLocalSmsFlow,
                 localDataRepository.allWebRtcMessages
-            ) { peer, smsMsgs, allVoip ->
+            ) { peer, smsMsgs, pendingLocal, allVoip ->
                 if (peer.isBlank()) {
                     emptyList()
                 } else {
@@ -425,12 +435,50 @@ class MessagesViewModel @Inject constructor(
                             deletedForEveryone = entity.deletedForEveryone
                         )
                     }
-                    (smsMsgs + matchingVoip).sortedBy { it.timestampMillis }
+                    val unconfirmedLocal = pendingLocal
+                        .filter { phoneNumbersMatch(it.peerAddress, peer) }
+                        .filterNot { local ->
+                            smsMsgs.any { dbMsg ->
+                                dbMsg.isOutgoing &&
+                                    dbMsg.body.trim() == local.item.body.trim() &&
+                                    abs(dbMsg.timestampMillis - local.item.timestampMillis) <= 120_000L
+                            }
+                        }
+                        .map { it.item }
+                    (smsMsgs + unconfirmedLocal + matchingVoip).sortedBy { it.timestampMillis }
                 }
             }.flowOn(Dispatchers.Default).collect { merged ->
                 _uiState.update { it.copy(activeMessages = merged) }
                 requestLinkPreviewsFor(merged)
             }
+        }
+    }
+
+    private fun registerSmsContentObserver() {
+        if (smsContentObserver != null) return
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                smsObserverJob?.cancel()
+                smsObserverJob = viewModelScope.launch {
+                    delay(200L)
+                    refreshInbox()
+                    val active = activePeerFlow.value
+                    if (active.isNotBlank()) {
+                        loadSmsThread(active)
+                    }
+                }
+            }
+        }
+        val registered = runCatching {
+            context.contentResolver.registerContentObserver(
+                Telephony.Sms.CONTENT_URI,
+                true,
+                observer
+            )
+            true
+        }.getOrDefault(false)
+        if (registered) {
+            smsContentObserver = observer
         }
     }
 
@@ -639,6 +687,16 @@ class MessagesViewModel @Inject constructor(
             )
         }
         smsThreadMessagesFlow.value = sms
+        pendingLocalSmsFlow.update { current ->
+            current.filterNot { local ->
+                phoneNumbersMatch(local.peerAddress, address) &&
+                    sms.any { dbMsg ->
+                        dbMsg.isOutgoing &&
+                            dbMsg.body.trim() == local.item.body.trim() &&
+                            abs(dbMsg.timestampMillis - local.item.timestampMillis) <= 120_000L
+                    }
+            }
+        }
     }
 
     fun selectSim(subscriptionId: Int) {
@@ -1187,13 +1245,42 @@ class MessagesViewModel @Inject constructor(
 
     private fun sendViaSim(peer: String, body: String) {
         val simId = _uiState.value.selectedSimId
+        val simLabel = simManager.getSlotLabel(_uiState.value.simSlots, simId)
+        val localId = "local_sms_${UUID.randomUUID()}"
+        val optimistic = PendingLocalSms(
+            peerAddress = peer,
+            item = UnifiedMessageItem(
+                id = localId,
+                body = body,
+                timestampMillis = System.currentTimeMillis(),
+                isOutgoing = true,
+                channel = CallChannel.SIM,
+                status = "SENDING",
+                simLabel = simLabel
+            )
+        )
+        pendingLocalSmsFlow.update { it + optimistic }
         viewModelScope.launch {
             val result = smsRepository.sendSms(peer, body, simId)
             result.onSuccess {
+                pendingLocalSmsFlow.update { list ->
+                    list.map { entry ->
+                        if (entry.item.id == localId) entry.copy(item = entry.item.copy(status = "SENT")) else entry
+                    }
+                }
+                _uiState.update { it.copy(statusMessage = "SMS sent") }
                 loadSmsThread(peer)
                 refreshInbox()
-                _uiState.update { it.copy(statusMessage = "SMS sent") }
+                listOf(500L, 1500L, 3000L).forEach { waitMs ->
+                    delay(waitMs)
+                    if (pendingLocalSmsFlow.value.none { it.item.id == localId }) return@launch
+                    if (phoneNumbersMatch(activePeerFlow.value, peer)) {
+                        loadSmsThread(peer)
+                    }
+                    refreshInbox()
+                }
             }.onFailure { err ->
+                pendingLocalSmsFlow.update { list -> list.filterNot { it.item.id == localId } }
                 _uiState.update { it.copy(statusMessage = err.message ?: "Unable to send SMS") }
             }
         }
@@ -1202,6 +1289,11 @@ class MessagesViewModel @Inject constructor(
     fun deleteMessage(item: UnifiedMessageItem, deleteForEveryone: Boolean = false) {
         val peer = _uiState.value.activePeerAddress
         viewModelScope.launch {
+            if (item.id.startsWith("local_sms_")) {
+                pendingLocalSmsFlow.update { list -> list.filterNot { it.item.id == item.id } }
+                _uiState.update { it.copy(statusMessage = "Message deleted") }
+                return@launch
+            }
             if (item.channel == CallChannel.VOIP) {
                 if (deleteForEveryone && item.isOutgoing && !item.deletedForEveryone && peer.isNotBlank()) {
                     val isSelf = _uiState.value.isSelfChat || webRtcCoordinator.isOwnNumber(peer)
@@ -1349,11 +1441,21 @@ class MessagesViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        smsObserverJob?.cancel()
+        smsContentObserver?.let { observer ->
+            runCatching { context.contentResolver.unregisterContentObserver(observer) }
+        }
+        smsContentObserver = null
         cancelVoiceRecording()
         voicemailAudioManager.stopPlayback()
         webRtcCoordinator.setActiveOpenChatPeer("")
         super.onCleared()
     }
+
+    private data class PendingLocalSms(
+        val peerAddress: String,
+        val item: UnifiedMessageItem
+    )
 
     private data class Quadruple<A, B, C, D>(
         val first: A,

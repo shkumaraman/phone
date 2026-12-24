@@ -583,9 +583,7 @@ fun MessageThreadScreen(
             tonalElevation = 2.dp
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
                     modifier = Modifier
