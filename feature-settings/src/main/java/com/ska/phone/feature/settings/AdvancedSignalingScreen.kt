@@ -100,7 +100,7 @@ fun AdvancedSignalingScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "Python Signaling Server",
+                            text = "Signaling server",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
