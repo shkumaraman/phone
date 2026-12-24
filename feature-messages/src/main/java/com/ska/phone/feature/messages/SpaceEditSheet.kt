@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -72,7 +71,7 @@ fun SpaceEditSheet(
     onSave: (name: String, description: String, avatarTintIndex: Int, avatarLocalTempPath: String?, removeAvatar: Boolean) -> Unit,
     onError: (String) -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
     var name by remember(space.spaceId) { mutableStateOf(space.name) }
     var description by remember(space.spaceId) { mutableStateOf(space.description) }
     var selectedTint by remember(space.spaceId) { mutableIntStateOf(space.avatarTintIndex.coerceIn(0, SpaceAvatarPalette.lastIndex)) }
@@ -105,7 +104,6 @@ fun SpaceEditSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .imePadding()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)

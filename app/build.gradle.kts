@@ -8,7 +8,6 @@ plugins {
     alias(libs.plugins.hilt.android)
     alias(libs.plugins.secrets)
     alias(libs.plugins.google.services)
-    alias(libs.plugins.firebase.crashlytics)
 }
 
 android {
@@ -47,9 +46,6 @@ android {
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("release")
-            configure<com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension> {
-                mappingFileUploadEnabled = false
-            }
         }
         debug {
             signingConfig = signingConfigs.getByName("debugConfig")
@@ -116,7 +112,6 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
-    implementation(libs.firebase.crashlytics)
     implementation(libs.firebase.analytics)
     implementation(libs.androidx.profileinstaller)
 

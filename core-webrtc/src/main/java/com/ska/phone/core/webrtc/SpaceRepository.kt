@@ -171,17 +171,44 @@ class SpaceRepository @Inject constructor(
 
     suspend fun syncPendingEventsAndSpaces() {
         val prefs = preferencesDataStore.ensureProvisioned()
-        if (!networkMonitor.checkCurrentlyOnline() || prefs.virtualNumber.isBlank()) return
-        val api = apiFor(prefs.signalingRestUrl)
-        runCatching {
-            api.getMySpaces(prefs.virtualNumber, prefs.deviceId)
-        }.onSuccess { spaces ->
-            spaces.forEach { dto -> persistSpaceDto(dto) }
+        if (!networkMonitor.checkCurrentlyOnline()) return
+        val identities = buildList {
+            prefs.ownVoipIdentities().forEach { n ->
+                if (n.isNotBlank() && n !in this) add(n)
+            }
+            if (prefs.virtualNumber.isNotBlank() && prefs.virtualNumber !in this) {
+                add(prefs.virtualNumber)
+            }
         }
-        runCatching {
-            api.getPendingSpaceEvents(prefs.virtualNumber, prefs.deviceId)
-        }.onSuccess { envelopes ->
-            envelopes.forEach { handleIncomingEnvelope(it) }
+        if (identities.isEmpty() && prefs.deviceId.isBlank()) return
+        val queryNumbers = identities.ifEmpty { listOf(prefs.virtualNumber) }
+        val api = apiFor(prefs.signalingRestUrl)
+        val mergedSpaces = linkedMapOf<String, SpaceDto>()
+        queryNumbers.forEach { number ->
+            runCatching {
+                api.getMySpaces(number, prefs.deviceId)
+            }.onSuccess { spaces ->
+                spaces.forEach { dto ->
+                    if (dto.spaceId.isNotBlank()) {
+                        mergedSpaces[dto.spaceId] = dto
+                    }
+                }
+            }
+        }
+        mergedSpaces.values.forEach { dto -> persistSpaceDto(dto) }
+
+        val seenEventIds = mutableSetOf<String>()
+        queryNumbers.forEach { number ->
+            runCatching {
+                api.getPendingSpaceEvents(number, prefs.deviceId)
+            }.onSuccess { envelopes ->
+                envelopes.forEach { env ->
+                    val key = env.id.trim()
+                    if (key.isBlank() || seenEventIds.add(key)) {
+                        handleIncomingEnvelope(env)
+                    }
+                }
+            }
         }
     }
 

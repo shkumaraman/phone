@@ -199,7 +199,7 @@
 
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
-            android:value="phone_messages" />
+            android:value="phone_messages_high" />
 
         <service
             android:name=".PhoneFirebaseMessagingService"

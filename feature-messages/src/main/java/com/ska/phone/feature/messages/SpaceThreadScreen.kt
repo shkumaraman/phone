@@ -39,20 +39,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.compose.runtime.Composable
@@ -124,6 +130,7 @@ fun SpaceThreadScreen(
     var isAttachmentDrawerOpen by remember { mutableStateOf(false) }
     var showContactPickerSheet by remember { mutableStateOf(false) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var deleteConfirmTarget by remember { mutableStateOf<SpaceMessageEntity?>(null) }
 
     BackHandler {
         when {
@@ -531,8 +538,7 @@ fun SpaceThreadScreen(
                         onPin = {
                             if (space?.pinnedMessageId == msg.id) onUnpinMessage() else onPinMessage(msg)
                         },
-                        onDeleteForMe = { onDeleteForMe(msg.id) },
-                        onDeleteForEveryone = { onDeleteForEveryone(msg) }
+                        onRequestDelete = { deleteConfirmTarget = msg }
                     )
                 }
             }
@@ -752,6 +758,83 @@ fun SpaceThreadScreen(
             onDismiss = { showContactPickerSheet = false }
         )
     }
+
+    deleteConfirmTarget?.let { target ->
+        val canDeleteForEveryone = !target.deletedForEveryone &&
+            (target.isOutgoing || perms?.canDeleteAnyMessage == true)
+        if (canDeleteForEveryone) {
+            AlertDialog(
+                onDismissRequest = { deleteConfirmTarget = null },
+                title = { Text("Delete message?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Choose whether to remove this message for everyone in this Space or only on this device.")
+                        Button(
+                            onClick = {
+                                val toDelete = target
+                                deleteConfirmTarget = null
+                                onDeleteForEveryone(toDelete)
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("space_confirm_delete_everyone_button")
+                        ) {
+                            Text("Delete for everyone")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val toDelete = target
+                                deleteConfirmTarget = null
+                                onDeleteForMe(toDelete.id)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("space_confirm_delete_me_button")
+                        ) {
+                            Text("Delete for me")
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { deleteConfirmTarget = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = { deleteConfirmTarget = null },
+                title = { Text("Delete message?") },
+                text = { Text("Remove this message from this device?") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val toDelete = target
+                            deleteConfirmTarget = null
+                            onDeleteForMe(toDelete.id)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        modifier = Modifier.testTag("space_confirm_delete_me_button")
+                    ) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deleteConfirmTarget = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -773,8 +856,7 @@ private fun SpaceMessageBubble(
     onOpenFile: (String, String?) -> Unit,
     onCopy: () -> Unit,
     onPin: () -> Unit,
-    onDeleteForMe: () -> Unit,
-    onDeleteForEveryone: () -> Unit
+    onRequestDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -979,6 +1061,7 @@ private fun SpaceMessageBubble(
                 if (!message.deletedForEveryone && message.body.isNotBlank()) {
                     DropdownMenuItem(
                         text = { Text("Copy") },
+                        leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
                         onClick = { menuExpanded = false; onCopy() }
                     )
                 }
@@ -990,17 +1073,13 @@ private fun SpaceMessageBubble(
                     )
                 }
                 DropdownMenuItem(
-                    text = { Text("Delete for me") },
-                    leadingIcon = { Icon(Icons.Filled.Delete, null) },
-                    onClick = { menuExpanded = false; onDeleteForMe() }
+                    text = { Text("Delete message") },
+                    leadingIcon = { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                    onClick = {
+                        menuExpanded = false
+                        onRequestDelete()
+                    }
                 )
-                if (canDeleteEveryone) {
-                    DropdownMenuItem(
-                        text = { Text("Delete for everyone") },
-                        leadingIcon = { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.error) },
-                        onClick = { menuExpanded = false; onDeleteForEveryone() }
-                    )
-                }
             }
         }
         }

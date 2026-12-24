@@ -104,7 +104,7 @@ phone/
 | Real-Time Media | Stream WebRTC `1.3.10`, OkHttp WebSockets `4.10.0` |
 | Networking | Retrofit `2.12.0`, Moshi `1.15.2` |
 | Local Storage | Room `2.7.0` (with explicit migrations), DataStore Preferences `1.1.7` |
-| Cloud Services | Firebase BOM `35.3.0` (Cloud Messaging, Crashlytics, Analytics) |
+| Cloud Services | Firebase BOM `35.3.0` (Cloud Messaging, Analytics) |
 | Backend Relay | FastAPI `0.115.6`, Uvicorn `0.34.0`, SQLite, optional Firebase Admin SDK |
 | Build & CI | AGP `9.1.1`, KSP `2.3.14`, R8 minify & resource shrinking, GitHub Actions |
 

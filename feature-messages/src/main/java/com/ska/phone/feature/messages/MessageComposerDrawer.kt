@@ -137,7 +137,7 @@ internal fun GoogleStyleComposerBar(
     val showSend = draft.isNotBlank() || hasAttachment
     Row(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.Bottom,
+        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Surface(
@@ -255,7 +255,7 @@ internal fun GoogleStyleComposerBar(
             color = actionContainerColor,
             shape = CircleShape,
             modifier = Modifier
-                .size(50.dp)
+                .size(52.dp)
                 .testTag(if (showMic) "record_voice_button" else "send_message_button")
         ) {
             Box(contentAlignment = Alignment.Center) {

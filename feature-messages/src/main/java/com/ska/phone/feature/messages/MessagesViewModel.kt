@@ -511,6 +511,9 @@ class MessagesViewModel @Inject constructor(
     }
 
     fun refreshInbox() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { webRtcCoordinator.syncSpaces() }
+        }
         viewModelScope.launch {
             val hasRead = smsRepository.hasReadSms()
             val hasSend = smsRepository.hasSendSms()
