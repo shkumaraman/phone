@@ -202,8 +202,24 @@ fun ActiveCallOverlay(
     var enteredDtmf by remember(callState.remoteNumber, callState.startedAtMillis) { mutableStateOf("") }
     var showMoreMenu by remember(callState.phase) { mutableStateOf(false) }
     var showQuickReplySheet by remember(callState.phase) { mutableStateOf(false) }
-    var elapsedSeconds by remember(callState.startedAtMillis, callState.phase) { mutableLongStateOf(0L) }
-    var recordingElapsedSeconds by remember(callState.recordingStartedAtMillis, callState.isRecording) { mutableLongStateOf(0L) }
+    var elapsedSeconds by remember(callState.startedAtMillis) {
+        mutableLongStateOf(
+            if (callState.startedAtMillis > 0L) {
+                ((System.currentTimeMillis() - callState.startedAtMillis) / 1000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+        )
+    }
+    var recordingElapsedSeconds by remember(callState.recordingStartedAtMillis, callState.isRecording) {
+        mutableLongStateOf(
+            if (callState.isRecording && callState.recordingStartedAtMillis > 0L) {
+                ((System.currentTimeMillis() - callState.recordingStartedAtMillis) / 1000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+        )
+    }
     var remotePhotoBitmap by remember(callState.remotePhotoUri) {
         mutableStateOf(callState.remotePhotoUri?.let { ContactPhotoCache.getCached(it) })
     }
@@ -215,11 +231,16 @@ fun ActiveCallOverlay(
     }
 
     LaunchedEffect(callState.phase, callState.startedAtMillis) {
-        if (callState.phase == CallPhase.ACTIVE && callState.startedAtMillis > 0L) {
-            while (true) {
-                elapsedSeconds = ((System.currentTimeMillis() - callState.startedAtMillis) / 1000L).coerceAtLeast(0L)
-                delay(1000L)
+        if (callState.startedAtMillis > 0L && (callState.phase == CallPhase.ACTIVE || callState.phase == CallPhase.HOLD)) {
+            elapsedSeconds = ((System.currentTimeMillis() - callState.startedAtMillis) / 1000L).coerceAtLeast(0L)
+            if (callState.phase == CallPhase.ACTIVE) {
+                while (true) {
+                    delay(1000L)
+                    elapsedSeconds = ((System.currentTimeMillis() - callState.startedAtMillis) / 1000L).coerceAtLeast(0L)
+                }
             }
+        } else if (callState.startedAtMillis == 0L) {
+            elapsedSeconds = 0L
         }
     }
 

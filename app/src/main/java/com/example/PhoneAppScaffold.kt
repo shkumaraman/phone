@@ -124,8 +124,8 @@ private data class TopLevelDestination(
 )
 
 private val TopDestinations = listOf(
-    TopLevelDestination(RouteKeypad, RouteKeypad::class.qualifiedName.orEmpty(), "Keypad", Icons.Filled.Dialpad, Icons.Outlined.Dialpad, "nav_keypad"),
     TopLevelDestination(RouteRecents, RouteRecents::class.qualifiedName.orEmpty(), "Recents", Icons.Filled.History, Icons.Outlined.History, "nav_recents"),
+    TopLevelDestination(RouteKeypad, RouteKeypad::class.qualifiedName.orEmpty(), "Keypad", Icons.Filled.Dialpad, Icons.Outlined.Dialpad, "nav_keypad"),
     TopLevelDestination(RouteContacts, RouteContacts::class.qualifiedName.orEmpty(), "Contacts", Icons.Filled.People, Icons.Outlined.People, "nav_contacts"),
     TopLevelDestination(RouteMessages, RouteMessages::class.qualifiedName.orEmpty(), "Messages", Icons.AutoMirrored.Filled.Message, Icons.AutoMirrored.Outlined.Message, "nav_messages")
 )
@@ -323,7 +323,7 @@ fun PhoneAppScaffold(
                                 selected = selected,
                                 onClick = {
                                     navController.navigate(dest.route) {
-                                        popUpTo(RouteKeypad) { saveState = true }
+                                        popUpTo(RouteRecents) { saveState = true }
                                         launchSingleTop = true
                                         restoreState = true
                                     }
@@ -355,7 +355,7 @@ fun PhoneAppScaffold(
                                 selected = selected,
                                 onClick = {
                                     navController.navigate(dest.route) {
-                                        popUpTo(RouteKeypad) { saveState = true }
+                                        popUpTo(RouteRecents) { saveState = true }
                                         launchSingleTop = true
                                         restoreState = true
                                     }
@@ -379,7 +379,7 @@ fun PhoneAppScaffold(
                 ) {
                     NavHost(
                         navController = navController,
-                        startDestination = RouteKeypad
+                        startDestination = RouteRecents
                     ) {
                         composable<RouteKeypad> {
                             KeypadScreen(
@@ -427,7 +427,7 @@ fun PhoneAppScaffold(
                                 onEditNumberBeforeCall = { number ->
                                     dialerViewModel.setDialNumber(number)
                                     navController.navigate(RouteKeypad) {
-                                        popUpTo(RouteKeypad) { saveState = true }
+                                        popUpTo(RouteRecents) { saveState = true }
                                         launchSingleTop = true
                                     }
                                 },
