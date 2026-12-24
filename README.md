@@ -9,6 +9,7 @@
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI%20%2B%20WebSocket-009688?logo=fastapi&logoColor=white)](./server)
 [![Build](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](./.github/workflows/build.yml)
+[![License](https://img.shields.io/badge/License-Apache%202.0-D22128?logo=apache&logoColor=white)](./LICENSE)
 
 </div>
 
@@ -19,6 +20,12 @@
 **Phone** combines classic dual-SIM cellular calling and SMS/MMS with peer-to-peer **WebRTC VoIP voice/video calling** and **SMSIP** internet messaging using a local Indian virtual number (`+91 XXXXX XXXXX`) permanently bound to a Play-compliant **Device ID** (`DEV-...`).
 
 Everything is built around **Material 3 Expressive** UI patterns with adaptive layouts (`NavigationBar` on phones, `NavigationRail` on tablets/foldables) and zero broad storage permissions.
+
+## Preview
+
+<p align="center">
+  <img src="./screenshot.png" alt="Phone App Screenshot" width="320" />
+</p>
 
 ---
 
@@ -166,8 +173,8 @@ Place your audio files in [`server/assets/`](https://github.com/shkumaraman/phon
    - `PENDING_TTL_DAYS` (default `30`)
    - `CLEANUP_INTERVAL_SECONDS` (default `21600` — every 6 hours)
 4. In the Android app, open **Settings → Signaling server** and set:
-   - **REST URL:** `https://<your-service>.onrender.com/`
-   - **WebSocket URL:** `wss://<your-service>.onrender.com/ws/`
+   - **REST URL:** `https://<your-service>[.onrender.com/](https://.onrender.com/)`
+   - **WebSocket URL:** `wss://<your-service>[.onrender.com/ws/](https://.onrender.com/ws/)`
 
 See [`server/README.md`](./server/README.md) for full details.
 
@@ -201,6 +208,12 @@ Reference template: [`.env.example`](./.env.example).
 - Uses a hashed, app-scoped **`Device ID`** (`SHA-256(ANDROID_ID)`) instead of restricted hardware identifiers (no IMEI/SERIAL/MAC).
 - Runtime permissions (`CONTACTS`, `CALL_LOG`, `SMS`, `PHONE_STATE`, `RECORD_AUDIO`, `CAMERA`, `POST_NOTIFICATIONS`) are requested gracefully when needed.
 - Release builds enforce HTTPS/WSS (`cleartextTrafficPermitted="false"`) via `network_security_config.xml`.
+
+---
+
+## License
+
+This project is licensed under the **Apache License 2.0**. See the [LICENSE](./LICENSE) file for details.
 
 ---
 
