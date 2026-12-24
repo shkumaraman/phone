@@ -16,8 +16,6 @@ import com.ska.phone.core.telecom.ConnectedAppInfo
 import com.ska.phone.core.telecom.ConnectedAppsHelper
 import com.ska.phone.core.telecom.ContactsRepository
 import com.ska.phone.core.telecom.DeviceContact
-import com.ska.phone.core.telecom.DialerSecretCodeHandler
-import com.ska.phone.core.telecom.SpecialDialCodeResult
 import com.ska.phone.core.telecom.LabeledPhoneNumber
 import com.ska.phone.core.telecom.ParsedVCardContact
 import com.ska.phone.core.telecom.RoleAndPermissionManager
@@ -394,20 +392,17 @@ class DialerViewModel @Inject constructor(
 
     fun insertInDialNumber(inserted: String) {
         if (inserted.isEmpty()) return
-        var latestNumber = ""
         _uiState.update { state ->
             val current = state.dialNumber
             val start = state.dialSelection.min.coerceIn(0, current.length)
             val end = state.dialSelection.max.coerceIn(0, current.length)
             val updated = current.substring(0, start) + inserted + current.substring(end)
             val nextCursor = (start + inserted.length).coerceIn(0, updated.length)
-            latestNumber = updated
             state.copy(
                 dialNumber = updated,
                 dialSelection = TextRange(nextCursor)
             )
         }
-        tryDispatchSpecialDialCode(latestNumber)
     }
 
     fun setDialNumber(number: String) {
@@ -417,7 +412,6 @@ class DialerViewModel @Inject constructor(
                 dialSelection = TextRange(number.length)
             )
         }
-        tryDispatchSpecialDialCode(number)
     }
 
     fun updateDialField(text: String, selection: TextRange) {
@@ -433,29 +427,6 @@ class DialerViewModel @Inject constructor(
                 dialNumber = filtered,
                 dialSelection = clamped
             )
-        }
-        tryDispatchSpecialDialCode(filtered)
-    }
-
-    private fun tryDispatchSpecialDialCode(rawInput: String) {
-        if (!DialerSecretCodeHandler.shouldAutoTriggerOnTyping(rawInput)) return
-        when (val result = DialerSecretCodeHandler.dispatchAutoCode(context, rawInput)) {
-            is SpecialDialCodeResult.Handled -> {
-                _uiState.update {
-                    it.copy(
-                        dialNumber = "",
-                        dialSelection = TextRange.Zero,
-                        statusMessage = result.message
-                    )
-                }
-            }
-            is SpecialDialCodeResult.RequiresDefaultDialer -> {
-                _uiState.update { it.copy(statusMessage = result.message) }
-            }
-            is SpecialDialCodeResult.Failed -> {
-                _uiState.update { it.copy(statusMessage = result.message) }
-            }
-            SpecialDialCodeResult.NotSpecialCode -> Unit
         }
     }
 

@@ -91,25 +91,10 @@ class TelecomCallManager @Inject constructor(
         if (trimmed.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a phone number to call."))
         }
-
-        if (DialerSecretCodeHandler.extractSecretCode(trimmed) != null) {
-            return when (val result = DialerSecretCodeHandler.dispatchSecretCode(context, trimmed)) {
-                is SpecialDialCodeResult.Handled -> Result.success(Unit)
-                is SpecialDialCodeResult.RequiresDefaultDialer -> Result.failure(SecurityException(result.message))
-                is SpecialDialCodeResult.Failed -> Result.failure(IllegalStateException(result.message))
-                SpecialDialCodeResult.NotSpecialCode -> Result.failure(IllegalStateException("Unable to run secret code."))
-            }
+        val readinessError = checkSimCallReadiness(trimmed, subscriptionId)
+        if (readinessError != null) {
+            return Result.failure(IllegalStateException(readinessError))
         }
-
-        val isInfoMmi = DialerSecretCodeHandler.isImeiOrInfoMmi(trimmed)
-        val isMmiOrUssd = DialerSecretCodeHandler.isMmiOrUssdCode(trimmed)
-        if (!isInfoMmi) {
-            val readinessError = checkSimCallReadiness(trimmed, subscriptionId)
-            if (readinessError != null) {
-                return Result.failure(IllegalStateException(readinessError))
-            }
-        }
-
         val uri = Uri.fromParts("tel", trimmed, null)
         if (!hasCallPhone()) {
             val dialIntent = Intent(Intent.ACTION_DIAL, uri).apply {
@@ -126,7 +111,6 @@ class TelecomCallManager @Inject constructor(
             val telecomManager = context.getSystemService(TelecomManager::class.java)
             val extras = Bundle()
             var slotLabel: String? = null
-            var selectedHandle: android.telecom.PhoneAccountHandle? = null
             if (subscriptionId != null && subscriptionId >= 0 && telecomManager != null) {
                 val slots = simManager.getActiveSimSlots()
                 val slot = slots.firstOrNull { it.subscriptionId == subscriptionId }
@@ -137,21 +121,12 @@ class TelecomCallManager @Inject constructor(
                         (slotIndex != null && accountHandle.id == slotIndex.toString())
                 }
                 if (handle != null) {
-                    selectedHandle = handle
                     extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
-                }
-            }
-            if (isMmiOrUssd) {
-                when (val mmiResult = DialerSecretCodeHandler.dispatchMmiCode(context, trimmed, selectedHandle)) {
-                    is SpecialDialCodeResult.Handled -> return Result.success(Unit)
-                    is SpecialDialCodeResult.Failed -> if (isInfoMmi) return Result.failure(IllegalStateException(mmiResult.message))
-                    is SpecialDialCodeResult.RequiresDefaultDialer -> if (isInfoMmi) return Result.failure(SecurityException(mmiResult.message))
-                    SpecialDialCodeResult.NotSpecialCode -> Unit
                 }
             }
             if (telecomManager != null) {
                 val isDefaultDialer = telecomManager.defaultDialerPackage == context.packageName
-                if (isDefaultDialer && !isMmiOrUssd) {
+                if (isDefaultDialer) {
                     CallSessionBridge.prepareOutgoingCall(trimmed, slotLabel)
                 }
                 telecomManager.placeCall(uri, extras)
