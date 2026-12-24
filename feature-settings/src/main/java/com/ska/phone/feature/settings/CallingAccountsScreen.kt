@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 import com.ska.phone.core.webrtc.PreferredCallMode
 
 @Composable
@@ -145,6 +146,64 @@ fun CallingAccountsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+            }
+
+            if (state.simSlots.isNotEmpty()) {
+                item {
+                    SettingsSectionCard(title = "VoIP SIM auto-registration") {
+                        Text(
+                            text = "Detected SIM numbers are automatically registered alongside your Virtual number for online VoIP, Video calls, and SMSIP.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        state.simSlots.forEachIndexed { index, slot ->
+                            if (index > 0) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                                )
+                            }
+                            val normSim = IndianVirtualNumberGenerator.normalizeToE164(slot.number)
+                            val hasNumber = normSim.count { it.isDigit() } >= 7
+                            val isRegistered = hasNumber && normSim in state.preferences.registeredSimNumbers
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${slot.shortLabel} · ${slot.carrierName}",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = if (hasNumber) {
+                                            IndianVirtualNumberGenerator.formatDisplay(normSim)
+                                        } else {
+                                            "SIM number unavailable from carrier"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = when {
+                                        isRegistered -> "Registered"
+                                        hasNumber -> "Syncing"
+                                        else -> "Cellular only"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (isRegistered) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }

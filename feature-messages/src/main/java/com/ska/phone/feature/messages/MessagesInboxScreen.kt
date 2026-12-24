@@ -279,7 +279,7 @@ fun MessagesInboxScreen(
                     contentPadding = PaddingValues(top = 4.dp, bottom = 92.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(filtered, key = { "${it.channel.name}_${it.peerAddress}" }) { thread ->
+                    items(filtered, key = { "${it.channel.name}_${it.peerAddress}" }, contentType = { "thread" }) { thread ->
                         val dismissState = rememberSwipeToDismissBoxState()
                         LaunchedEffect(dismissState.currentValue) {
                             if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart) {

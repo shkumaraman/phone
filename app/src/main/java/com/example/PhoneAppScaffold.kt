@@ -193,6 +193,7 @@ fun PhoneAppScaffold(
         dialerViewModel.refreshAll()
         messagesViewModel.refreshInbox()
         settingsViewModel.refreshSystemState()
+        callViewModel.syncSimIdentities()
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -387,6 +388,10 @@ fun PhoneAppScaffold(
                                 onSearchChange = dialerViewModel::updateContactSearch,
                                 onDigit = dialerViewModel::appendDigit,
                                 onSetDialNumber = dialerViewModel::setDialNumber,
+                                onInsertDialText = dialerViewModel::insertInDialNumber,
+                                onDeleteAtCursor = dialerViewModel::deleteAtDialCursor,
+                                onUpdateDialField = dialerViewModel::updateDialField,
+                                onUpdateDialSelection = dialerViewModel::updateDialSelection,
                                 onBackspace = dialerViewModel::backspace,
                                 onClear = dialerViewModel::clearDialNumber,
                                 onSelectSim = dialerViewModel::selectSim,
@@ -596,6 +601,11 @@ fun PhoneAppScaffold(
                                     onSeekRecording = dialerViewModel::seekRecording,
                                     onDeleteRecording = dialerViewModel::deleteRecording,
                                     createRecordingShareIntent = dialerViewModel::createRecordingShareIntent,
+                                    onSetDisappearingDuration = { duration ->
+                                        if (primaryNum.isNotBlank()) {
+                                            dialerViewModel.setContactDisappearingDuration(primaryNum, duration)
+                                        }
+                                    },
                                     onMessageToast = toastMessage
                                 )
                             } else {
@@ -676,6 +686,11 @@ fun PhoneAppScaffold(
                                 onRemoveAttachment = messagesViewModel::clearAttachment,
                                 onSend = messagesViewModel::sendMessage,
                                 onDeleteMessage = messagesViewModel::deleteMessage,
+                                onCyclePhotoTimerMode = messagesViewModel::cyclePhotoTimerMode,
+                                onSelectPhotoTimerMode = messagesViewModel::setPhotoTimerMode,
+                                onConsumeTimedPhoto = messagesViewModel::consumeTimedPhoto,
+                                onTextZoomScaleChanged = messagesViewModel::updateTextZoomScale,
+                                onTextZoomScaleCommit = messagesViewModel::commitTextZoomScale,
                                 onSimCall = { number, simId -> callViewModel.placeSimCall(number, simId) },
                                 onVoipCall = { number -> callViewModel.placeVoipCall(number, messagesState.selectedSimId) },
                                 onVideoCall = startVideoCall,
@@ -726,6 +741,7 @@ fun PhoneAppScaffold(
                                 onRegenerateVirtualNumber = settingsViewModel::regenerateVirtualNumber,
                                 onSetDynamicColor = settingsViewModel::setDynamicColor,
                                 onSetThemeMode = settingsViewModel::setThemeMode,
+                                onSetDefaultDisappearingSeconds = settingsViewModel::setDefaultDisappearingSeconds,
                                 onOpenCallingAccounts = {
                                     settingsViewModel.refreshSystemState()
                                     navController.navigate(RouteCallingAccounts)

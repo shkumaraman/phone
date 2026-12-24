@@ -3,6 +3,7 @@ package com.ska.phone.core.webrtc
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
+import com.ska.phone.core.webrtc.network.DeleteMessageRequest
 import com.ska.phone.core.webrtc.network.LeaveVoicemailRequest
 import com.ska.phone.core.webrtc.network.PeerAvailability
 import com.ska.phone.core.webrtc.network.ReceiptAckRequest
@@ -60,7 +61,8 @@ data class VoipCallState(
     val isFrontCamera: Boolean = true,
     val isOutgoing: Boolean = false,
     val startedAtMillis: Long = 0L,
-    val statusNote: String? = null
+    val statusNote: String? = null,
+    val receivedViaLine: String? = null
 )
 
 data class VoipSendResult(
@@ -90,7 +92,9 @@ class WebRtcCoordinator @Inject constructor(
     private val webRtcEngine: WebRtcCallEngine,
     private val networkMonitor: NetworkMonitor,
     private val callAudioCuePlayer: CallAudioCuePlayer,
-    private val voicemailAudioManager: VoicemailAudioManager
+    private val voicemailAudioManager: VoicemailAudioManager,
+    private val simIdentityProvider: SimIdentityProvider,
+    private val database: PhoneDatabase
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -108,6 +112,7 @@ class WebRtcCoordinator @Inject constructor(
 
     val localVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.localVideoTrack
     val remoteVideoTrack: StateFlow<VideoTrack?> = webRtcEngine.remoteVideoTrack
+    val isP2pDataChannelOpen: StateFlow<Boolean> = webRtcEngine.isDataChannelOpen
     val connectionStatus: StateFlow<SignalingConnectionStatus> = signalingRepository.connectionStatus
     val lastError: StateFlow<String?> = signalingRepository.lastError
     val isInternetOnline: StateFlow<Boolean> = networkMonitor.isOnline
@@ -116,9 +121,15 @@ class WebRtcCoordinator @Inject constructor(
     private var pendingRemoteOfferVideo: Boolean = false
     private var initialized = false
     @Volatile
-    private var cachedOwnNumber: String = ""
+    private var cachedOwnNumbers: Set<String> = emptySet()
+    @Volatile
+    private var cachedDetectedSimLines: List<DetectedSimLine> = emptyList()
+    @Volatile
+    private var activeCallOwnNumber: String = ""
     @Volatile
     private var activeOpenChatPeer: String = ""
+    private var lastSyncedSimNumbers: Set<String> = emptySet()
+    private var simSyncJob: Job? = null
     private var ringTimeoutJob: Job? = null
     private val endingInFlight = AtomicBoolean(false)
 
@@ -129,12 +140,26 @@ class WebRtcCoordinator @Inject constructor(
         initialized = true
         networkMonitor.startMonitoring()
         scope.launch {
+            PhoneStorageHelper.initializeHierarchy(context)
+            runCatching { localDataRepository.purgeExpiredDisappearingMessages() }
             val prefs = preferencesDataStore.ensureProvisioned()
-            cachedOwnNumber = IndianVirtualNumberGenerator.normalizeToE164(prefs.virtualNumber)
+            cachedOwnNumbers = prefs.ownVoipIdentities()
             observeSignalingEvents()
             observeWebRtcEngineEvents()
             observeNetworkChanges()
+            observeSimSubscriptionChanges()
+            startDisappearingCleanupLoop()
             connectAndSync(prefs)
+            PhoneStorageHelper.syncDatabaseSnapshot(context, database)
+        }
+    }
+
+    private fun startDisappearingCleanupLoop() {
+        scope.launch {
+            while (true) {
+                delay(DISAPPEARING_SWEEP_INTERVAL_MS)
+                runCatching { localDataRepository.purgeExpiredDisappearingMessages() }
+            }
         }
     }
 
@@ -145,12 +170,29 @@ class WebRtcCoordinator @Inject constructor(
         }
     }
 
+    fun syncSimIdentities(forceReconnect: Boolean = false) {
+        simSyncJob?.cancel()
+        simSyncJob = scope.launch {
+            delay(450L)
+            val prefs = preferencesDataStore.ensureProvisioned()
+            val detectedLines = runCatching { simIdentityProvider.getDetectedSimLines() }.getOrDefault(emptyList())
+            cachedDetectedSimLines = detectedLines
+            val detectedNumbers = extractDetectedSimNumbers(detectedLines, prefs.virtualNumber)
+            cachedOwnNumbers = prefs.ownVoipIdentities() + detectedNumbers
+
+            if (!networkMonitor.checkCurrentlyOnline()) return@launch
+            if (forceReconnect || !isSignalingOnline() || detectedNumbers != lastSyncedSimNumbers) {
+                connectAndSync(prefs, replaceExisting = false)
+            }
+        }
+    }
+
     fun regenerateAndRegister() {
         scope.launch {
             signalingRepository.disconnectSocket()
             preferencesDataStore.regenerateVirtualNumber()
             val updatedPrefs = preferencesDataStore.ensureProvisioned()
-            cachedOwnNumber = IndianVirtualNumberGenerator.normalizeToE164(updatedPrefs.virtualNumber)
+            cachedOwnNumbers = updatedPrefs.ownVoipIdentities()
             connectAndSync(updatedPrefs, replaceExisting = true)
         }
     }
@@ -174,13 +216,20 @@ class WebRtcCoordinator @Inject constructor(
             preferencesDataStore.setFcmToken(cleaned)
             val prefs = preferencesDataStore.ensureProvisioned()
             if (networkMonitor.checkCurrentlyOnline()) {
-                signalingRepository.registerNumber(
+                val detectedLines = runCatching { simIdentityProvider.getDetectedSimLines() }.getOrDefault(emptyList())
+                cachedDetectedSimLines = detectedLines
+                val simNumbers = extractDetectedSimNumbers(detectedLines, prefs.virtualNumber).toList()
+                signalingRepository.registerNumberAndAliases(
                     restBaseUrl = prefs.signalingRestUrl,
                     virtualNumber = prefs.virtualNumber,
                     deviceId = prefs.deviceId,
+                    simNumbers = simNumbers,
                     fcmToken = cleaned,
                     replaceExisting = false
-                )
+                ).onSuccess { response ->
+                    lastSyncedSimNumbers = response.registeredSimNumbers.toSet()
+                    preferencesDataStore.setRegisteredSimNumbers(response.registeredSimNumbers)
+                }
             }
         }
     }
@@ -188,16 +237,24 @@ class WebRtcCoordinator @Inject constructor(
     suspend fun handleFcmChatMessage(
         id: String,
         fromNumber: String,
+        toNumber: String = "",
         body: String,
         timestampMillis: Long,
         mediaBase64: String? = null,
-        mediaMimeType: String? = null
+        mediaMimeType: String? = null,
+        photoTimerModeRaw: String? = null,
+        disappearingTtlSeconds: Long = 0L
     ) {
         if (body.isBlank() && mediaBase64.isNullOrBlank()) return
         val normalizedFrom = IndianVirtualNumberGenerator.normalizeToE164(fromNumber)
+        val prefs = preferencesDataStore.ensureProvisioned()
+        rememberIncomingReplyIdentityIfOwn(normalizedFrom, toNumber, prefs)
+        val photoMode = PhotoTimerMode.fromRaw(photoTimerModeRaw)
         val savedMediaUri = mediaBase64?.takeIf { it.isNotBlank() }?.let {
-            saveIncomingMedia(it, mediaMimeType)
+            saveIncomingMedia(it, mediaMimeType, photoMode)
         }
+        val ts = if (timestampMillis > 0L) timestampMillis else System.currentTimeMillis()
+        val effectiveTtl = resolveIncomingDisappearingTtl(normalizedFrom, disappearingTtlSeconds, prefs)
         localDataRepository.saveWebRtcMessage(
             WebRtcMessageEntity(
                 id = id.ifBlank { UUID.randomUUID().toString() },
@@ -206,11 +263,21 @@ class WebRtcCoordinator @Inject constructor(
                 isOutgoing = false,
                 status = WebRtcMessageStatus.DELIVERED.name,
                 isRead = false,
-                timestampMillis = if (timestampMillis > 0L) timestampMillis else System.currentTimeMillis(),
+                timestampMillis = ts,
                 mediaUri = savedMediaUri,
-                mediaMimeType = if (savedMediaUri != null) mediaMimeType ?: "image/jpeg" else null
+                mediaMimeType = if (savedMediaUri != null) mediaMimeType ?: "image/jpeg" else null,
+                photoTimerMode = PhotoTimerMode.fromRaw(photoTimerModeRaw).name,
+                disappearingTtlSeconds = effectiveTtl,
+                expiresAtMillis = computeExpiresAtMillis(ts, effectiveTtl)
             )
         )
+    }
+
+    suspend fun handleFcmDeleteMessage(messageId: String) {
+        val cleanId = messageId.trim()
+        if (cleanId.isNotBlank()) {
+            localDataRepository.markWebRtcMessageDeletedForEveryone(cleanId)
+        }
     }
 
     fun isInternetAvailable(): Boolean = networkMonitor.checkCurrentlyOnline()
@@ -230,13 +297,38 @@ class WebRtcCoordinator @Inject constructor(
         }
     }
 
+    private fun observeSimSubscriptionChanges() {
+        scope.launch {
+            simIdentityProvider.observeSimChanges().collect {
+                syncSimIdentities()
+            }
+        }
+    }
+
+    private fun extractDetectedSimNumbers(
+        lines: List<DetectedSimLine>,
+        virtualNumber: String
+    ): Set<String> {
+        val normVirtual = IndianVirtualNumberGenerator.normalizeToE164(virtualNumber)
+        return lines.mapNotNull { slot ->
+            val norm = IndianVirtualNumberGenerator.normalizeToE164(slot.number)
+            val digitCount = norm.count { it.isDigit() }
+            if (digitCount >= 7 && norm != normVirtual) norm else null
+        }.toSet()
+    }
+
     private suspend fun connectAndSync(prefs: AppPreferencesState, replaceExisting: Boolean = false) {
         if (!networkMonitor.checkCurrentlyOnline()) return
         var activeNumber = prefs.virtualNumber
-        signalingRepository.registerNumber(
+        val detectedLines = runCatching { simIdentityProvider.getDetectedSimLines() }.getOrDefault(emptyList())
+        cachedDetectedSimLines = detectedLines
+        val simNumbers = extractDetectedSimNumbers(detectedLines, activeNumber).toList()
+
+        signalingRepository.registerNumberAndAliases(
             restBaseUrl = prefs.signalingRestUrl,
             virtualNumber = activeNumber,
             deviceId = prefs.deviceId,
+            simNumbers = simNumbers,
             fcmToken = prefs.fcmToken.ifBlank { null },
             replaceExisting = replaceExisting
         ).onSuccess { response ->
@@ -245,16 +337,25 @@ class WebRtcCoordinator @Inject constructor(
                 preferencesDataStore.setVirtualNumber(serverNumber)
                 activeNumber = IndianVirtualNumberGenerator.normalizeToE164(serverNumber)
             }
+            val registeredSims = response.registeredSimNumbers
+                .map { IndianVirtualNumberGenerator.normalizeToE164(it) }
+                .filter { it.isNotBlank() }
+                .toSet()
+            lastSyncedSimNumbers = registeredSims
+            preferencesDataStore.setRegisteredSimNumbers(registeredSims)
         }
         val serverNumber = activeNumber
-        cachedOwnNumber = IndianVirtualNumberGenerator.normalizeToE164(serverNumber)
-        signalingRepository.connectSocket(prefs.signalingWsUrl, serverNumber)
-        refreshIceServers(prefs.signalingRestUrl)
-        val syncedPrefs = prefs.copy(virtualNumber = serverNumber)
+        val latestPrefs = preferencesDataStore.ensureProvisioned()
+        cachedOwnNumbers = latestPrefs.ownVoipIdentities() + simNumbers
+        signalingRepository.connectSocket(latestPrefs.signalingWsUrl, serverNumber)
+        refreshIceServers(latestPrefs.signalingRestUrl)
+        val syncedPrefs = latestPrefs.copy(virtualNumber = serverNumber)
         syncPendingMessages(syncedPrefs)
+        syncPendingDeletes(syncedPrefs)
         syncPendingReceipts(syncedPrefs)
         flushQueuedMessages(syncedPrefs)
         syncVoicemailInbox(syncedPrefs)
+        runCatching { localDataRepository.purgeExpiredDisappearingMessages() }
     }
 
     fun setActiveOpenChatPeer(peerNumber: String) {
@@ -290,13 +391,25 @@ class WebRtcCoordinator @Inject constructor(
         val normPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
         if (cleanId.isBlank() || normPeer.isBlank()) return
         val prefs = preferencesDataStore.ensureProvisioned()
+        val fromIdentity = prefs.resolveOutgoingIdentity(normPeer)
         val now = System.currentTimeMillis()
+        if (_callState.value.peerNumber == normPeer && isP2pDataChannelOpen.value) {
+            val dcPayload = JSONObject()
+                .put("type", receiptType)
+                .put("id", cleanId)
+                .put("status", status.name)
+                .put("timestamp", now)
+                .toString()
+            if (webRtcEngine.sendDataChannelMessage(dcPayload)) {
+                return
+            }
+        }
         val sentWs = if (isSignalingOnline()) {
             signalingRepository.sendSignal(
                 SignalingEnvelope(
                     type = receiptType,
                     id = cleanId,
-                    from = prefs.virtualNumber,
+                    from = fromIdentity,
                     to = normPeer,
                     status = status.name,
                     timestamp = now
@@ -311,7 +424,7 @@ class WebRtcCoordinator @Inject constructor(
                 request = ReceiptAckRequest(
                     receiptType = receiptType,
                     messageId = cleanId,
-                    fromNumber = prefs.virtualNumber,
+                    fromNumber = fromIdentity,
                     toNumber = normPeer,
                     status = status.name,
                     timestamp = now
@@ -322,7 +435,7 @@ class WebRtcCoordinator @Inject constructor(
 
     private suspend fun syncPendingReceipts(prefs: AppPreferencesState) {
         if (!networkMonitor.checkCurrentlyOnline() || prefs.virtualNumber.isBlank()) return
-        signalingRepository.fetchPendingReceipts(prefs.signalingRestUrl, prefs.virtualNumber)
+        signalingRepository.fetchPendingReceipts(prefs.signalingRestUrl, prefs.virtualNumber, prefs.deviceId)
             .onSuccess { list ->
                 list.forEach { dto ->
                     val nextStatus = if (dto.type == "read_receipt" || dto.status.equals("READ", ignoreCase = true)) {
@@ -353,16 +466,20 @@ class WebRtcCoordinator @Inject constructor(
                 }.getOrNull()
             }
             val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(entity.peerNumber)
+            val fromIdentity = prefs.resolveOutgoingIdentity(normalizedPeer)
+            val photoMode = PhotoTimerMode.fromRaw(entity.photoTimerMode).name
             val sentWs = if (isSignalingOnline()) {
                 signalingRepository.sendSignal(
                     SignalingEnvelope(
                         type = "chat_message",
                         id = entity.id,
-                        from = prefs.virtualNumber,
+                        from = fromIdentity,
                         to = normalizedPeer,
                         body = entity.body,
                         mediaBase64 = encodedMedia,
                         mediaMimeType = if (hasMedia && encodedMedia != null) entity.mediaMimeType ?: "image/jpeg" else null,
+                        photoTimerMode = photoMode,
+                        disappearingTtlSeconds = entity.disappearingTtlSeconds,
                         timestamp = entity.timestampMillis
                     )
                 )
@@ -377,12 +494,14 @@ class WebRtcCoordinator @Inject constructor(
                 prefs.signalingRestUrl,
                 SendMessageRestRequest(
                     id = entity.id,
-                    fromNumber = prefs.virtualNumber,
+                    fromNumber = fromIdentity,
                     toNumber = normalizedPeer,
                     body = entity.body,
                     timestamp = entity.timestampMillis,
                     mediaBase64 = encodedMedia,
-                    mediaMimeType = if (hasMedia && encodedMedia != null) entity.mediaMimeType ?: "image/jpeg" else null
+                    mediaMimeType = if (hasMedia && encodedMedia != null) entity.mediaMimeType ?: "image/jpeg" else null,
+                    photoTimerMode = photoMode,
+                    disappearingTtlSeconds = entity.disappearingTtlSeconds
                 )
             )
             when (restOutcome) {
@@ -404,7 +523,7 @@ class WebRtcCoordinator @Inject constructor(
     suspend fun syncVoicemailInbox(prefsOverride: AppPreferencesState? = null) {
         val prefs = prefsOverride ?: preferencesDataStore.ensureProvisioned()
         if (!networkMonitor.checkCurrentlyOnline() || prefs.virtualNumber.isBlank()) return
-        signalingRepository.fetchVoicemailInbox(prefs.signalingRestUrl, prefs.virtualNumber)
+        signalingRepository.fetchVoicemailInbox(prefs.signalingRestUrl, prefs.virtualNumber, prefs.deviceId)
             .onSuccess { list ->
                 list.forEach { dto ->
                     val savedFile = voicemailAudioManager.saveBase64Audio(
@@ -413,6 +532,7 @@ class WebRtcCoordinator @Inject constructor(
                     )
                     if (savedFile != null) {
                         val normFrom = IndianVirtualNumberGenerator.normalizeToE164(dto.fromNumber)
+                        rememberIncomingReplyIdentityIfOwn(normFrom, dto.toNumber, prefs)
                         localDataRepository.saveVoicemail(
                             VoicemailEntity(
                                 id = dto.id,
@@ -494,11 +614,12 @@ class WebRtcCoordinator @Inject constructor(
             ?: return Result.failure(IllegalStateException("Unable to read voice note"))
         val vmId = "vm_${UUID.randomUUID()}"
         val now = System.currentTimeMillis()
+        val fromIdentity = prefs.resolveOutgoingIdentity(normalizedTo)
         return signalingRepository.leaveVoicemail(
             restBaseUrl = prefs.signalingRestUrl,
             request = LeaveVoicemailRequest(
                 id = vmId,
-                fromNumber = prefs.virtualNumber,
+                fromNumber = fromIdentity,
                 toNumber = normalizedTo,
                 audioBase64 = encoded,
                 mimeType = "audio/mp4",
@@ -545,14 +666,17 @@ class WebRtcCoordinator @Inject constructor(
     }
 
     private suspend fun syncPendingMessages(prefs: AppPreferencesState) {
-        signalingRepository.fetchPendingMessages(prefs.signalingRestUrl, prefs.virtualNumber)
+        signalingRepository.fetchPendingMessages(prefs.signalingRestUrl, prefs.virtualNumber, prefs.deviceId)
             .onSuccess { list ->
                 list.forEach { dto ->
+                    val photoMode = PhotoTimerMode.fromRaw(dto.photoTimerMode)
                     val savedMediaUri = dto.mediaBase64?.takeIf { it.isNotBlank() }?.let {
-                        saveIncomingMedia(it, dto.mediaMimeType)
+                        saveIncomingMedia(it, dto.mediaMimeType, photoMode)
                     }
                     val normalizedFrom = IndianVirtualNumberGenerator.normalizeToE164(dto.fromNumber)
+                    rememberIncomingReplyIdentityIfOwn(normalizedFrom, dto.toNumber, prefs)
                     val isCurrentlyOpen = activeOpenChatPeer.isNotBlank() && activeOpenChatPeer == normalizedFrom
+                    val effectiveTtl = resolveIncomingDisappearingTtl(normalizedFrom, dto.disappearingTtlSeconds, prefs)
                     localDataRepository.saveWebRtcMessage(
                         WebRtcMessageEntity(
                             id = dto.id,
@@ -563,7 +687,10 @@ class WebRtcCoordinator @Inject constructor(
                             isRead = isCurrentlyOpen,
                             timestampMillis = dto.timestamp,
                             mediaUri = savedMediaUri,
-                            mediaMimeType = if (savedMediaUri != null) dto.mediaMimeType ?: "image/jpeg" else null
+                            mediaMimeType = if (savedMediaUri != null) dto.mediaMimeType ?: "image/jpeg" else null,
+                            photoTimerMode = PhotoTimerMode.fromRaw(dto.photoTimerMode).name,
+                            disappearingTtlSeconds = effectiveTtl,
+                            expiresAtMillis = computeExpiresAtMillis(dto.timestamp, effectiveTtl)
                         )
                     )
                     sendReceipt(
@@ -579,6 +706,18 @@ class WebRtcCoordinator @Inject constructor(
                             peerNumber = normalizedFrom,
                             status = WebRtcMessageStatus.READ
                         )
+                    }
+                }
+            }
+    }
+
+    private suspend fun syncPendingDeletes(prefs: AppPreferencesState) {
+        if (!networkMonitor.checkCurrentlyOnline() || prefs.virtualNumber.isBlank()) return
+        signalingRepository.fetchPendingDeletes(prefs.signalingRestUrl, prefs.virtualNumber, prefs.deviceId)
+            .onSuccess { list ->
+                list.forEach { dto ->
+                    if (dto.id.isNotBlank()) {
+                        localDataRepository.markWebRtcMessageDeletedForEveryone(dto.id)
                     }
                 }
             }
@@ -629,7 +768,7 @@ class WebRtcCoordinator @Inject constructor(
                 signalingRepository.sendSignal(
                     SignalingEnvelope(
                         type = "hangup",
-                        from = prefs.virtualNumber,
+                        from = activeCallOwnNumber.ifBlank { prefs.resolveOutgoingIdentity(current.peerNumber) },
                         to = current.peerNumber
                     )
                 )
@@ -644,6 +783,7 @@ class WebRtcCoordinator @Inject constructor(
             }
             pendingRemoteOfferSdp = null
             pendingRemoteOfferVideo = false
+            activeCallOwnNumber = ""
             webRtcEngine.closeSession()
             _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
             if (isOutgoing) {
@@ -686,16 +826,55 @@ class WebRtcCoordinator @Inject constructor(
             }
             pendingRemoteOfferSdp = null
             pendingRemoteOfferVideo = false
+            activeCallOwnNumber = ""
             webRtcEngine.closeSession()
             _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
             _errorEvents.tryEmit(userMessage)
         }
     }
 
-    private fun isOwnVirtualNumber(candidateRaw: String, ownRaw: String): Boolean {
+    private fun isOwnVoipIdentity(candidateRaw: String, prefs: AppPreferencesState? = null): Boolean {
         val candidateNorm = IndianVirtualNumberGenerator.normalizeToE164(candidateRaw)
-        val ownNorm = IndianVirtualNumberGenerator.normalizeToE164(ownRaw)
-        return candidateNorm.isNotBlank() && ownNorm.isNotBlank() && candidateNorm == ownNorm
+        if (candidateNorm.isBlank()) return false
+        if (candidateNorm in cachedOwnNumbers) return true
+        return prefs != null && candidateNorm in prefs.ownVoipIdentities()
+    }
+
+    private suspend fun rememberIncomingReplyIdentityIfOwn(
+        normalizedPeer: String,
+        rawToNumber: String?,
+        prefs: AppPreferencesState
+    ): String? {
+        val normTo = IndianVirtualNumberGenerator.normalizeToE164(rawToNumber.orEmpty())
+        if (normalizedPeer.isBlank() || normTo.isBlank()) return null
+        val ownSet = cachedOwnNumbers + prefs.ownVoipIdentities()
+        if (normTo in ownSet) {
+            preferencesDataStore.rememberReplyIdentity(normalizedPeer, normTo)
+            return normTo
+        }
+        return null
+    }
+
+    private fun resolveReceivedViaLine(
+        rawToNumber: String?,
+        prefs: AppPreferencesState
+    ): String? {
+        val normTo = IndianVirtualNumberGenerator.normalizeToE164(rawToNumber.orEmpty())
+        if (normTo.isBlank()) return null
+        val simSlot = cachedDetectedSimLines.firstOrNull {
+            IndianVirtualNumberGenerator.normalizeToE164(it.number) == normTo
+        }
+        if (simSlot != null) {
+            return simSlot.shortLabel
+        }
+        val normVirtual = IndianVirtualNumberGenerator.normalizeToE164(prefs.virtualNumber)
+        if (normTo == normVirtual) {
+            return "Virtual"
+        }
+        if (normTo in prefs.registeredSimNumbers) {
+            return IndianVirtualNumberGenerator.formatDisplay(normTo)
+        }
+        return null
     }
 
     fun startOutgoingCall(
@@ -708,7 +887,7 @@ class WebRtcCoordinator @Inject constructor(
             _errorEvents.tryEmit("Enter a valid phone number")
             return VoipCallStartResult.INVALID_NUMBER
         }
-        if (isOwnVirtualNumber(normalizedPeer, cachedOwnNumber)) {
+        if (isOwnVoipIdentity(normalizedPeer)) {
             _errorEvents.tryEmit("You can't call your own number")
             return VoipCallStartResult.SELF_CALL_BLOCKED
         }
@@ -735,15 +914,17 @@ class WebRtcCoordinator @Inject constructor(
 
         scope.launch {
             val prefs = preferencesDataStore.ensureProvisioned()
-            cachedOwnNumber = IndianVirtualNumberGenerator.normalizeToE164(prefs.virtualNumber)
-            if (isOwnVirtualNumber(normalizedPeer, prefs.virtualNumber)) {
+            cachedOwnNumbers = cachedOwnNumbers + prefs.ownVoipIdentities()
+            if (isOwnVoipIdentity(normalizedPeer, prefs)) {
                 cancelRingTimeout()
                 callAudioCuePlayer.stop()
                 webRtcEngine.closeSession()
+                activeCallOwnNumber = ""
                 _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
                 _errorEvents.tryEmit("You can't call your own number")
                 return@launch
             }
+            activeCallOwnNumber = prefs.resolveOutgoingIdentity(normalizedPeer)
             val availability = checkPeerAvailability(normalizedPeer)
             if (_callState.value.phase != VoipCallPhase.DIALING || _callState.value.peerNumber != normalizedPeer) {
                 return@launch
@@ -883,6 +1064,8 @@ class WebRtcCoordinator @Inject constructor(
             }
             pendingRemoteOfferSdp = null
             pendingRemoteOfferVideo = false
+            val callFromNumber = activeCallOwnNumber
+            activeCallOwnNumber = ""
             _callState.value = VoipCallState(phase = VoipCallPhase.IDLE)
             webRtcEngine.closeSession()
 
@@ -892,7 +1075,7 @@ class WebRtcCoordinator @Inject constructor(
                     signalingRepository.sendSignal(
                         SignalingEnvelope(
                             type = "hangup",
-                            from = prefs.virtualNumber,
+                            from = callFromNumber.ifBlank { prefs.resolveOutgoingIdentity(current.peerNumber) },
                             to = current.peerNumber
                         )
                     )
@@ -970,7 +1153,8 @@ class WebRtcCoordinator @Inject constructor(
         mediaUri: String? = null,
         mediaBase64: String? = null,
         mediaMimeType: String? = null,
-        mediaSizeBytes: Int = 0
+        mediaSizeBytes: Int = 0,
+        photoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS
     ): VoipSendResult {
         val trimmed = body.trim()
         val hasMedia = !mediaUri.isNullOrBlank()
@@ -979,6 +1163,11 @@ class WebRtcCoordinator @Inject constructor(
         val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
         val messageId = UUID.randomUUID().toString()
         val timestamp = System.currentTimeMillis()
+        val effectiveTtl = localDataRepository.getEffectiveDisappearingSeconds(
+            peerNumber = normalizedPeer,
+            defaultSeconds = prefs.defaultDisappearingSeconds
+        )
+        val resolvedMode = if (hasMedia) photoTimerMode else PhotoTimerMode.ALWAYS
 
         localDataRepository.saveWebRtcMessage(
             WebRtcMessageEntity(
@@ -991,34 +1180,48 @@ class WebRtcCoordinator @Inject constructor(
                 timestampMillis = timestamp,
                 mediaUri = mediaUri,
                 mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null,
-                mediaSizeBytes = mediaSizeBytes
+                mediaSizeBytes = mediaSizeBytes,
+                photoTimerMode = resolvedMode.name,
+                disappearingTtlSeconds = effectiveTtl,
+                expiresAtMillis = computeExpiresAtMillis(timestamp, effectiveTtl)
             )
         )
 
-        if (!hasMedia) {
+        val canUseP2pDataChannel = _callState.value.peerNumber == normalizedPeer &&
+            isP2pDataChannelOpen.value &&
+            (mediaBase64 == null || mediaBase64.length <= MAX_P2P_DC_MEDIA_BASE64_CHARS)
+        if (canUseP2pDataChannel) {
             val payload = JSONObject()
                 .put("type", "chat_message")
                 .put("id", messageId)
                 .put("body", trimmed)
                 .put("timestamp", timestamp)
-                .toString()
-            val sentOverDataChannel = webRtcEngine.sendDataChannelMessage(payload)
+                .put("photo_timer_mode", resolvedMode.name)
+                .put("disappearing_ttl_seconds", effectiveTtl)
+            if (hasMedia && !mediaBase64.isNullOrBlank()) {
+                payload.put("media_base64", mediaBase64)
+                payload.put("media_mime_type", mediaMimeType ?: "image/jpeg")
+            }
+            val sentOverDataChannel = webRtcEngine.sendDataChannelMessage(payload.toString())
             if (sentOverDataChannel) {
                 localDataRepository.updateWebRtcMessageStatus(messageId, WebRtcMessageStatus.SENT)
                 return VoipSendResult(WebRtcMessageStatus.SENT, PeerAvailability.ONLINE)
             }
         }
 
+        val fromIdentity = prefs.resolveOutgoingIdentity(normalizedPeer)
         val sentOverSocket = if (isSignalingOnline()) {
             signalingRepository.sendSignal(
                 SignalingEnvelope(
                     type = "chat_message",
                     id = messageId,
-                    from = prefs.virtualNumber,
+                    from = fromIdentity,
                     to = normalizedPeer,
                     body = trimmed,
                     mediaBase64 = mediaBase64,
                     mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null,
+                    photoTimerMode = resolvedMode.name,
+                    disappearingTtlSeconds = effectiveTtl,
                     timestamp = timestamp
                 )
             )
@@ -1035,12 +1238,14 @@ class WebRtcCoordinator @Inject constructor(
             prefs.signalingRestUrl,
             SendMessageRestRequest(
                 id = messageId,
-                fromNumber = prefs.virtualNumber,
+                fromNumber = fromIdentity,
                 toNumber = normalizedPeer,
                 body = trimmed,
                 timestamp = timestamp,
                 mediaBase64 = mediaBase64,
-                mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null
+                mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null,
+                photoTimerMode = resolvedMode.name,
+                disappearingTtlSeconds = effectiveTtl
             )
         )
 
@@ -1066,12 +1271,20 @@ class WebRtcCoordinator @Inject constructor(
         body: String,
         mediaUri: String? = null,
         mediaMimeType: String? = null,
-        mediaSizeBytes: Int = 0
+        mediaSizeBytes: Int = 0,
+        photoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS
     ) {
         val trimmed = body.trim()
         val hasMedia = !mediaUri.isNullOrBlank()
         if (trimmed.isEmpty() && !hasMedia) return
+        val prefs = preferencesDataStore.ensureProvisioned()
         val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
+        val timestamp = System.currentTimeMillis()
+        val effectiveTtl = localDataRepository.getEffectiveDisappearingSeconds(
+            peerNumber = normalizedPeer,
+            defaultSeconds = prefs.defaultDisappearingSeconds
+        )
+        val resolvedMode = if (hasMedia) photoTimerMode else PhotoTimerMode.ALWAYS
         localDataRepository.saveWebRtcMessage(
             WebRtcMessageEntity(
                 id = UUID.randomUUID().toString(),
@@ -1080,21 +1293,102 @@ class WebRtcCoordinator @Inject constructor(
                 isOutgoing = true,
                 status = WebRtcMessageStatus.QUEUED.name,
                 isRead = true,
-                timestampMillis = System.currentTimeMillis(),
+                timestampMillis = timestamp,
                 mediaUri = mediaUri,
                 mediaMimeType = if (hasMedia) mediaMimeType ?: "image/jpeg" else null,
-                mediaSizeBytes = mediaSizeBytes
+                mediaSizeBytes = mediaSizeBytes,
+                photoTimerMode = resolvedMode.name,
+                disappearingTtlSeconds = effectiveTtl,
+                expiresAtMillis = computeExpiresAtMillis(timestamp, effectiveTtl)
             )
         )
     }
 
-    private fun saveIncomingMedia(base64Data: String, mimeType: String?): String? {
+    suspend fun deleteMessageForEveryone(messageId: String, peerNumber: String) {
+        val cleanId = messageId.trim()
+        val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
+        if (cleanId.isBlank() || normalizedPeer.isBlank()) return
+        localDataRepository.markWebRtcMessageDeletedForEveryone(cleanId)
+
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val fromIdentity = prefs.resolveOutgoingIdentity(normalizedPeer)
+        val now = System.currentTimeMillis()
+
+        if (_callState.value.peerNumber == normalizedPeer && isP2pDataChannelOpen.value) {
+            val payload = JSONObject()
+                .put("type", "delete_message")
+                .put("id", cleanId)
+                .put("timestamp", now)
+                .toString()
+            if (webRtcEngine.sendDataChannelMessage(payload)) {
+                return
+            }
+        }
+
+        val sentWs = if (isSignalingOnline()) {
+            signalingRepository.sendSignal(
+                SignalingEnvelope(
+                    type = "delete_message",
+                    id = cleanId,
+                    from = fromIdentity,
+                    to = normalizedPeer,
+                    timestamp = now
+                )
+            )
+        } else {
+            false
+        }
+        if (sentWs) return
+
+        if (networkMonitor.checkCurrentlyOnline()) {
+            signalingRepository.deleteMessageForEveryone(
+                restBaseUrl = prefs.signalingRestUrl,
+                request = DeleteMessageRequest(
+                    messageId = cleanId,
+                    fromNumber = fromIdentity,
+                    toNumber = normalizedPeer,
+                    timestamp = now
+                )
+            )
+        }
+    }
+
+    private suspend fun resolveIncomingDisappearingTtl(
+        normalizedPeer: String,
+        incomingTtlSeconds: Long,
+        prefs: AppPreferencesState
+    ): Long {
+        if (incomingTtlSeconds > 0L) return incomingTtlSeconds
+        return localDataRepository.getEffectiveDisappearingSeconds(
+            peerNumber = normalizedPeer,
+            defaultSeconds = prefs.defaultDisappearingSeconds
+        )
+    }
+
+    private fun computeExpiresAtMillis(timestampMillis: Long, ttlSeconds: Long): Long? {
+        return if (ttlSeconds > 0L) {
+            val base = if (timestampMillis > 0L) timestampMillis else System.currentTimeMillis()
+            base + (ttlSeconds * 1000L)
+        } else {
+            null
+        }
+    }
+
+    private fun saveIncomingMedia(
+        base64Data: String,
+        mimeType: String?,
+        photoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS
+    ): String? {
         return runCatching {
             val clean = base64Data.substringAfter("base64,", base64Data).trim()
             val bytes = Base64.decode(clean, Base64.DEFAULT)
             if (bytes.isEmpty()) return@runCatching null
             val ext = if (mimeType?.contains("png", ignoreCase = true) == true) "png" else "jpg"
-            val dir = File(context.filesDir, "media_messages").apply { mkdirs() }
+            val dir = if (photoTimerMode == PhotoTimerMode.ALWAYS) {
+                PhoneStorageHelper.mediaDir(context)
+            } else {
+                PhoneStorageHelper.timedMediaDir(context)
+            }
             val outFile = File(dir, "rx_${UUID.randomUUID()}.$ext")
             FileOutputStream(outFile).use { fos ->
                 fos.write(bytes)
@@ -1111,16 +1405,23 @@ class WebRtcCoordinator @Inject constructor(
                     "offer" -> {
                         val prefs = preferencesDataStore.preferencesFlow.first()
                         val normalizedFrom = IndianVirtualNumberGenerator.normalizeToE164(envelope.from)
-                        if (isOwnVirtualNumber(normalizedFrom, prefs.virtualNumber)) {
+                        if (isOwnVoipIdentity(normalizedFrom, prefs)) {
                             return@collect
                         }
+                        val matchedOwnTo = rememberIncomingReplyIdentityIfOwn(normalizedFrom, envelope.to, prefs)
                         val blocked = localDataRepository.blockedNumbers.first()
                         if (normalizedFrom.isNotBlank() && blocked.any { it.normalizedNumber == normalizedFrom }) {
                             signalingRepository.sendSignal(
-                                SignalingEnvelope(type = "busy", from = prefs.virtualNumber, to = envelope.from)
+                                SignalingEnvelope(
+                                    type = "busy",
+                                    from = matchedOwnTo ?: prefs.virtualNumber,
+                                    to = envelope.from
+                                )
                             )
                             return@collect
                         }
+                        activeCallOwnNumber = matchedOwnTo ?: prefs.virtualNumber
+                        val lineLabel = resolveReceivedViaLine(envelope.to, prefs)
                         val callerNumber = normalizedFrom.ifBlank { envelope.from.trim() }
                         val callerDisplay = if (callerNumber.isNotBlank()) {
                             IndianVirtualNumberGenerator.formatDisplay(callerNumber).ifBlank { callerNumber }
@@ -1136,7 +1437,8 @@ class WebRtcCoordinator @Inject constructor(
                             isOutgoing = false,
                             isVideoCall = envelope.video,
                             isCameraEnabled = envelope.video,
-                            statusNote = if (envelope.video) "Incoming Video Call" else "Incoming VoIP Call"
+                            statusNote = if (envelope.video) "Incoming Video Call" else "Incoming VoIP Call",
+                            receivedViaLine = lineLabel
                         )
                         playAudioCue("incoming_ring", loop = true, asRingtone = true)
                         startRingTimeout(isOutgoing = false, peerNumber = callerNumber)
@@ -1190,8 +1492,10 @@ class WebRtcCoordinator @Inject constructor(
                     "voicemail" -> {
                         val mediaBase64 = envelope.mediaBase64.orEmpty()
                         if (mediaBase64.isNotBlank()) {
+                            val prefs = preferencesDataStore.preferencesFlow.first()
                             val vmId = envelope.id.ifBlank { "vm_${UUID.randomUUID()}" }
                             val normFrom = IndianVirtualNumberGenerator.normalizeToE164(envelope.from)
+                            rememberIncomingReplyIdentityIfOwn(normFrom, envelope.to, prefs)
                             val savedFile = voicemailAudioManager.saveBase64Audio("vm_$vmId.m4a", mediaBase64)
                             if (savedFile != null) {
                                 val durationSec = envelope.body?.toIntOrNull() ?: 0
@@ -1215,12 +1519,20 @@ class WebRtcCoordinator @Inject constructor(
                         val body = envelope.body.orEmpty()
                         val mediaBase64 = envelope.mediaBase64
                         if (body.isNotBlank() || !mediaBase64.isNullOrBlank()) {
+                            val prefs = preferencesDataStore.preferencesFlow.first()
                             val normalizedFrom = IndianVirtualNumberGenerator.normalizeToE164(envelope.from)
+                            rememberIncomingReplyIdentityIfOwn(normalizedFrom, envelope.to, prefs)
                             val msgId = envelope.id.ifBlank { UUID.randomUUID().toString() }
+                            val photoMode = PhotoTimerMode.fromRaw(envelope.photoTimerMode)
                             val savedMediaUri = mediaBase64?.takeIf { it.isNotBlank() }?.let {
-                                saveIncomingMedia(it, envelope.mediaMimeType)
+                                saveIncomingMedia(it, envelope.mediaMimeType, photoMode)
                             }
                             val isCurrentlyOpen = activeOpenChatPeer.isNotBlank() && activeOpenChatPeer == normalizedFrom
+                            val effectiveTtl = resolveIncomingDisappearingTtl(
+                                normalizedPeer = normalizedFrom,
+                                incomingTtlSeconds = envelope.disappearingTtlSeconds ?: 0L,
+                                prefs = prefs
+                            )
                             localDataRepository.saveWebRtcMessage(
                                 WebRtcMessageEntity(
                                     id = msgId,
@@ -1231,7 +1543,10 @@ class WebRtcCoordinator @Inject constructor(
                                     isRead = isCurrentlyOpen,
                                     timestampMillis = envelope.timestamp,
                                     mediaUri = savedMediaUri,
-                                    mediaMimeType = if (savedMediaUri != null) envelope.mediaMimeType ?: "image/jpeg" else null
+                                    mediaMimeType = if (savedMediaUri != null) envelope.mediaMimeType ?: "image/jpeg" else null,
+                                    photoTimerMode = PhotoTimerMode.fromRaw(envelope.photoTimerMode).name,
+                                    disappearingTtlSeconds = effectiveTtl,
+                                    expiresAtMillis = computeExpiresAtMillis(envelope.timestamp, effectiveTtl)
                                 )
                             )
                             sendReceipt(
@@ -1248,6 +1563,11 @@ class WebRtcCoordinator @Inject constructor(
                                     status = WebRtcMessageStatus.READ
                                 )
                             }
+                        }
+                    }
+                    "delete_message" -> {
+                        if (envelope.id.isNotBlank()) {
+                            localDataRepository.markWebRtcMessageDeletedForEveryone(envelope.id)
                         }
                     }
                     "delivery_ack" -> {
@@ -1303,12 +1623,13 @@ class WebRtcCoordinator @Inject constructor(
             webRtcEngine.events.collect { event ->
                 val prefs = preferencesDataStore.preferencesFlow.first()
                 val currentPeer = _callState.value.peerNumber
+                val fromOwn = activeCallOwnNumber.ifBlank { prefs.resolveOutgoingIdentity(currentPeer) }
                 when (event) {
                     is WebRtcEngineEvent.LocalSdpReady -> {
                         signalingRepository.sendSignal(
                             SignalingEnvelope(
                                 type = event.type,
-                                from = prefs.virtualNumber,
+                                from = fromOwn,
                                 to = currentPeer,
                                 sdp = event.sdp,
                                 video = event.video
@@ -1319,7 +1640,7 @@ class WebRtcCoordinator @Inject constructor(
                         signalingRepository.sendSignal(
                             SignalingEnvelope(
                                 type = "ice_candidate",
-                                from = prefs.virtualNumber,
+                                from = fromOwn,
                                 to = currentPeer,
                                 candidate = event.candidate,
                                 sdpMid = event.sdpMid,
@@ -1360,6 +1681,12 @@ class WebRtcCoordinator @Inject constructor(
                                         localDataRepository.updateWebRtcMessageStatus(readId, WebRtcMessageStatus.READ)
                                     }
                                 }
+                                "delete_message" -> {
+                                    val delId = parsedJson?.optString("id").orEmpty()
+                                    if (delId.isNotBlank()) {
+                                        localDataRepository.markWebRtcMessageDeletedForEveryone(delId)
+                                    }
+                                }
                                 else -> {
                                     val msgId = if (jsonType == "chat_message") {
                                         parsedJson?.optString("id").orEmpty().ifBlank { UUID.randomUUID().toString() }
@@ -1376,8 +1703,31 @@ class WebRtcCoordinator @Inject constructor(
                                     } else {
                                         System.currentTimeMillis()
                                     }
-                                    if (msgBody.isNotBlank()) {
+                                    val mediaBase64 = if (jsonType == "chat_message") {
+                                        parsedJson?.optString("media_base64")?.takeIf { it.isNotBlank() }
+                                    } else {
+                                        null
+                                    }
+                                    val mediaMimeType = if (jsonType == "chat_message") {
+                                        parsedJson?.optString("media_mime_type")?.takeIf { it.isNotBlank() }
+                                    } else {
+                                        null
+                                    }
+                                    val photoModeEnum = if (jsonType == "chat_message") {
+                                        PhotoTimerMode.fromRaw(parsedJson?.optString("photo_timer_mode"))
+                                    } else {
+                                        PhotoTimerMode.ALWAYS
+                                    }
+                                    val savedMediaUri = mediaBase64?.let { saveIncomingMedia(it, mediaMimeType, photoModeEnum) }
+                                    val photoMode = photoModeEnum.name
+                                    val incomingTtl = if (jsonType == "chat_message") {
+                                        parsedJson?.optLong("disappearing_ttl_seconds", 0L) ?: 0L
+                                    } else {
+                                        0L
+                                    }
+                                    if (msgBody.isNotBlank() || savedMediaUri != null) {
                                         val isCurrentlyOpen = activeOpenChatPeer.isNotBlank() && activeOpenChatPeer == currentPeer
+                                        val effectiveTtl = resolveIncomingDisappearingTtl(currentPeer, incomingTtl, prefs)
                                         localDataRepository.saveWebRtcMessage(
                                             WebRtcMessageEntity(
                                                 id = msgId,
@@ -1386,7 +1736,12 @@ class WebRtcCoordinator @Inject constructor(
                                                 isOutgoing = false,
                                                 status = WebRtcMessageStatus.DELIVERED.name,
                                                 isRead = isCurrentlyOpen,
-                                                timestampMillis = msgTs
+                                                timestampMillis = msgTs,
+                                                mediaUri = savedMediaUri,
+                                                mediaMimeType = if (savedMediaUri != null) mediaMimeType ?: "image/jpeg" else null,
+                                                photoTimerMode = photoMode,
+                                                disappearingTtlSeconds = effectiveTtl,
+                                                expiresAtMillis = computeExpiresAtMillis(msgTs, effectiveTtl)
                                             )
                                         )
                                         if (jsonType == "chat_message") {
@@ -1418,5 +1773,7 @@ class WebRtcCoordinator @Inject constructor(
 
     companion object {
         private const val RING_TIMEOUT_MILLIS = 45_000L
+        private const val DISAPPEARING_SWEEP_INTERVAL_MS = 60_000L
+        private const val MAX_P2P_DC_MEDIA_BASE64_CHARS = 48_000
     }
 }

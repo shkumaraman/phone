@@ -1396,10 +1396,10 @@ private fun ChannelBadge(
                 modifier = Modifier.size(14.dp)
             )
             Text(
-                text = when {
+                text = simLabel ?: when {
                     isVoip && isVideo -> "Video Call"
                     isVoip -> "VoIP Call"
-                    else -> simLabel ?: "SIM Call"
+                    else -> "SIM Call"
                 },
                 style = MaterialTheme.typography.labelMedium,
                 color = if (overVideo) Color.White else MaterialTheme.colorScheme.onSecondaryContainer

@@ -81,6 +81,7 @@ def init_db() -> None:
                     virtual_number TEXT PRIMARY KEY,
                     device_id TEXT,
                     fcm_token TEXT,
+                    number_type TEXT NOT NULL DEFAULT 'virtual',
                     is_active INTEGER NOT NULL DEFAULT 1,
                     last_seen_at INTEGER NOT NULL DEFAULT 0,
                     deactivated_at INTEGER,
@@ -91,6 +92,8 @@ def init_db() -> None:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(devices)").fetchall()}
             if "device_id" not in cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN device_id TEXT")
+            if "number_type" not in cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN number_type TEXT NOT NULL DEFAULT 'virtual'")
             if "is_active" not in cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
             if "last_seen_at" not in cols:
@@ -108,6 +111,9 @@ def init_db() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_devices_device_id ON devices(device_id, is_active)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_devices_type ON devices(device_id, number_type, is_active)"
+            )
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pending_messages (
                     id TEXT PRIMARY KEY,
@@ -116,12 +122,33 @@ def init_db() -> None:
                     body TEXT NOT NULL,
                     timestamp INTEGER NOT NULL,
                     media_base64 TEXT,
-                    media_mime_type TEXT
+                    media_mime_type TEXT,
+                    photo_timer_mode TEXT NOT NULL DEFAULT 'ALWAYS',
+                    disappearing_ttl_seconds INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            pm_cols = {row["name"] for row in conn.execute("PRAGMA table_info(pending_messages)").fetchall()}
+            if "photo_timer_mode" not in pm_cols:
+                conn.execute("ALTER TABLE pending_messages ADD COLUMN photo_timer_mode TEXT NOT NULL DEFAULT 'ALWAYS'")
+            if "disappearing_ttl_seconds" not in pm_cols:
+                conn.execute("ALTER TABLE pending_messages ADD COLUMN disappearing_ttl_seconds INTEGER NOT NULL DEFAULT 0")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pending_to ON pending_messages(to_number, timestamp)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_deletes (
+                    id TEXT PRIMARY KEY,
+                    message_id TEXT NOT NULL,
+                    from_number TEXT NOT NULL,
+                    to_number TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL
                 )
                 """
             )
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_pending_to ON pending_messages(to_number, timestamp)"
+                "CREATE INDEX IF NOT EXISTS idx_pending_deletes_to ON pending_deletes(to_number, timestamp)"
             )
             conn.execute(
                 """
@@ -206,7 +233,7 @@ def register_or_restore_device(
                 """
                 SELECT virtual_number, fcm_token
                 FROM devices
-                WHERE device_id = ? AND is_active = 1
+                WHERE device_id = ? AND is_active = 1 AND COALESCE(number_type, 'virtual') = 'virtual'
                 ORDER BY last_seen_at DESC, updated_at DESC
                 """,
                 (device_id,),
@@ -219,11 +246,20 @@ def register_or_restore_device(
                 conn.execute(
                     """
                     UPDATE devices
-                    SET fcm_token = ?, last_seen_at = ?, updated_at = ?, device_id = ?
+                    SET fcm_token = ?, last_seen_at = ?, updated_at = ?, device_id = ?, number_type = 'virtual'
                     WHERE virtual_number = ?
                     """,
                     (final_token, now_ms, now_ms, device_id, current_number),
                 )
+                if final_token:
+                    conn.execute(
+                        """
+                        UPDATE devices
+                        SET fcm_token = ?, updated_at = ?
+                        WHERE device_id = ? AND is_active = 1 AND COALESCE(number_type, 'virtual') = 'sim'
+                        """,
+                        (final_token, now_ms, device_id),
+                    )
                 for extra in active_rows[1:]:
                     extra_num = str(extra["virtual_number"])
                     conn.execute(
@@ -275,13 +311,14 @@ def register_or_restore_device(
             conn.execute(
                 """
                 INSERT INTO devices (
-                    virtual_number, device_id, fcm_token,
+                    virtual_number, device_id, fcm_token, number_type,
                     is_active, last_seen_at, deactivated_at, updated_at
                 )
-                VALUES (?, ?, ?, 1, ?, NULL, ?)
+                VALUES (?, ?, ?, 'virtual', 1, ?, NULL, ?)
                 ON CONFLICT(virtual_number) DO UPDATE SET
                     device_id = excluded.device_id,
                     fcm_token = COALESCE(excluded.fcm_token, devices.fcm_token),
+                    number_type = 'virtual',
                     is_active = 1,
                     last_seen_at = excluded.last_seen_at,
                     deactivated_at = NULL,
@@ -289,10 +326,125 @@ def register_or_restore_device(
                 """,
                 (requested_number, device_id, final_token, now_ms, now_ms),
             )
+            if final_token:
+                conn.execute(
+                    """
+                    UPDATE devices
+                    SET fcm_token = ?, updated_at = ?
+                    WHERE device_id = ? AND is_active = 1 AND COALESCE(number_type, 'virtual') = 'sim'
+                    """,
+                    (final_token, now_ms, device_id),
+                )
             conn.commit()
             return requested_number, False, deactivated
         finally:
             conn.close()
+
+
+def sync_device_aliases(
+    requested_number: str,
+    device_id: str,
+    sim_numbers: List[str],
+    fcm_token: Optional[str],
+    replace_existing: bool,
+) -> dict:
+    active_virtual, restored, deactivated = register_or_restore_device(
+        requested_number=requested_number,
+        device_id=device_id,
+        fcm_token=fcm_token,
+        replace_existing=replace_existing,
+    )
+    now_ms = now_millis()
+    clean_sims: List[str] = []
+    seen = {active_virtual}
+    for raw in sim_numbers:
+        norm = normalize_number(raw)
+        digits_count = len(re.sub(r"\D", "", norm))
+        if digits_count >= 7 and norm not in seen:
+            seen.add(norm)
+            clean_sims.append(norm)
+
+    registered_sims: List[str] = []
+    rejected_sims: List[str] = []
+    with db_lock:
+        conn = get_db()
+        try:
+            virtual_row = conn.execute(
+                "SELECT fcm_token FROM devices WHERE virtual_number = ?",
+                (active_virtual,),
+            ).fetchone()
+            final_token = fcm_token if fcm_token else (str(virtual_row["fcm_token"]) if virtual_row and virtual_row["fcm_token"] else None)
+
+            existing_sim_rows = conn.execute(
+                """
+                SELECT virtual_number
+                FROM devices
+                WHERE device_id = ? AND is_active = 1 AND COALESCE(number_type, 'virtual') = 'sim'
+                """,
+                (device_id,),
+            ).fetchall()
+            desired_set = set(clean_sims)
+            for row in existing_sim_rows:
+                old_sim = str(row["virtual_number"])
+                if old_sim not in desired_set:
+                    conn.execute(
+                        """
+                        UPDATE devices
+                        SET is_active = 0, deactivated_at = ?, fcm_token = NULL, updated_at = ?
+                        WHERE virtual_number = ? AND device_id = ? AND COALESCE(number_type, 'virtual') = 'sim'
+                        """,
+                        (now_ms, now_ms, old_sim, device_id),
+                    )
+                    deactivated.append(old_sim)
+
+            for sim_num in clean_sims:
+                owner_row = conn.execute(
+                    "SELECT device_id, number_type, is_active FROM devices WHERE virtual_number = ?",
+                    (sim_num,),
+                ).fetchone()
+                if (
+                    owner_row is not None
+                    and int(owner_row["is_active"]) == 1
+                    and (owner_row["number_type"] or "virtual") == "virtual"
+                    and owner_row["device_id"]
+                    and str(owner_row["device_id"]) != device_id
+                ):
+                    rejected_sims.append(sim_num)
+                    continue
+
+                conn.execute(
+                    """
+                    INSERT INTO devices (
+                        virtual_number, device_id, fcm_token, number_type,
+                        is_active, last_seen_at, deactivated_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'sim', 1, ?, NULL, ?)
+                    ON CONFLICT(virtual_number) DO UPDATE SET
+                        device_id = excluded.device_id,
+                        fcm_token = COALESCE(excluded.fcm_token, devices.fcm_token),
+                        number_type = 'sim',
+                        is_active = 1,
+                        last_seen_at = excluded.last_seen_at,
+                        deactivated_at = NULL,
+                        updated_at = excluded.updated_at
+                    """,
+                    (sim_num, device_id, final_token, now_ms, now_ms),
+                )
+                registered_sims.append(sim_num)
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {
+        "virtual_number": active_virtual,
+        "device_id": device_id,
+        "registered": True,
+        "active": True,
+        "restored": restored,
+        "deactivated_numbers": deactivated,
+        "registered_sim_numbers": registered_sims,
+        "rejected_sim_numbers": rejected_sims,
+    }
 
 
 def touch_last_seen(virtual_number: str) -> Optional[bool]:
@@ -301,17 +453,24 @@ def touch_last_seen(virtual_number: str) -> Optional[bool]:
         conn = get_db()
         try:
             row = conn.execute(
-                "SELECT is_active FROM devices WHERE virtual_number = ?",
+                "SELECT is_active, device_id FROM devices WHERE virtual_number = ?",
                 (virtual_number,),
             ).fetchone()
             if row is None:
                 return None
             if int(row["is_active"]) == 0:
                 return False
-            conn.execute(
-                "UPDATE devices SET last_seen_at = ?, updated_at = ? WHERE virtual_number = ?",
-                (now_ms, now_ms, virtual_number),
-            )
+            did = row["device_id"]
+            if did:
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?, updated_at = ? WHERE device_id = ? AND is_active = 1",
+                    (now_ms, now_ms, did),
+                )
+            else:
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?, updated_at = ? WHERE virtual_number = ?",
+                    (now_ms, now_ms, virtual_number),
+                )
             conn.commit()
             return True
         finally:
@@ -324,7 +483,7 @@ def get_device_record(virtual_number: str) -> Optional[dict]:
         try:
             row = conn.execute(
                 """
-                SELECT virtual_number, device_id, fcm_token, is_active, last_seen_at, deactivated_at, updated_at
+                SELECT virtual_number, device_id, fcm_token, number_type, is_active, last_seen_at, deactivated_at, updated_at
                 FROM devices
                 WHERE virtual_number = ?
                 """,
@@ -336,12 +495,62 @@ def get_device_record(virtual_number: str) -> Optional[dict]:
                 "virtual_number": str(row["virtual_number"]),
                 "device_id": row["device_id"],
                 "fcm_token": row["fcm_token"],
+                "number_type": row["number_type"] or "virtual",
                 "is_active": int(row["is_active"]) == 1,
                 "last_seen_at": int(row["last_seen_at"] or row["updated_at"] or 0),
                 "deactivated_at": int(row["deactivated_at"]) if row["deactivated_at"] is not None else None,
             }
         finally:
             conn.close()
+
+
+def get_active_numbers_for_device(device_id: Optional[str]) -> List[str]:
+    if not device_id:
+        return []
+    with db_lock:
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                """
+                SELECT virtual_number
+                FROM devices
+                WHERE device_id = ? AND is_active = 1
+                ORDER BY CASE WHEN COALESCE(number_type, 'virtual') = 'virtual' THEN 0 ELSE 1 END, updated_at DESC
+                """,
+                (device_id,),
+            ).fetchall()
+            return [str(r["virtual_number"]) for r in rows]
+        finally:
+            conn.close()
+
+
+def resolve_device_numbers_for_identity(number: str, device_id: Optional[str] = None) -> List[str]:
+    did = (device_id or "").strip()
+    if not did and number:
+        record = get_device_record(number)
+        if record and record["is_active"] and record["device_id"]:
+            did = str(record["device_id"])
+    nums = get_active_numbers_for_device(did) if did else []
+    if number and number not in nums:
+        nums.append(number)
+    return nums
+
+
+def are_same_device(num_a: str, num_b: str) -> bool:
+    if not num_a or not num_b:
+        return False
+    if num_a == num_b:
+        return True
+    rec_a = get_device_record(num_a)
+    rec_b = get_device_record(num_b)
+    return bool(
+        rec_a
+        and rec_b
+        and rec_a["is_active"]
+        and rec_b["is_active"]
+        and rec_a["device_id"]
+        and rec_a["device_id"] == rec_b["device_id"]
+    )
 
 
 def get_health_counts() -> Tuple[int, int]:
@@ -386,6 +595,14 @@ def cleanup_stale_records() -> dict:
                 """,
                 (pending_cutoff,),
             )
+            conn.execute(
+                """
+                DELETE FROM pending_deletes
+                WHERE timestamp < ?
+                   OR to_number NOT IN (SELECT virtual_number FROM devices WHERE is_active = 1)
+                """,
+                (pending_cutoff,),
+            )
             conn.commit()
             return {
                 "deleted_devices": cur_devices.rowcount or 0,
@@ -416,7 +633,8 @@ def resolve_peer_status(virtual_number: str) -> dict:
             "last_seen_at": record["last_seen_at"] or None,
             "status": "inactive",
         }
-    is_online = manager.is_online(virtual_number)
+    candidates = resolve_device_numbers_for_identity(virtual_number, record.get("device_id"))
+    is_online = any(manager.is_online(candidate) for candidate in candidates)
     return {
         "virtual_number": virtual_number,
         "registered": True,
@@ -431,7 +649,30 @@ def get_fcm_token(virtual_number: str) -> Optional[str]:
     record = get_device_record(virtual_number)
     if record and record["is_active"] and record["fcm_token"]:
         return str(record["fcm_token"])
+    if record and record["is_active"] and record.get("device_id"):
+        for candidate in get_active_numbers_for_device(record["device_id"]):
+            cand_rec = get_device_record(candidate)
+            if cand_rec and cand_rec["is_active"] and cand_rec["fcm_token"]:
+                return str(cand_rec["fcm_token"])
     return None
+
+
+def normalize_photo_timer_mode(raw: Optional[str]) -> str:
+    val = (raw or "").strip().upper()
+    if val in ("ONCE", "1"):
+        return "ONCE"
+    if val in ("SEC_10", "10S", "10"):
+        return "SEC_10"
+    if val in ("SEC_30", "30S", "30"):
+        return "SEC_30"
+    return "ALWAYS"
+
+
+def normalize_disappearing_ttl(raw: Optional[int]) -> int:
+    try:
+        return max(0, int(raw or 0))
+    except Exception:
+        return 0
 
 
 def store_pending_message(
@@ -442,17 +683,21 @@ def store_pending_message(
     timestamp: int,
     media_base64: Optional[str],
     media_mime_type: Optional[str],
+    photo_timer_mode: str = "ALWAYS",
+    disappearing_ttl_seconds: int = 0,
 ) -> None:
+    safe_mode = normalize_photo_timer_mode(photo_timer_mode)
+    safe_ttl = normalize_disappearing_ttl(disappearing_ttl_seconds)
     with db_lock:
         conn = get_db()
         try:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO pending_messages
-                (id, from_number, to_number, body, timestamp, media_base64, media_mime_type)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (id, from_number, to_number, body, timestamp, media_base64, media_mime_type, photo_timer_mode, disappearing_ttl_seconds)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (msg_id, from_number, to_number, body, timestamp, media_base64, media_mime_type),
+                (msg_id, from_number, to_number, body, timestamp, media_base64, media_mime_type, safe_mode, safe_ttl),
             )
             conn.execute(
                 """
@@ -471,21 +716,27 @@ def store_pending_message(
             conn.close()
 
 
-def pop_pending_messages(to_number: str) -> List[dict]:
+def pop_pending_messages(to_numbers: List[str]) -> List[dict]:
+    clean = [n for n in dict.fromkeys(to_numbers) if n]
+    if not clean:
+        return []
+    placeholders = ",".join("?" for _ in clean)
     with db_lock:
         conn = get_db()
         try:
             rows = conn.execute(
-                """
-                SELECT id, from_number, to_number, body, timestamp, media_base64, media_mime_type
+                f"""
+                SELECT id, from_number, to_number, body, timestamp, media_base64, media_mime_type,
+                       COALESCE(photo_timer_mode, 'ALWAYS') AS photo_timer_mode,
+                       COALESCE(disappearing_ttl_seconds, 0) AS disappearing_ttl_seconds
                 FROM pending_messages
-                WHERE to_number = ?
+                WHERE to_number IN ({placeholders})
                 ORDER BY timestamp ASC
                 """,
-                (to_number,),
+                tuple(clean),
             ).fetchall()
             if rows:
-                conn.execute("DELETE FROM pending_messages WHERE to_number = ?", (to_number,))
+                conn.execute(f"DELETE FROM pending_messages WHERE to_number IN ({placeholders})", tuple(clean))
                 conn.commit()
             return [
                 {
@@ -496,8 +747,76 @@ def pop_pending_messages(to_number: str) -> List[dict]:
                     "timestamp": int(row["timestamp"]),
                     "media_base64": row["media_base64"],
                     "media_mime_type": row["media_mime_type"],
+                    "photo_timer_mode": normalize_photo_timer_mode(row["photo_timer_mode"]),
+                    "disappearing_ttl_seconds": normalize_disappearing_ttl(row["disappearing_ttl_seconds"]),
                 }
                 for row in rows
+            ]
+        finally:
+            conn.close()
+
+
+def remove_unpopped_pending_message(msg_id: str, from_number: str) -> None:
+    if not msg_id:
+        return
+    with db_lock:
+        conn = get_db()
+        try:
+            conn.execute(
+                "DELETE FROM pending_messages WHERE id = ? AND from_number = ?",
+                (msg_id, from_number),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def store_pending_delete(message_id: str, from_number: str, to_number: str, timestamp: int) -> None:
+    rec_id = f"del:{message_id}:{to_number}"
+    with db_lock:
+        conn = get_db()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO pending_deletes(id, message_id, from_number, to_number, timestamp)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (rec_id, message_id, from_number, to_number, timestamp),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def pop_pending_deletes(to_numbers: List[str]) -> List[dict]:
+    clean = [n for n in dict.fromkeys(to_numbers) if n]
+    if not clean:
+        return []
+    placeholders = ",".join("?" for _ in clean)
+    with db_lock:
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT message_id, from_number, to_number, timestamp
+                FROM pending_deletes
+                WHERE to_number IN ({placeholders})
+                ORDER BY timestamp ASC
+                """,
+                tuple(clean),
+            ).fetchall()
+            if rows:
+                conn.execute(f"DELETE FROM pending_deletes WHERE to_number IN ({placeholders})", tuple(clean))
+                conn.commit()
+            return [
+                {
+                    "type": "delete_message",
+                    "id": r["message_id"],
+                    "from": r["from_number"],
+                    "to": r["to_number"],
+                    "timestamp": int(r["timestamp"]),
+                }
+                for r in rows
             ]
         finally:
             conn.close()
@@ -553,15 +872,17 @@ class ConnectionManager:
         return virtual_number in self._connections
 
     async def send_json(self, virtual_number: str, payload: dict) -> bool:
-        ws = self._connections.get(virtual_number)
-        if ws is None:
-            return False
-        try:
-            await ws.send_json(payload)
-            return True
-        except Exception:
-            self.disconnect(virtual_number, ws)
-            return False
+        candidates = resolve_device_numbers_for_identity(virtual_number)
+        for target in candidates:
+            ws = self._connections.get(target)
+            if ws is None:
+                continue
+            try:
+                await ws.send_json(payload)
+                return True
+            except Exception:
+                self.disconnect(target, ws)
+        return False
 
 
 manager = ConnectionManager()
@@ -604,6 +925,15 @@ class RegisterNumberRequest(BaseModel):
     device_id: str
     fcm_token: Optional[str] = None
     replace_existing: bool = False
+    sim_numbers: List[str] = []
+
+
+class RegisterAliasesRequest(BaseModel):
+    virtual_number: str
+    device_id: str
+    sim_numbers: List[str] = []
+    fcm_token: Optional[str] = None
+    replace_existing: bool = False
 
 
 class SendMessageRequest(BaseModel):
@@ -614,6 +944,15 @@ class SendMessageRequest(BaseModel):
     timestamp: int
     media_base64: Optional[str] = None
     media_mime_type: Optional[str] = None
+    photo_timer_mode: Optional[str] = "ALWAYS"
+    disappearing_ttl_seconds: Optional[int] = 0
+
+
+class DeleteMessageRequest(BaseModel):
+    message_id: str
+    from_number: str
+    to_number: str
+    timestamp: Optional[int] = None
 
 
 class UploadGreetingRequest(BaseModel):
@@ -685,6 +1024,17 @@ async def register_number(request: RegisterNumberRequest):
     if not number or not did:
         raise HTTPException(status_code=400, detail="virtual_number and device_id are required")
     token = request.fcm_token.strip() if request.fcm_token else None
+    if request.sim_numbers:
+        result = sync_device_aliases(
+            requested_number=number,
+            device_id=did,
+            sim_numbers=request.sim_numbers,
+            fcm_token=token,
+            replace_existing=request.replace_existing,
+        )
+        for old_num in result["deactivated_numbers"]:
+            await manager.force_disconnect(old_num, code=4001, reason="Number replaced")
+        return result
     active_number, restored, deactivated = register_or_restore_device(
         requested_number=number,
         device_id=did,
@@ -700,7 +1050,28 @@ async def register_number(request: RegisterNumberRequest):
         "active": True,
         "restored": restored,
         "deactivated_numbers": deactivated,
+        "registered_sim_numbers": [],
+        "rejected_sim_numbers": [],
     }
+
+
+@app.post("/api/v1/numbers/register-aliases")
+async def register_aliases(request: RegisterAliasesRequest):
+    number = normalize_number(request.virtual_number)
+    did = request.device_id.strip()
+    if not number or not did:
+        raise HTTPException(status_code=400, detail="virtual_number and device_id are required")
+    token = request.fcm_token.strip() if request.fcm_token else None
+    result = sync_device_aliases(
+        requested_number=number,
+        device_id=did,
+        sim_numbers=request.sim_numbers,
+        fcm_token=token,
+        replace_existing=request.replace_existing,
+    )
+    for old_num in result["deactivated_numbers"]:
+        await manager.force_disconnect(old_num, code=4001, reason="Number replaced")
+    return result
 
 
 @app.get("/api/v1/peers/{number}")
@@ -719,12 +1090,14 @@ async def peer_status(number: str):
 
 
 @app.get("/api/v1/messages/pending")
-async def pending_messages(number: str = Query(...)):
+async def pending_messages(number: str = Query(...), device_id: Optional[str] = Query(default=None)):
     normalized = normalize_number(number)
-    if not normalized:
+    if not normalized and not (device_id or "").strip():
         return []
-    touch_last_seen(normalized)
-    return pop_pending_messages(normalized)
+    if normalized:
+        touch_last_seen(normalized)
+    targets = resolve_device_numbers_for_identity(normalized, device_id)
+    return pop_pending_messages(targets)
 
 
 @app.post("/api/v1/messages/send")
@@ -748,6 +1121,9 @@ async def send_message(request: SendMessageRequest):
             detail={"status": "inactive", "message": "Recipient virtual number is no longer active"},
         )
 
+    photo_mode = normalize_photo_timer_mode(request.photo_timer_mode)
+    disappearing_ttl = normalize_disappearing_ttl(request.disappearing_ttl_seconds)
+
     envelope = {
         "type": "chat_message",
         "id": request.id,
@@ -757,6 +1133,8 @@ async def send_message(request: SendMessageRequest):
         "timestamp": request.timestamp,
         "media_base64": request.media_base64,
         "media_mime_type": request.media_mime_type,
+        "photo_timer_mode": photo_mode,
+        "disappearing_ttl_seconds": disappearing_ttl,
         "video": False,
     }
 
@@ -772,18 +1150,71 @@ async def send_message(request: SendMessageRequest):
         timestamp=request.timestamp,
         media_base64=request.media_base64,
         media_mime_type=request.media_mime_type,
+        photo_timer_mode=photo_mode,
+        disappearing_ttl_seconds=disappearing_ttl,
     )
     fcm_payload = {
         "type": "chat_message",
         "id": request.id,
         "from": from_num,
+        "to": to_num,
         "body": request.body,
         "timestamp": str(request.timestamp),
+        "photo_timer_mode": photo_mode,
+        "disappearing_ttl_seconds": str(disappearing_ttl),
     }
     if request.media_mime_type:
         fcm_payload["media_mime_type"] = request.media_mime_type
     send_fcm_data(to_num, fcm_payload, high_priority=True)
     return {"status": "queued"}
+
+
+@app.post("/api/v1/messages/delete")
+async def delete_message_for_everyone(request: DeleteMessageRequest):
+    from_num = normalize_number(request.from_number)
+    to_num = normalize_number(request.to_number)
+    msg_id = request.message_id.strip()
+    if not from_num or not to_num or not msg_id:
+        raise HTTPException(status_code=400, detail="message_id, from_number, and to_number are required")
+
+    ts = int(request.timestamp or now_millis())
+    remove_unpopped_pending_message(msg_id, from_num)
+
+    peer = resolve_peer_status(to_num)
+    if not peer["registered"] or not peer["active"]:
+        return {"status": "skipped"}
+
+    envelope = {
+        "type": "delete_message",
+        "id": msg_id,
+        "from": from_num,
+        "to": to_num,
+        "timestamp": ts,
+    }
+    delivered = await manager.send_json(to_num, envelope)
+    if not delivered:
+        store_pending_delete(msg_id, from_num, to_num, ts)
+        send_fcm_data(
+            to_num,
+            {
+                "type": "delete_message",
+                "id": msg_id,
+                "from": from_num,
+                "to": to_num,
+                "timestamp": str(ts),
+            },
+            high_priority=True,
+        )
+    return {"status": "delivered" if delivered else "queued"}
+
+
+@app.get("/api/v1/messages/deletes/pending")
+async def get_pending_deletes(number: str = Query(...), device_id: Optional[str] = Query(default=None)):
+    normalized = normalize_number(number)
+    if not normalized and not (device_id or "").strip():
+        return []
+    targets = resolve_device_numbers_for_identity(normalized, device_id)
+    return pop_pending_deletes(targets)
 
 
 @app.put("/api/v1/voicemail/greeting")
@@ -822,17 +1253,22 @@ async def get_voicemail_greeting(virtual_number: str):
     owner = normalize_number(virtual_number)
     if not owner:
         raise HTTPException(status_code=400, detail="Invalid virtual number")
+    candidates = resolve_device_numbers_for_identity(owner)
     with db_lock:
         conn = get_db()
         try:
-            row = conn.execute(
-                """
-                SELECT owner_number, audio_base64, mime_type, duration_seconds, updated_at
-                FROM voicemail_greetings
-                WHERE owner_number = ?
-                """,
-                (owner,),
-            ).fetchone()
+            row = None
+            for candidate in candidates:
+                row = conn.execute(
+                    """
+                    SELECT owner_number, audio_base64, mime_type, duration_seconds, updated_at
+                    FROM voicemail_greetings
+                    WHERE owner_number = ?
+                    """,
+                    (candidate,),
+                ).fetchone()
+                if row:
+                    break
         finally:
             conn.close()
     if not row:
@@ -911,6 +1347,7 @@ async def leave_voicemail(request: LeaveVoicemailRequest):
                 "type": "voicemail",
                 "id": vm_id,
                 "from": from_num,
+                "to": to_num,
                 "duration_seconds": str(duration),
                 "mime_type": mime,
                 "timestamp": str(created_at),
@@ -922,22 +1359,24 @@ async def leave_voicemail(request: LeaveVoicemailRequest):
 
 
 @app.get("/api/v1/voicemail/inbox/{virtual_number}")
-async def get_voicemail_inbox(virtual_number: str):
+async def get_voicemail_inbox(virtual_number: str, device_id: Optional[str] = Query(default=None)):
     owner = normalize_number(virtual_number)
-    if not owner:
+    if not owner and not (device_id or "").strip():
         raise HTTPException(status_code=400, detail="Invalid virtual number")
+    targets = resolve_device_numbers_for_identity(owner, device_id)
+    placeholders = ",".join("?" for _ in targets)
     with db_lock:
         conn = get_db()
         try:
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, from_number, to_number, audio_base64, mime_type, duration_seconds, created_at
                 FROM voicemails
-                WHERE to_number = ?
+                WHERE to_number IN ({placeholders})
                 ORDER BY created_at DESC
                 LIMIT 50
                 """,
-                (owner,),
+                tuple(targets),
             ).fetchall()
         finally:
             conn.close()
@@ -1005,21 +1444,25 @@ def store_pending_receipt(
             conn.close()
 
 
-def pop_pending_receipts(to_number: str) -> List[dict]:
+def pop_pending_receipts(to_numbers: List[str]) -> List[dict]:
+    clean = [n for n in dict.fromkeys(to_numbers) if n]
+    if not clean:
+        return []
+    placeholders = ",".join("?" for _ in clean)
     with db_lock:
         conn = get_db()
         try:
             rows = conn.execute(
-                """
+                f"""
                 SELECT receipt_type, message_id, from_number, to_number, status, timestamp
                 FROM pending_receipts
-                WHERE to_number = ?
+                WHERE to_number IN ({placeholders})
                 ORDER BY timestamp ASC
                 """,
-                (to_number,),
+                tuple(clean),
             ).fetchall()
             if rows:
-                conn.execute("DELETE FROM pending_receipts WHERE to_number = ?", (to_number,))
+                conn.execute(f"DELETE FROM pending_receipts WHERE to_number IN ({placeholders})", tuple(clean))
                 conn.commit()
             return [
                 {
@@ -1061,11 +1504,12 @@ async def post_receipt_ack(request: ReceiptAckRequest):
 
 
 @app.get("/api/v1/receipts/pending")
-async def get_pending_receipts(number: str = Query(...)):
+async def get_pending_receipts(number: str = Query(...), device_id: Optional[str] = Query(default=None)):
     normalized = normalize_number(number)
-    if not normalized:
+    if not normalized and not (device_id or "").strip():
         raise HTTPException(status_code=400, detail="Invalid virtual number")
-    return pop_pending_receipts(normalized)
+    targets = resolve_device_numbers_for_identity(normalized, device_id)
+    return pop_pending_receipts(targets)
 
 
 @app.get("/api/v1/ice-servers")
@@ -1108,8 +1552,11 @@ async def signaling_ws(websocket: WebSocket, virtual_number: str):
 
     await manager.connect(owner, websocket)
     try:
-        for receipt in pop_pending_receipts(owner):
+        owner_targets = resolve_device_numbers_for_identity(owner)
+        for receipt in pop_pending_receipts(owner_targets):
             await manager.send_json(owner, receipt)
+        for pending_del in pop_pending_deletes(owner_targets):
+            await manager.send_json(owner, pending_del)
         while True:
             raw_text = await websocket.receive_text()
             try:
@@ -1140,6 +1587,10 @@ async def signaling_ws(websocket: WebSocket, virtual_number: str):
 
             if msg_type == "chat_message":
                 msg_id = str(envelope.get("id") or f"{now_millis()}")
+                photo_mode = normalize_photo_timer_mode(envelope.get("photo_timer_mode"))
+                disappearing_ttl = normalize_disappearing_ttl(envelope.get("disappearing_ttl_seconds"))
+                envelope["photo_timer_mode"] = photo_mode
+                envelope["disappearing_ttl_seconds"] = disappearing_ttl
                 peer = resolve_peer_status(to_num)
                 if not peer["registered"] or not peer["active"]:
                     reason = "unregistered" if not peer["registered"] else "inactive"
@@ -1172,20 +1623,46 @@ async def signaling_ws(websocket: WebSocket, virtual_number: str):
                             timestamp=ts,
                             media_base64=media_b64,
                             media_mime_type=media_mime,
+                            photo_timer_mode=photo_mode,
+                            disappearing_ttl_seconds=disappearing_ttl,
                         )
                     fcm_payload = {
                         "type": "chat_message",
                         "id": msg_id,
                         "from": from_num,
+                        "to": to_num,
                         "body": body,
                         "timestamp": str(ts),
+                        "photo_timer_mode": photo_mode,
+                        "disappearing_ttl_seconds": str(disappearing_ttl),
                     }
                     if media_mime:
                         fcm_payload["media_mime_type"] = str(media_mime)
                     send_fcm_data(to_num, fcm_payload, high_priority=True)
                 continue
 
-            if msg_type == "offer" and to_num == from_num:
+            if msg_type == "delete_message":
+                del_msg_id = str(envelope.get("id") or "").strip()
+                if del_msg_id:
+                    ts = int(envelope.get("timestamp") or now_millis())
+                    remove_unpopped_pending_message(del_msg_id, from_num)
+                    delivered = await manager.send_json(to_num, envelope)
+                    if not delivered:
+                        store_pending_delete(del_msg_id, from_num, to_num, ts)
+                        send_fcm_data(
+                            to_num,
+                            {
+                                "type": "delete_message",
+                                "id": del_msg_id,
+                                "from": from_num,
+                                "to": to_num,
+                                "timestamp": str(ts),
+                            },
+                            high_priority=True,
+                        )
+                continue
+
+            if msg_type == "offer" and (are_same_device(owner, to_num) or are_same_device(from_num, to_num)):
                 await manager.send_json(
                     owner,
                     {
@@ -1220,6 +1697,7 @@ async def signaling_ws(websocket: WebSocket, virtual_number: str):
                     {
                         "type": "incoming_call",
                         "from": from_num,
+                        "to": to_num,
                         "video": "true" if envelope.get("video") else "false",
                     },
                     high_priority=True,

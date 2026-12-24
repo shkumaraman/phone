@@ -1,14 +1,17 @@
 # Phone Signaling Server (Python / FastAPI)
 
-Deployable WebRTC signaling and SMSIP message relay server for the **Phone** Android app, with permanent `device_id` binding, single active number enforcement, peer availability checks, and automatic 90-day background cleanup.
+Deployable WebRTC signaling and SMSIP message relay server for the **Phone** Android app, with permanent `device_id` binding, multi-identity Virtual + auto-detected SIM routing, peer availability checks, and automatic 90-day background cleanup.
 
 ## Key Capabilities
 
 - **Permanent `device_id` Binding:** Restores a phone's active virtual number on reinstall when `replace_existing` is `false`.
-- **Instant Old-Number Deactivation:** When a phone regenerates a new number (`replace_existing: true`), previous numbers are marked `is_active = 0`, their pending queues are cleared, and live WebSockets are disconnected (`4001`).
+- **Multi-Number SIM Alias Routing (`POST /api/v1/numbers/register-aliases`):** Binds active hardware-detected `sim_numbers` (`number_type = 'sim'`) alongside the device's `virtual_number` (`number_type = 'virtual'`) on one shared WebSocket and FCM token. Automatically deactivates removed/swapped SIMs, transfers physical SIM ownership when moved to a new phone, and rejects spoofing attempts against existing `virtual` numbers (`rejected_sim_numbers`).
+- **Instant Virtual Number Replacement:** When a phone regenerates a new virtual number (`replace_existing: true`), previous `virtual` numbers are marked `is_active = 0`, their pending queues are cleared, and live WebSockets are disconnected (`4001`) without deactivating active SIM aliases.
+- **Cross-Alias Delivery & Self-Call Guard:** Signaling `offer` / `answer` / `ice_candidate` / `chat_message` / `delete_message` / `voicemail` traffic addressed to any active SIM or Virtual number resolves to the owning `device_id`'s single WebSocket (preserving `photo_timer_mode`, `disappearing_ttl_seconds`, and the targeted `to` number for line labels and FCM pushes), while blocking self-calls across aliases on the same `device_id`.
+- **Unified Sync Queries & Remote Deletes:** `GET /api/v1/messages/pending`, `GET /api/v1/messages/deletes/pending`, `GET /api/v1/receipts/pending`, and `GET /api/v1/voicemail/inbox/{virtual_number}` accept an optional `device_id` parameter (and resolve same-device identities) so offline messages and `POST /api/v1/messages/delete` actions sync immediately on connect (or wake offline peers via silent FCM).
 - **Real Peer Status (`GET /api/v1/peers/{number}`):** Returns `registered`, `active`, `online`, `last_seen_at`, and `status` (`online | offline | inactive | unregistered`).
 - **Send Guards:** Refuses to queue messages for `unregistered` (`404`) or `inactive` (`410`) numbers on REST and emits `delivery_error` on WebSocket.
-- **Background Cleanup:** Runs on startup and periodically inside FastAPI's `lifespan` hook to purge inactive or abandoned numbers after **90 days** and stale pending messages after **30 days**.
+- **Background Cleanup:** Runs on startup and periodically inside FastAPI's `lifespan` hook to purge inactive or abandoned numbers after **90 days** and stale pending messages/deletes after **30 days**.
 
 ## Deploy on Render
 

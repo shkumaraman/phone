@@ -1,8 +1,10 @@
 package com.ska.phone.core.webrtc
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -24,6 +26,8 @@ data class LinkPreviewData(
 
 @Singleton
 class LinkPreviewFetcher @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val localDataRepository: LocalDataRepository,
     okHttpClient: OkHttpClient
 ) {
     private val previewClient: OkHttpClient = okHttpClient.newBuilder()
@@ -47,6 +51,19 @@ class LinkPreviewFetcher @Inject constructor(
 
         metadataCache[cleanedUrl]?.let { return@withContext it.data }
 
+        val stored = localDataRepository.getCachedLinkPreview(cleanedUrl)
+        if (stored != null && (System.currentTimeMillis() - stored.fetchedAtMillis) <= CACHE_TTL_MS) {
+            val fromDisk = LinkPreviewData(
+                url = stored.url,
+                domain = stored.domain,
+                title = stored.title,
+                description = stored.description,
+                imageUrl = stored.imageUrl
+            )
+            metadataCache[cleanedUrl] = CachedPreview(fromDisk)
+            return@withContext fromDisk
+        }
+
         val parsed = runCatching {
             val request = Request.Builder()
                 .url(cleanedUrl)
@@ -68,6 +85,19 @@ class LinkPreviewFetcher @Inject constructor(
             }
         }.getOrNull()
 
+        if (parsed != null) {
+            localDataRepository.saveCachedLinkPreview(
+                CachedLinkPreviewEntity(
+                    url = parsed.url,
+                    domain = parsed.domain,
+                    title = parsed.title,
+                    description = parsed.description,
+                    imageUrl = parsed.imageUrl,
+                    localThumbnailPath = stored?.localThumbnailPath,
+                    fetchedAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
         metadataCache[cleanedUrl] = CachedPreview(parsed)
         parsed
     }
@@ -83,6 +113,15 @@ class LinkPreviewFetcher @Inject constructor(
             bitmapCache.get(cleaned)
         }?.let { return@withContext it }
 
+        val stored = localDataRepository.getCachedLinkPreviewByImage(cleaned)
+        val diskBitmap = PhoneStorageHelper.loadBitmapFromPath(stored?.localThumbnailPath)
+        if (diskBitmap != null) {
+            synchronized(bitmapCache) {
+                bitmapCache.put(cleaned, diskBitmap)
+            }
+            return@withContext diskBitmap
+        }
+
         val decoded = runCatching {
             val request = Request.Builder()
                 .url(cleaned)
@@ -97,6 +136,10 @@ class LinkPreviewFetcher @Inject constructor(
         }.getOrNull()
 
         if (decoded != null) {
+            val savedPath = PhoneStorageHelper.saveLinkPreviewThumbnail(context, cleaned, decoded)
+            if (!savedPath.isNullOrBlank()) {
+                localDataRepository.updateLinkPreviewThumbnailPath(cleaned, savedPath)
+            }
             synchronized(bitmapCache) {
                 bitmapCache.put(cleaned, decoded)
             }
@@ -247,6 +290,7 @@ class LinkPreviewFetcher @Inject constructor(
         private const val MAX_IMAGE_BYTES = 2 * 1024 * 1024
         private const val MAX_BITMAP_DIM = 720
         private const val MAX_CACHED_BITMAPS = 24
+        private const val CACHE_TTL_MS = 14L * 86_400_000L
 
         private val META_TAG_REGEX = Regex("""<meta\s+([^>]*?)/?>""", RegexOption.IGNORE_CASE)
         private val PROPERTY_ATTR_REGEX = Regex("""property\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)

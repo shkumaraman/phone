@@ -20,12 +20,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.ScheduleSend
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.ScheduleSend
 import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -134,7 +134,7 @@ fun ScheduleMessageSheet(
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.ScheduleSend,
+                        imageVector = Icons.AutoMirrored.Filled.ScheduleSend,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.padding(8.dp)
@@ -300,7 +300,7 @@ fun ScheduleMessageSheet(
                         .heightIn(min = 48.dp)
                         .testTag("confirm_schedule_message_button")
                 ) {
-                    Icon(Icons.Filled.ScheduleSend, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.AutoMirrored.Filled.ScheduleSend, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Schedule")
                 }
@@ -410,7 +410,7 @@ fun ScheduledMessagesBanner(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Icon(
-                imageVector = Icons.Filled.ScheduleSend,
+                imageVector = Icons.AutoMirrored.Filled.ScheduleSend,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onTertiaryContainer,
                 modifier = Modifier.size(18.dp)
@@ -488,7 +488,7 @@ fun ScheduledMessagesQueueSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Filled.ScheduleSend,
+                    imageVector = Icons.AutoMirrored.Filled.ScheduleSend,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary
                 )

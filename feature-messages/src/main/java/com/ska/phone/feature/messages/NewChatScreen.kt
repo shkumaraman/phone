@@ -70,7 +70,7 @@ import com.ska.phone.core.telecom.ContactPhotoCache
 import com.ska.phone.core.telecom.DeviceContact
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import kotlinx.coroutines.delay
-import kotlin.math.abs
+import com.ska.phone.core.telecom.safePositiveHashIndex
 
 @Composable
 fun NewChatScreen(
@@ -364,7 +364,7 @@ fun NewChatScreen(
                 }
             } else {
                 groupedContacts.forEach { (letter, group) ->
-                    item(key = "new_chat_header_$letter") {
+                    item(key = "new_chat_header_$letter", contentType = "header") {
                         Text(
                             text = letter,
                             style = MaterialTheme.typography.titleSmall,
@@ -375,7 +375,8 @@ fun NewChatScreen(
                     }
                     itemsIndexed(
                         items = group,
-                        key = { _, contact -> "nc_${contact.id}" }
+                        key = { _, contact -> "nc_${contact.id}" },
+                        contentType = { _, _ -> "contact" }
                     ) { index, contact ->
                         val primaryNumber = contact.numbers.firstOrNull()?.number.orEmpty()
                         val shape = newChatGroupedShape(index, group.size)
@@ -438,6 +439,15 @@ private fun newChatGroupedShape(index: Int, count: Int): RoundedCornerShape {
     }
 }
 
+private val NewChatAvatarPalette = listOf(
+    Color(0xFF006B5E) to Color(0xFF9EF2E4),
+    Color(0xFF2B5EA7) to Color(0xFFD3E3FD),
+    Color(0xFF8C4A32) to Color(0xFFFFDBCF),
+    Color(0xFF006A6A) to Color(0xFFA0F0F0),
+    Color(0xFF8E24AA) to Color(0xFFF3D5FA),
+    Color(0xFF7B5800) to Color(0xFFFFDF9B)
+)
+
 @Composable
 internal fun RecipientAvatar(
     name: String,
@@ -456,18 +466,10 @@ internal fun RecipientAvatar(
     }
 
     val usePersonIcon = remember(name) { shouldUsePersonAvatar(name) }
-    val palette = listOf(
-        Color(0xFF006B5E) to Color(0xFF9EF2E4),
-        Color(0xFF2B5EA7) to Color(0xFFD3E3FD),
-        Color(0xFF8C4A32) to Color(0xFFFFDBCF),
-        Color(0xFF006A6A) to Color(0xFFA0F0F0),
-        Color(0xFF8E24AA) to Color(0xFFF3D5FA),
-        Color(0xFF7B5800) to Color(0xFFFFDF9B)
-    )
     val (fg, bg) = if (usePersonIcon) {
         MaterialTheme.colorScheme.onSurfaceVariant to MaterialTheme.colorScheme.surfaceContainerHighest
     } else {
-        palette[abs(name.hashCode()) % palette.size]
+        NewChatAvatarPalette[safePositiveHashIndex(name, NewChatAvatarPalette.size)]
     }
     val initial = name.trim().firstOrNull()?.uppercase() ?: ""
 

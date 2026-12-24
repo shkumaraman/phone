@@ -431,7 +431,7 @@ fun ContactsScreen(
                     }
                 } else {
                     groupedContacts.forEach { (letter, group) ->
-                        item(key = "header_$letter") {
+                        item(key = "header_$letter", contentType = "header") {
                             Text(
                                 text = letter,
                                 style = MaterialTheme.typography.titleSmall,
@@ -442,7 +442,8 @@ fun ContactsScreen(
                         }
                         itemsIndexed(
                             items = group,
-                            key = { _, contact -> "${letter}_${contact.id}" }
+                            key = { _, contact -> "${letter}_${contact.id}" },
+                            contentType = { _, _ -> "contact" }
                         ) { index, contact ->
                             val shape = groupedCardShape(index, group.size)
                             Surface(

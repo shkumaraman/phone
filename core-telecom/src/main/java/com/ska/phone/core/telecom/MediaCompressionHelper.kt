@@ -28,20 +28,17 @@ data class CompressedMediaResult(
 )
 
 object MediaCompressionHelper {
-    private const val CAMERA_DIR = "camera_captures"
-    private const val MMS_OUTBOX_DIR = "mms_outbox"
-    private const val MEDIA_DIR = "media_messages"
 
     fun fileProviderAuthority(context: Context): String = "${context.packageName}.fileprovider"
 
     fun createCameraCaptureUri(context: Context): Uri {
-        val dir = File(context.cacheDir, CAMERA_DIR).apply { mkdirs() }
+        val dir = AppStorageDirs.cameraCapturesDir(context)
         val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
         return FileProvider.getUriForFile(context, fileProviderAuthority(context), file)
     }
 
     fun createMmsPduFile(context: Context): Pair<File, Uri> {
-        val dir = File(context.cacheDir, MMS_OUTBOX_DIR).apply { mkdirs() }
+        val dir = AppStorageDirs.mmsOutboxDir(context)
         val file = File(dir, "send_${UUID.randomUUID()}.mms")
         val uri = FileProvider.getUriForFile(context, fileProviderAuthority(context), file)
         return file to uri
@@ -94,7 +91,7 @@ object MediaCompressionHelper {
             if (oriented !== decoded) oriented.recycle()
             decoded.recycle()
 
-            val dir = File(context.filesDir, MEDIA_DIR).apply { mkdirs() }
+            val dir = AppStorageDirs.mediaImagesDir(context)
             val outFile = File(dir, "img_${UUID.randomUUID()}.jpg")
             FileOutputStream(outFile).use { fos ->
                 fos.write(bytes)
@@ -124,7 +121,7 @@ object MediaCompressionHelper {
             val bytes = Base64.decode(clean, Base64.DEFAULT)
             if (bytes.isEmpty()) return@runCatching null
             val ext = if (mimeType?.contains("png", ignoreCase = true) == true) "png" else "jpg"
-            val dir = File(context.filesDir, MEDIA_DIR).apply { mkdirs() }
+            val dir = AppStorageDirs.mediaImagesDir(context)
             val outFile = File(dir, "rx_${UUID.randomUUID()}.$ext")
             FileOutputStream(outFile).use { fos ->
                 fos.write(bytes)

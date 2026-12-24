@@ -74,6 +74,7 @@ internal fun SmartMessageText(
     onPhoneClick: (String) -> Unit,
     onUrlClick: (String) -> Unit,
     onLongPress: () -> Unit,
+    textScale: Float = 1.0f,
     modifier: Modifier = Modifier
 ) {
     val otpSpan = remember(text, detectedOtp) {
@@ -126,10 +127,22 @@ internal fun SmartMessageText(
     }
 
     var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val baseStyle = MaterialTheme.typography.bodyLarge
+    val safeScale = textScale.coerceIn(1.0f, 2.0f)
+    val scaledStyle = if (safeScale > 1.001f) {
+        val baseFontSize = baseStyle.fontSize
+        val baseLineHeight = baseStyle.lineHeight
+        baseStyle.copy(
+            fontSize = baseFontSize * safeScale,
+            lineHeight = if (baseLineHeight.isSp) baseLineHeight * safeScale else baseFontSize * safeScale * 1.35f
+        )
+    } else {
+        baseStyle
+    }
 
     Text(
         text = annotated,
-        style = MaterialTheme.typography.bodyLarge,
+        style = scaledStyle,
         color = contentColor,
         onTextLayout = { layoutResult = it },
         modifier = modifier.pointerInput(annotated) {
@@ -198,6 +211,7 @@ internal fun OpenGraphLinkPreviewCard(
     preview: LinkPreviewData,
     loadBitmap: suspend (String) -> Bitmap?,
     onOpenUrl: (String) -> Unit,
+    textScale: Float = 1.0f,
     modifier: Modifier = Modifier
 ) {
     var thumbnail by remember(preview.imageUrl) { mutableStateOf<ImageBitmap?>(null) }
@@ -244,9 +258,16 @@ internal fun OpenGraphLinkPreviewCard(
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                val safeScale = textScale.coerceIn(1.0f, 2.0f)
+                val titleStyle = MaterialTheme.typography.titleSmall.let { st ->
+                    if (safeScale > 1.001f) st.copy(fontSize = st.fontSize * (1f + (safeScale - 1f) * 0.6f)) else st
+                }
+                val descStyle = MaterialTheme.typography.bodySmall.let { st ->
+                    if (safeScale > 1.001f) st.copy(fontSize = st.fontSize * (1f + (safeScale - 1f) * 0.6f)) else st
+                }
                 Text(
                     text = preview.title,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = titleStyle,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
@@ -254,7 +275,7 @@ internal fun OpenGraphLinkPreviewCard(
                 if (!preview.description.isNullOrBlank()) {
                     Text(
                         text = preview.description.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
+                        style = descStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis

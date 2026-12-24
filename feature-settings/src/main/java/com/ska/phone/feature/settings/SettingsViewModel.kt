@@ -110,6 +110,7 @@ class SettingsViewModel @Inject constructor(
                     permissions = perms
                 )
             }
+            webRtcCoordinator.syncSimIdentities()
         }
     }
 
@@ -123,6 +124,14 @@ class SettingsViewModel @Inject constructor(
 
     fun setDefaultSmsSim(subscriptionId: Int) {
         viewModelScope.launch { preferencesDataStore.setDefaultSmsSimId(subscriptionId) }
+    }
+
+    fun setDefaultDisappearingSeconds(seconds: Long) {
+        viewModelScope.launch {
+            preferencesDataStore.setDefaultDisappearingSeconds(seconds)
+            val label = com.ska.phone.core.webrtc.PhoneStorageHelper.formatDisappearingDuration(seconds)
+            _uiState.update { it.copy(statusMessage = "Default disappearing messages: $label") }
+        }
     }
 
     fun regenerateVirtualNumber() {

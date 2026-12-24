@@ -1,10 +1,16 @@
 package com.ska.phone.core.telecom
 
+import android.os.Build
+import android.os.OutcomeReceiver
 import android.telecom.Call
 import android.telecom.CallAudioState
+import android.telecom.CallEndpoint
+import android.telecom.CallEndpointException
 import android.telecom.InCallService
+import androidx.annotation.RequiresApi
 
 class PhoneInCallService : InCallService() {
+    private var latestEndpoints: List<Any> = emptyList()
     private val serviceCallCallback = object : Call.Callback() {
         override fun onStateChanged(call: Call, state: Int) {
             updateNotificationForCall(call, state, launchIfRinging = false)
@@ -94,9 +100,53 @@ class PhoneInCallService : InCallService() {
         }
     }
 
+    @Suppress("DEPRECATION")
     @Deprecated("Deprecated in Java")
     override fun onCallAudioStateChanged(audioState: CallAudioState) {
         super.onCallAudioStateChanged(audioState)
-        CallSessionBridge.onAudioStateChanged(audioState)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            CallSessionBridge.onAudioStateChanged(audioState)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    override fun onCallEndpointChanged(callEndpoint: CallEndpoint) {
+        super.onCallEndpointChanged(callEndpoint)
+        CallSessionBridge.onAudioEndpointChanged(
+            isSpeaker = callEndpoint.endpointType == CallEndpoint.TYPE_SPEAKER
+        )
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    override fun onAvailableCallEndpointsChanged(availableEndpoints: List<CallEndpoint>) {
+        super.onAvailableCallEndpointsChanged(availableEndpoints)
+        latestEndpoints = availableEndpoints
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    override fun onMuteStateChanged(isMuted: Boolean) {
+        super.onMuteStateChanged(isMuted)
+        CallSessionBridge.onMuteEndpointChanged(isMuted)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    fun switchSpeakerEndpoint(speaker: Boolean): Boolean {
+        val endpoints = latestEndpoints.filterIsInstance<CallEndpoint>()
+        val target = if (speaker) {
+            endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_SPEAKER }
+        } else {
+            endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_WIRED_HEADSET }
+                ?: endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_BLUETOOTH }
+                ?: endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_EARPIECE }
+        } ?: return false
+        requestCallEndpointChange(
+            target,
+            mainExecutor,
+            object : OutcomeReceiver<Void, CallEndpointException> {
+                override fun onResult(result: Void?) = Unit
+                override fun onError(error: CallEndpointException) = Unit
+            }
+        )
+        return true
     }
 }

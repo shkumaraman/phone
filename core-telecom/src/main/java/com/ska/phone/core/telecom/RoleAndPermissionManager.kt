@@ -32,6 +32,9 @@ class RoleAndPermissionManager @Inject constructor(
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.CAMERA
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            list.add(Manifest.permission.READ_PHONE_NUMBERS)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             list.add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -117,6 +120,16 @@ class RoleAndPermissionManager @Inject constructor(
                 isGranted(Manifest.permission.CAMERA)
             )
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            items.add(
+                PermissionStatusItem(
+                    Manifest.permission.READ_PHONE_NUMBERS,
+                    "Read Phone Numbers",
+                    "Auto-detect your SIM numbers for online VoIP & SMSIP",
+                    isGranted(Manifest.permission.READ_PHONE_NUMBERS)
+                )
+            )
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             items.add(
                 PermissionStatusItem(

@@ -30,6 +30,8 @@ class PhoneFirebaseMessagingService : FirebaseMessagingService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
     override fun onNewToken(token: String) {
         super.onNewToken(token)
         webRtcCoordinator.updateFcmToken(token)
@@ -43,33 +45,52 @@ class PhoneFirebaseMessagingService : FirebaseMessagingService() {
         when (type) {
             "incoming_call", "call_offer" -> {
                 val from = data["from"].orEmpty().ifBlank { data["from_number"].orEmpty() }
+                val to = data["to"].orEmpty()
                 val isVideo = data["video"].equals("true", ignoreCase = true)
                 webRtcCoordinator.reconnect()
-                postIncomingCallNotification(from, isVideo)
+                postIncomingCallNotification(from, to, isVideo)
             }
             "chat_message" -> {
                 val id = data["id"].orEmpty()
                 val from = data["from"].orEmpty().ifBlank { data["from_number"].orEmpty() }
+                val to = data["to"].orEmpty()
                 val body = data["body"].orEmpty()
                 val timestamp = data["timestamp"]?.toLongOrNull() ?: System.currentTimeMillis()
                 val mediaBase64 = data["media_base64"]
                 val mediaMimeType = data["media_mime_type"]
+                val photoTimerMode = data["photo_timer_mode"]
+                val disappearingTtl = data["disappearing_ttl_seconds"]?.toLongOrNull() ?: 0L
                 serviceScope.launch {
                     webRtcCoordinator.handleFcmChatMessage(
                         id = id,
                         fromNumber = from,
+                        toNumber = to,
                         body = body,
                         timestampMillis = timestamp,
                         mediaBase64 = mediaBase64,
-                        mediaMimeType = mediaMimeType
+                        mediaMimeType = mediaMimeType,
+                        photoTimerModeRaw = photoTimerMode,
+                        disappearingTtlSeconds = disappearingTtl
                     )
                 }
+                val isTimedPhoto = !mediaBase64.isNullOrBlank() || !mediaMimeType.isNullOrBlank()
                 val preview = when {
-                    !mediaBase64.isNullOrBlank() && body.isNotBlank() -> "Photo · $body"
-                    !mediaBase64.isNullOrBlank() -> "Photo"
+                    isTimedPhoto && photoTimerMode.equals("ONCE", ignoreCase = true) -> "View-once photo"
+                    isTimedPhoto && photoTimerMode.equals("SEC_10", ignoreCase = true) -> "Timed photo (10s)"
+                    isTimedPhoto && photoTimerMode.equals("SEC_30", ignoreCase = true) -> "Timed photo (30s)"
+                    isTimedPhoto && body.isNotBlank() -> "Photo · $body"
+                    isTimedPhoto -> "Photo"
                     else -> body.ifBlank { "New SMSIP message" }
                 }
                 postMessageNotification(from, preview, body)
+            }
+            "delete_message" -> {
+                val id = data["id"].orEmpty()
+                if (id.isNotBlank()) {
+                    serviceScope.launch {
+                        webRtcCoordinator.handleFcmDeleteMessage(id)
+                    }
+                }
             }
             "voicemail" -> {
                 val from = data["from"].orEmpty().ifBlank { data["from_number"].orEmpty() }
@@ -107,12 +128,17 @@ class PhoneFirebaseMessagingService : FirebaseMessagingService() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun postIncomingCallNotification(fromNumber: String, isVideo: Boolean) {
+    private fun postIncomingCallNotification(fromNumber: String, toNumber: String, isVideo: Boolean) {
         if (!canPostNotifications()) return
         val displayFrom = if (fromNumber.isNotBlank()) {
             IndianVirtualNumberGenerator.formatDisplay(fromNumber)
         } else {
             "Unknown caller"
+        }
+        val contentText = if (toNumber.isNotBlank()) {
+            "$displayFrom · Via ${IndianVirtualNumberGenerator.formatDisplay(toNumber)}"
+        } else {
+            displayFrom
         }
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -128,7 +154,7 @@ class PhoneFirebaseMessagingService : FirebaseMessagingService() {
         val notification = NotificationCompat.Builder(this, "phone_incoming_calls")
             .setSmallIcon(android.R.drawable.sym_call_incoming)
             .setContentTitle(if (isVideo) "Incoming Video Call" else "Incoming VoIP Call")
-            .setContentText(displayFrom)
+            .setContentText(contentText)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setAutoCancel(true)

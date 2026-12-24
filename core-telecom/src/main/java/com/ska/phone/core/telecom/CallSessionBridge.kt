@@ -130,6 +130,7 @@ object CallSessionBridge {
         }
     }
 
+    @Suppress("DEPRECATION")
     fun onAudioStateChanged(audioState: CallAudioState) {
         _callState.update {
             it.copy(
@@ -137,6 +138,14 @@ object CallSessionBridge {
                 isSpeaker = audioState.route == CallAudioState.ROUTE_SPEAKER
             )
         }
+    }
+
+    fun onAudioEndpointChanged(isSpeaker: Boolean) {
+        _callState.update { it.copy(isSpeaker = isSpeaker) }
+    }
+
+    fun onMuteEndpointChanged(isMuted: Boolean) {
+        _callState.update { it.copy(isMuted = isMuted) }
     }
 
     fun currentCallState(call: Call): Int {
@@ -260,8 +269,17 @@ object CallSessionBridge {
 
     @Suppress("DEPRECATION")
     fun toggleSpeaker(speaker: Boolean) {
-        val route = if (speaker) CallAudioState.ROUTE_SPEAKER else CallAudioState.ROUTE_EARPIECE
-        runCatching { serviceRef?.get()?.setAudioRoute(route) }
+        val service = serviceRef?.get()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && service is PhoneInCallService) {
+            val switched = runCatching { service.switchSpeakerEndpoint(speaker) }.getOrDefault(false)
+            if (!switched) {
+                val route = if (speaker) CallAudioState.ROUTE_SPEAKER else CallAudioState.ROUTE_EARPIECE
+                runCatching { service.setAudioRoute(route) }
+            }
+        } else {
+            val route = if (speaker) CallAudioState.ROUTE_SPEAKER else CallAudioState.ROUTE_EARPIECE
+            runCatching { service?.setAudioRoute(route) }
+        }
         _callState.update { it.copy(isSpeaker = speaker) }
     }
 

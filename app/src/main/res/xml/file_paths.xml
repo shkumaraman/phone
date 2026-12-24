@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <cache-path
-        name="camera_captures"
-        path="camera_captures/" />
-    <cache-path
-        name="mms_outbox"
-        path="mms_outbox/" />
     <files-path
-        name="media_messages"
-        path="media_messages/" />
-    <files-path
-        name="call_recordings"
-        path="call_recordings/" />
+        name="internal_files"
+        path="." />
     <cache-path
-        name="shared_vcards"
-        path="shared_vcards/" />
+        name="internal_cache"
+        path="." />
+    <external-files-path
+        name="external_data_files"
+        path="." />
+    <external-cache-path
+        name="external_data_cache"
+        path="." />
+    <external-media-path
+        name="external_media_files"
+        path="." />
 </paths>

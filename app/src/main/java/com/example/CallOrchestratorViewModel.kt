@@ -91,7 +91,13 @@ class CallOrchestratorViewModel @Inject constructor(
                     VoipCallPhase.IDLE -> CallPhase.IDLE
                 },
                 channel = CallChannel.VOIP,
-                simSlotLabel = if (voipCall.isVideoCall) "Video Call" else "VoIP Call",
+                simSlotLabel = buildString {
+                    append(if (voipCall.isVideoCall) "Video Call" else "VoIP Call")
+                    if (!voipCall.receivedViaLine.isNullOrBlank()) {
+                        append(" · on ")
+                        append(voipCall.receivedViaLine)
+                    }
+                },
                 remoteNumber = voipCall.peerNumber,
                 remoteName = voipCall.peerName,
                 isMuted = voipCall.isMuted,
@@ -147,10 +153,17 @@ class CallOrchestratorViewModel @Inject constructor(
                 }
                 when (voip.phase) {
                     VoipCallPhase.RINGING_INCOMING -> {
+                        val incomingSub = buildString {
+                            append(if (voip.isVideoCall) "Incoming Video Call" else "Incoming VoIP Call")
+                            if (!voip.receivedViaLine.isNullOrBlank()) {
+                                append(" · on ")
+                                append(voip.receivedViaLine)
+                            }
+                        }
                         CallForegroundService.startIncoming(
                             context = context,
                             title = title,
-                            subtitle = if (voip.isVideoCall) "Incoming Video Call" else "Incoming VoIP Call",
+                            subtitle = incomingSub,
                             isVideo = voip.isVideoCall,
                             isVoip = true,
                             launchScreen = true
@@ -198,6 +211,10 @@ class CallOrchestratorViewModel @Inject constructor(
     }
 
     fun getEglBaseContext(): EglBase.Context? = webRtcCoordinator.getEglBaseContext()
+
+    fun syncSimIdentities() {
+        webRtcCoordinator.syncSimIdentities()
+    }
 
     fun placeSimCall(number: String, subscriptionId: Int?) {
         viewModelScope.launch {

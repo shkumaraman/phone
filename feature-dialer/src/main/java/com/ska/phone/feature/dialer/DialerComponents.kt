@@ -85,7 +85,7 @@ import com.ska.phone.core.telecom.ContactPhotoCache
 import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
-import kotlin.math.abs
+import com.ska.phone.core.telecom.safePositiveHashIndex
 
 const val SUPPORT_EMAIL = "kumarsharma2580@gmail.com"
 const val APP_VERSION_NAME = "1.0"
@@ -517,6 +517,15 @@ fun groupedCardShape(index: Int, count: Int): RoundedCornerShape {
     }
 }
 
+private val DialerAvatarPalette = listOf(
+    Color(0xFF006B5E) to Color(0xFF9EF2E4),
+    Color(0xFF2B5EA7) to Color(0xFFD3E3FD),
+    Color(0xFF8C4A32) to Color(0xFFFFDBCF),
+    Color(0xFF006A6A) to Color(0xFFA0F0F0),
+    Color(0xFF8E24AA) to Color(0xFFF3D5FA),
+    Color(0xFF7B5800) to Color(0xFFFFDF9B)
+)
+
 @Composable
 fun AvatarCircle(
     name: String,
@@ -536,19 +545,11 @@ fun AvatarCircle(
     }
 
     val usePersonIcon = remember(name) { shouldUsePersonAvatar(name) }
-    val palette = listOf(
-        Color(0xFF006B5E) to Color(0xFF9EF2E4),
-        Color(0xFF2B5EA7) to Color(0xFFD3E3FD),
-        Color(0xFF8C4A32) to Color(0xFFFFDBCF),
-        Color(0xFF006A6A) to Color(0xFFA0F0F0),
-        Color(0xFF8E24AA) to Color(0xFFF3D5FA),
-        Color(0xFF7B5800) to Color(0xFFFFDF9B)
-    )
-    val index = abs(name.hashCode()) % palette.size
+    val index = safePositiveHashIndex(name, DialerAvatarPalette.size)
     val (fg, bg) = if (usePersonIcon) {
         MaterialTheme.colorScheme.onSurfaceVariant to MaterialTheme.colorScheme.surfaceContainerHighest
     } else {
-        palette[index]
+        DialerAvatarPalette[index]
     }
     val initial = name.trim().firstOrNull()?.uppercase() ?: ""
 

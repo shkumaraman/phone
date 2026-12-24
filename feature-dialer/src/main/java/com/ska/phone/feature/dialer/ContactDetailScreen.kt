@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.automirrored.filled.Notes
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
@@ -49,12 +50,12 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material.icons.outlined.Settings
@@ -69,6 +70,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -103,6 +105,7 @@ import com.ska.phone.core.telecom.VCardHelper
 import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.CallRecordingEntity
 import com.ska.phone.core.webrtc.CallRecordingPlaybackState
+import com.ska.phone.core.webrtc.PhoneStorageHelper
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -156,6 +159,7 @@ fun ContactDetailScreen(
     onSeekRecording: (String, Int) -> Unit = { _, _ -> },
     onDeleteRecording: (CallRecordingEntity) -> Unit = {},
     createRecordingShareIntent: (CallRecordingEntity) -> Intent? = { null },
+    onSetDisappearingDuration: (Long?) -> Unit = {},
     onMessageToast: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -165,6 +169,7 @@ fun ContactDetailScreen(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showShareMenu by remember { mutableStateOf(false) }
     var showCopyMoveDialog by remember { mutableStateOf(false) }
+    var showDisappearingDialog by remember { mutableStateOf(false) }
     var showAllActivity by remember { mutableStateOf(false) }
     var smsHintDismissed by remember { mutableStateOf(false) }
     var expandedAppId by remember { mutableStateOf<String?>(null) }
@@ -850,6 +855,47 @@ fun ContactDetailScreen(
                 }
             }
 
+            if (primaryNumber.isNotBlank()) {
+                val disappearingLabel = if (detailContext.disappearingOverrideSeconds == null) {
+                    "Default (${PhoneStorageHelper.formatDisappearingDuration(detailContext.defaultDisappearingSeconds)})"
+                } else {
+                    PhoneStorageHelper.formatDisappearingDuration(detailContext.disappearingOverrideSeconds)
+                }
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable { showDisappearingDialog = true }
+                        .testTag("contact_detail_disappearing_button"),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(20.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Timer,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Disappearing messages",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "$disappearingLabel · Local SMSIP timer",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -907,6 +953,59 @@ fun ContactDetailScreen(
         }
 
         Spacer(modifier = Modifier.height(28.dp))
+    }
+
+    if (showDisappearingDialog) {
+        val options = listOf<Pair<Long?, String>>(
+            null to "Use default (${PhoneStorageHelper.formatDisappearingDuration(detailContext.defaultDisappearingSeconds)})",
+            0L to "Off",
+            3600L to "1 hour",
+            86400L to "24 hours",
+            604800L to "7 days",
+            7776000L to "90 days"
+        )
+        AlertDialog(
+            onDismissRequest = { showDisappearingDialog = false },
+            title = { Text("Disappearing messages") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Applies locally to new SMSIP messages in this chat.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    options.forEach { (duration, label) ->
+                        val selected = detailContext.disappearingOverrideSeconds == duration
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onSetDisappearingDuration(duration)
+                                    showDisappearingDialog = false
+                                }
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = {
+                                    onSetDisappearingDuration(duration)
+                                    showDisappearingDialog = false
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(label, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDisappearingDialog = false }) { Text("Close") }
+            }
+        )
     }
 
     if (showCopyMoveDialog) {
@@ -1240,7 +1339,7 @@ private fun ConnectedAppExpandableRow(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.OpenInNew,
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                             contentDescription = app.appName,
                             tint = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.size(18.dp)
@@ -1286,7 +1385,7 @@ private fun ConnectedAppExpandableRow(
                                 ConnectedAppActionType.MESSAGE -> Icons.AutoMirrored.Filled.Message
                                 ConnectedAppActionType.VOICE -> Icons.Filled.Call
                                 ConnectedAppActionType.VIDEO -> Icons.Filled.Videocam
-                                ConnectedAppActionType.OPEN -> Icons.Filled.OpenInNew
+                                ConnectedAppActionType.OPEN -> Icons.AutoMirrored.Filled.OpenInNew
                             }
                             Surface(
                                 onClick = { onLaunchAction(action) },

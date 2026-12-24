@@ -33,6 +33,16 @@ data class RegisterNumberRequest(
     @Json(name = "virtual_number") val virtualNumber: String,
     @Json(name = "device_id") val deviceId: String,
     @Json(name = "fcm_token") val fcmToken: String? = null,
+    @Json(name = "replace_existing") val replaceExisting: Boolean = false,
+    @Json(name = "sim_numbers") val simNumbers: List<String> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class RegisterAliasesRequest(
+    @Json(name = "virtual_number") val virtualNumber: String,
+    @Json(name = "device_id") val deviceId: String,
+    @Json(name = "sim_numbers") val simNumbers: List<String> = emptyList(),
+    @Json(name = "fcm_token") val fcmToken: String? = null,
     @Json(name = "replace_existing") val replaceExisting: Boolean = false
 )
 
@@ -43,7 +53,9 @@ data class RegisterNumberResponse(
     val registered: Boolean = true,
     val active: Boolean = true,
     val restored: Boolean = false,
-    @Json(name = "deactivated_numbers") val deactivatedNumbers: List<String> = emptyList()
+    @Json(name = "deactivated_numbers") val deactivatedNumbers: List<String> = emptyList(),
+    @Json(name = "registered_sim_numbers") val registeredSimNumbers: List<String> = emptyList(),
+    @Json(name = "rejected_sim_numbers") val rejectedSimNumbers: List<String> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -80,7 +92,9 @@ data class SendMessageRestRequest(
     val body: String,
     val timestamp: Long,
     @Json(name = "media_base64") val mediaBase64: String? = null,
-    @Json(name = "media_mime_type") val mediaMimeType: String? = null
+    @Json(name = "media_mime_type") val mediaMimeType: String? = null,
+    @Json(name = "photo_timer_mode") val photoTimerMode: String = "ALWAYS",
+    @Json(name = "disappearing_ttl_seconds") val disappearingTtlSeconds: Long = 0L
 )
 
 @JsonClass(generateAdapter = true)
@@ -91,7 +105,26 @@ data class PendingMessageDto(
     val body: String,
     val timestamp: Long,
     @Json(name = "media_base64") val mediaBase64: String? = null,
-    @Json(name = "media_mime_type") val mediaMimeType: String? = null
+    @Json(name = "media_mime_type") val mediaMimeType: String? = null,
+    @Json(name = "photo_timer_mode") val photoTimerMode: String = "ALWAYS",
+    @Json(name = "disappearing_ttl_seconds") val disappearingTtlSeconds: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class DeleteMessageRequest(
+    @Json(name = "message_id") val messageId: String,
+    @Json(name = "from_number") val fromNumber: String,
+    @Json(name = "to_number") val toNumber: String,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+@JsonClass(generateAdapter = true)
+data class PendingDeleteDto(
+    val type: String = "delete_message",
+    val id: String,
+    val from: String = "",
+    val to: String = "",
+    val timestamp: Long = 0L
 )
 
 @JsonClass(generateAdapter = true)
@@ -109,6 +142,8 @@ data class SignalingEnvelope(
     val video: Boolean = false,
     @Json(name = "media_base64") val mediaBase64: String? = null,
     @Json(name = "media_mime_type") val mediaMimeType: String? = null,
+    @Json(name = "photo_timer_mode") val photoTimerMode: String? = null,
+    @Json(name = "disappearing_ttl_seconds") val disappearingTtlSeconds: Long? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 

@@ -214,6 +214,52 @@ fun List<DeviceContact>.findByPhoneNumber(number: String): DeviceContact? {
     return matches.firstOrNull { !it.photoUri.isNullOrBlank() } ?: matches.firstOrNull()
 }
 
+class ContactPhoneIndex(contacts: List<DeviceContact>) {
+    private val byExactNormalized = HashMap<String, MutableList<DeviceContact>>(contacts.size)
+    private val byLast7 = HashMap<String, MutableList<DeviceContact>>(contacts.size)
+
+    init {
+        for (contact in contacts) {
+            for (labeled in contact.numbers) {
+                val norm = normalizePhoneNumber(labeled.number)
+                if (norm.isEmpty()) continue
+                byExactNormalized.getOrPut(norm) { ArrayList(2) }.add(contact)
+                val digits = norm.filter { it.isDigit() }
+                if (digits.length >= 7) {
+                    byLast7.getOrPut(digits.takeLast(7)) { ArrayList(2) }.add(contact)
+                }
+            }
+        }
+    }
+
+    fun find(number: String): DeviceContact? {
+        if (number.isBlank()) return null
+        val norm = normalizePhoneNumber(number)
+        if (norm.isEmpty()) return null
+        val digits = norm.filter { it.isDigit() }
+        val candidates = if (digits.length >= 7) {
+            byLast7[digits.takeLast(7)]
+        } else {
+            byExactNormalized[norm]
+        } ?: return null
+
+        var firstMatch: DeviceContact? = null
+        for (contact in candidates) {
+            val matched = contact.numbers.any { phoneNumbersMatch(it.number, norm) }
+            if (matched) {
+                if (!contact.photoUri.isNullOrBlank()) return contact
+                if (firstMatch == null) firstMatch = contact
+            }
+        }
+        return firstMatch
+    }
+}
+
+fun safePositiveHashIndex(value: String, bucketCount: Int): Int {
+    if (bucketCount <= 0) return 0
+    return (value.hashCode() and 0x7fffffff) % bucketCount
+}
+
 fun shouldUsePersonAvatar(name: String): Boolean {
     val firstChar = name.trim().firstOrNull() ?: return true
     return firstChar == '+' || firstChar.isDigit() || !firstChar.isLetter()

@@ -1,9 +1,14 @@
 package com.ska.phone.feature.messages
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
+import android.view.WindowManager
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,20 +32,24 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -53,12 +63,16 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.ska.phone.core.telecom.MediaCompressionHelper
+import com.ska.phone.core.webrtc.PhotoTimerMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -196,6 +210,7 @@ internal fun AttachmentPreviewStrip(
     attachment: PendingMediaAttachment?,
     isCompressing: Boolean,
     modeLabel: String,
+    photoTimerBadge: String? = null,
     onRemove: () -> Unit
 ) {
     Surface(
@@ -251,7 +266,11 @@ internal fun AttachmentPreviewStrip(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Ready to send via $modeLabel",
+                        text = if (photoTimerBadge != null) {
+                            "Ready to send via $modeLabel · $photoTimerBadge"
+                        } else {
+                            "Ready to send via $modeLabel"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -310,7 +329,10 @@ internal fun InlineBubbleImage(
 internal fun FullScreenImageViewerDialog(
     uriString: String,
     mimeType: String,
+    photoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS,
+    consumeOnFinish: Boolean = false,
     onDismiss: () -> Unit,
+    onExpirePhoto: () -> Unit = {},
     onShareError: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -319,10 +341,80 @@ internal fun FullScreenImageViewerDialog(
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
 
+    val isProtected = photoTimerMode != PhotoTimerMode.ALWAYS
+    val totalDurationMs = photoTimerMode.durationSeconds * 1000L
+    var countdownProgress by remember(uriString, photoTimerMode) { mutableFloatStateOf(1f) }
+    var remainingSeconds by remember(uriString, photoTimerMode) { mutableIntStateOf(photoTimerMode.durationSeconds) }
+    var expirationDispatched by remember(uriString, photoTimerMode) { mutableStateOf(false) }
+
+    val dispatchExpireOnce: () -> Unit = {
+        if (consumeOnFinish && !expirationDispatched) {
+            expirationDispatched = true
+            onExpirePhoto()
+        }
+    }
+
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (photoTimerMode == PhotoTimerMode.ONCE) {
+                dispatchExpireOnce()
+            }
+            onDismiss()
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        val dialogView = LocalView.current
+        val hostActivity = remember(context) { context.findActivity() }
+
+        DisposableEffect(isProtected, dialogView, hostActivity) {
+            if (!isProtected) {
+                onDispose {}
+            } else {
+                val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+                val activityWindow = hostActivity?.window
+                val dialogHadSecure = dialogWindow != null &&
+                    (dialogWindow.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+                val activityHadSecure = activityWindow != null &&
+                    (activityWindow.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+                dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                activityWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                onDispose {
+                    if (!dialogHadSecure) {
+                        dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                    if (!activityHadSecure) {
+                        activityWindow?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                }
+            }
+        }
+
+        if (photoTimerMode == PhotoTimerMode.ONCE && consumeOnFinish) {
+            DisposableEffect(uriString, photoTimerMode) {
+                onDispose {
+                    dispatchExpireOnce()
+                }
+            }
+        }
+
+        if (totalDurationMs > 0L) {
+            LaunchedEffect(uriString, photoTimerMode) {
+                val startMs = SystemClock.elapsedRealtime()
+                while (true) {
+                    val elapsed = SystemClock.elapsedRealtime() - startMs
+                    val remaining = (totalDurationMs - elapsed).coerceAtLeast(0L)
+                    countdownProgress = remaining.toFloat() / totalDurationMs.toFloat()
+                    remainingSeconds = ((remaining + 999L) / 1000L).toInt().coerceAtLeast(0)
+                    if (remaining <= 0L) {
+                        dispatchExpireOnce()
+                        onDismiss()
+                        break
+                    }
+                    delay(40L)
+                }
+            }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -366,49 +458,110 @@ internal fun FullScreenImageViewerDialog(
                 )
             }
 
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
-                    .padding(horizontal = 12.dp, vertical = 20.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .statusBarsPadding()
             ) {
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.5f))
-                        .testTag("viewer_close_button")
-                ) {
-                    Icon(Icons.Filled.Close, contentDescription = "Close viewer", tint = Color.White)
+                if (isProtected) {
+                    LinearProgressIndicator(
+                        progress = { if (photoTimerMode == PhotoTimerMode.ONCE) 1f else countdownProgress },
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.25f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .testTag("timed_photo_progress_bar")
+                    )
                 }
-                IconButton(
-                    onClick = {
-                        val shareUri = MediaCompressionHelper.toShareableUri(context, uriString)
-                        if (shareUri != null) {
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = mimeType
-                                putExtra(Intent.EXTRA_STREAM, shareUri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            runCatching {
-                                context.startActivity(Intent.createChooser(shareIntent, "Share image"))
-                            }.onFailure {
-                                onShareError("Unable to share image")
-                            }
-                        } else {
-                            onShareError("Image file not found")
-                        }
-                    },
+
+                Row(
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.5f))
-                        .testTag("viewer_share_button")
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Filled.Share, contentDescription = "Share image", tint = Color.White)
+                    IconButton(
+                        onClick = {
+                            if (photoTimerMode == PhotoTimerMode.ONCE) {
+                                dispatchExpireOnce()
+                            }
+                            onDismiss()
+                        },
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.5f))
+                            .testTag("viewer_close_button")
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close viewer", tint = Color.White)
+                    }
+
+                    if (isProtected) {
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.testTag("timed_photo_viewer_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Lock,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = when (photoTimerMode) {
+                                        PhotoTimerMode.ONCE -> "View once · Screenshot blocked"
+                                        else -> "${remainingSeconds}s · Screenshot blocked"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    } else {
+                        IconButton(
+                            onClick = {
+                                val shareUri = MediaCompressionHelper.toShareableUri(context, uriString)
+                                if (shareUri != null) {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = mimeType
+                                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share image"))
+                                    }.onFailure {
+                                        onShareError("Unable to share image")
+                                    }
+                                } else {
+                                    onShareError("Image file not found")
+                                }
+                            },
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.5f))
+                                .testTag("viewer_share_button")
+                        ) {
+                            Icon(Icons.Filled.Share, contentDescription = "Share image", tint = Color.White)
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? {
+    return when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
     }
 }

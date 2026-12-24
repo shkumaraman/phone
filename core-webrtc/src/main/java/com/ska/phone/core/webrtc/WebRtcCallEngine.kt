@@ -52,6 +52,7 @@ interface WebRtcCallEngine {
     val events: SharedFlow<WebRtcEngineEvent>
     val localVideoTrack: StateFlow<VideoTrack?>
     val remoteVideoTrack: StateFlow<VideoTrack?>
+    val isDataChannelOpen: StateFlow<Boolean>
     fun getEglBaseContext(): EglBase.Context?
     fun setIceServers(servers: List<PeerConnection.IceServer>)
     fun createOffer(withVideo: Boolean = false)
@@ -80,6 +81,9 @@ class StreamWebRtcCallEngine @Inject constructor(
 
     private val _remoteVideoTrack = MutableStateFlow<VideoTrack?>(null)
     override val remoteVideoTrack: StateFlow<VideoTrack?> = _remoteVideoTrack.asStateFlow()
+
+    private val _isDataChannelOpen = MutableStateFlow(false)
+    override val isDataChannelOpen: StateFlow<Boolean> = _isDataChannelOpen.asStateFlow()
 
     private val audioManager: AudioManager?
         get() = context.getSystemService(AudioManager::class.java)
@@ -174,7 +178,11 @@ class StreamWebRtcCallEngine @Inject constructor(
         }
     }
 
-    private fun ensurePeerConnection(withVideo: Boolean, observerGen: Long): PeerConnection? {
+    private fun ensurePeerConnection(
+        withVideo: Boolean,
+        observerGen: Long,
+        createDataChannel: Boolean
+    ): PeerConnection? {
         currentWithVideo = withVideo
         peerConnection?.let {
             if (withVideo && videoTrack == null && hasCameraPermission()) {
@@ -270,9 +278,11 @@ class StreamWebRtcCallEngine @Inject constructor(
             attachLocalVideoTrack(pc)
         }
 
-        val channel = pc.createDataChannel("phone_chat", DataChannel.Init())
-        if (channel != null) {
-            attachDataChannel(channel, observerGen)
+        if (createDataChannel) {
+            val channel = pc.createDataChannel("phone_chat", DataChannel.Init())
+            if (channel != null) {
+                attachDataChannel(channel, observerGen)
+            }
         }
 
         return pc
@@ -319,10 +329,16 @@ class StreamWebRtcCallEngine @Inject constructor(
         synchronized(sessionLock) {
             dataChannel = channel
         }
+        _isDataChannelOpen.value = channel.state() == DataChannel.State.OPEN
         channel.registerObserver(
             object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) = Unit
-                override fun onStateChange() = Unit
+                override fun onStateChange() {
+                    val isOpen = sessionActive && !isClosing.get() &&
+                        observerGen == sessionGeneration.get() &&
+                        channel.state() == DataChannel.State.OPEN
+                    _isDataChannelOpen.value = isOpen
+                }
                 override fun onMessage(buffer: DataChannel.Buffer?) {
                     if (!sessionActive || isClosing.get() || observerGen != sessionGeneration.get()) return
                     val data = buffer?.data ?: return
@@ -345,7 +361,7 @@ class StreamWebRtcCallEngine @Inject constructor(
         sessionActive = true
         sessionExecutor.execute {
             if (!sessionActive || gen != sessionGeneration.get()) return@execute
-            val pc = ensurePeerConnection(withVideo, gen) ?: run {
+            val pc = ensurePeerConnection(withVideo, gen, createDataChannel = true) ?: run {
                 if (gen == sessionGeneration.get()) {
                     _events.tryEmit(WebRtcEngineEvent.Error("Could not start WebRTC session."))
                     _events.tryEmit(WebRtcEngineEvent.Disconnected)
@@ -405,7 +421,7 @@ class StreamWebRtcCallEngine @Inject constructor(
         sessionActive = true
         sessionExecutor.execute {
             if (!sessionActive || gen != sessionGeneration.get()) return@execute
-            val pc = ensurePeerConnection(withVideo, gen) ?: run {
+            val pc = ensurePeerConnection(withVideo, gen, createDataChannel = false) ?: run {
                 if (gen == sessionGeneration.get()) {
                     _events.tryEmit(WebRtcEngineEvent.Error("Could not answer WebRTC session."))
                     _events.tryEmit(WebRtcEngineEvent.Disconnected)
@@ -552,6 +568,7 @@ class StreamWebRtcCallEngine @Inject constructor(
         sessionGeneration.incrementAndGet()
         val hadVideo = _localVideoTrack.value != null || _remoteVideoTrack.value != null
         // Clear UI video flows immediately so Compose renderers detach before native disposal
+        _isDataChannelOpen.value = false
         _localVideoTrack.value = null
         _remoteVideoTrack.value = null
 

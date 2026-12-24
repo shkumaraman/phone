@@ -6,8 +6,12 @@ import android.app.NotificationManager
 import android.os.Build
 import com.google.firebase.crashlytics.FirebaseCrashlytics
 import com.google.firebase.messaging.FirebaseMessaging
+import com.ska.phone.core.telecom.AppStorageDirs
 import com.ska.phone.core.webrtc.WebRtcCoordinator
 import dagger.hilt.android.HiltAndroidApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltAndroidApp
@@ -19,9 +23,13 @@ class PhoneApplication : Application() {
         super.onCreate()
         createNotificationChannels()
         configureFirebase()
+        CoroutineScope(Dispatchers.IO).launch {
+            AppStorageDirs.initializeHierarchy(applicationContext)
+        }
         webRtcCoordinator.initialize()
     }
 
+    @Suppress("DEPRECATION")
     private fun configureFirebase() {
         runCatching {
             FirebaseCrashlytics.getInstance().isCrashlyticsCollectionEnabled = true

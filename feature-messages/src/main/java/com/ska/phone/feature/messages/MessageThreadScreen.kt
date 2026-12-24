@@ -5,16 +5,21 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ContentCopy
@@ -51,6 +57,8 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mms
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SimCard
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.TimerOff
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WifiCalling3
 import androidx.compose.material3.AlertDialog
@@ -73,24 +81,35 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import android.graphics.Bitmap
 import com.ska.phone.core.telecom.CallChannel
 import com.ska.phone.core.telecom.MediaCompressionHelper
 import com.ska.phone.core.telecom.SmartMessageParser
 import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.LinkPreviewData
+import com.ska.phone.core.webrtc.PhoneStorageHelper
+import com.ska.phone.core.webrtc.PhotoTimerMode
 import com.ska.phone.core.webrtc.ScheduledMessageStatus
 import com.ska.phone.core.webrtc.network.PeerAvailability
 import java.text.SimpleDateFormat
@@ -107,7 +126,12 @@ fun MessageThreadScreen(
     onAttachImage: (Uri) -> Unit,
     onRemoveAttachment: () -> Unit,
     onSend: (String) -> Unit,
-    onDeleteMessage: (UnifiedMessageItem) -> Unit,
+    onDeleteMessage: (UnifiedMessageItem, Boolean) -> Unit,
+    onCyclePhotoTimerMode: () -> Unit = {},
+    onSelectPhotoTimerMode: (PhotoTimerMode) -> Unit = {},
+    onConsumeTimedPhoto: (String) -> Unit = {},
+    onTextZoomScaleChanged: (Float) -> Unit = {},
+    onTextZoomScaleCommit: (Float) -> Unit = {},
     onSimCall: (String, Int?) -> Unit,
     onVoipCall: (String) -> Unit,
     onVideoCall: (String) -> Unit,
@@ -138,6 +162,10 @@ fun MessageThreadScreen(
     var selectedPhoneNumber by remember { mutableStateOf<String?>(null) }
     var showScheduleSheet by remember { mutableStateOf(false) }
     var showScheduledQueueSheet by remember { mutableStateOf(false) }
+    var localZoomScale by remember(state.activePeerAddress) { mutableFloatStateOf(state.messageTextZoomScale) }
+    LaunchedEffect(state.messageTextZoomScale) {
+        localZoomScale = state.messageTextZoomScale
+    }
     val listState = rememberLazyListState()
     val pendingForThread = remember(state.scheduledMessages, state.activePeerAddress) {
         if (state.activePeerAddress.isBlank()) {
@@ -283,42 +311,111 @@ fun MessageThreadScreen(
             }
         }
 
-        LazyColumn(
-            state = listState,
+        if (state.composerChannel == CallChannel.VOIP && state.activeDisappearingSeconds > 0L) {
+            Surface(
+                onClick = onOpenContact,
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("thread_disappearing_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Timer,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Disappearing messages · ${PhoneStorageHelper.formatDisappearingDuration(state.activeDisappearingSeconds)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        val latestZoomScale by rememberUpdatedState(localZoomScale)
+        val latestOnZoomChanged by rememberUpdatedState(onTextZoomScaleChanged)
+        val latestOnZoomCommit by rememberUpdatedState(onTextZoomScaleCommit)
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp),
-            contentPadding = PaddingValues(vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        var wasPinching = false
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+                            if (pressedCount >= 2) {
+                                val zoomChange = event.calculateZoom()
+                                if (zoomChange != 1f) {
+                                    wasPinching = true
+                                    val nextScale = (latestZoomScale * zoomChange).coerceIn(1.0f, 2.0f)
+                                    localZoomScale = nextScale
+                                    latestOnZoomChanged(nextScale)
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                        if (wasPinching) {
+                            latestOnZoomCommit(latestZoomScale)
+                        }
+                    }
+                }
         ) {
-            items(state.activeMessages, key = { it.id }) { msg ->
-                MessageBubble(
-                    item = msg,
-                    linkPreviews = state.linkPreviews,
-                    loadPreviewBitmap = loadPreviewBitmap,
-                    onImageClick = { viewerItem = msg },
-                    onOtpCopy = { otp ->
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("OTP", otp))
-                        onCopyMessage("OTP copied: $otp")
-                    },
-                    onPhoneClick = { number -> selectedPhoneNumber = number },
-                    onUrlClick = { url ->
-                        runCatching {
-                            val browseIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                            context.startActivity(browseIntent)
-                        }.onFailure {
-                            onCopyMessage("Unable to open link")
-                        }
-                    },
-                    onCopy = {
-                        if (msg.body.isNotBlank()) {
-                            clipboard?.setPrimaryClip(ClipData.newPlainText("message", msg.body))
-                            onCopyMessage("Message copied")
-                        }
-                    },
-                    onRequestDelete = { deleteConfirmTarget = msg }
-                )
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp),
+                contentPadding = PaddingValues(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(state.activeMessages, key = { it.id }, contentType = { "message" }) { msg ->
+                    MessageBubble(
+                        item = msg,
+                        textScale = localZoomScale,
+                        linkPreviews = state.linkPreviews,
+                        loadPreviewBitmap = loadPreviewBitmap,
+                        onImageClick = {
+                            if (!msg.photoExpired && !msg.deletedForEveryone && !msg.mediaUri.isNullOrBlank()) {
+                                viewerItem = msg
+                            }
+                        },
+                        onOtpCopy = { otp ->
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("OTP", otp))
+                            onCopyMessage("OTP copied: $otp")
+                        },
+                        onPhoneClick = { number -> selectedPhoneNumber = number },
+                        onUrlClick = { url ->
+                            runCatching {
+                                val browseIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                context.startActivity(browseIntent)
+                            }.onFailure {
+                                onCopyMessage("Unable to open link")
+                            }
+                        },
+                        onCopy = {
+                            if (msg.body.isNotBlank() && !msg.deletedForEveryone) {
+                                clipboard?.setPrimaryClip(ClipData.newPlainText("message", msg.body))
+                                onCopyMessage("Message copied")
+                            }
+                        },
+                        onRequestDelete = { deleteConfirmTarget = msg }
+                    )
+                }
             }
         }
 
@@ -432,6 +529,11 @@ fun MessageThreadScreen(
                         attachment = state.pendingAttachment,
                         isCompressing = state.isCompressingMedia,
                         modeLabel = if (state.composerChannel == CallChannel.VOIP) "SMSIP" else "MMS",
+                        photoTimerBadge = if (state.composerChannel == CallChannel.VOIP && state.photoTimerMode != PhotoTimerMode.ALWAYS) {
+                            state.photoTimerMode.displayLabel
+                        } else {
+                            null
+                        },
                         onRemove = onRemoveAttachment
                     )
                 }
@@ -456,29 +558,41 @@ fun MessageThreadScreen(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         shape = RoundedCornerShape(28.dp)
                     ) {
-                        TextField(
-                            value = draft,
-                            onValueChange = { draft = it },
-                            placeholder = {
-                                Text(
-                                    when {
-                                        hasAttachment -> "Add caption (optional)"
-                                        state.composerChannel == CallChannel.VOIP -> "SMSIP message"
-                                        else -> "Text message"
-                                    }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextField(
+                                value = draft,
+                                onValueChange = { draft = it },
+                                placeholder = {
+                                    Text(
+                                        when {
+                                            hasAttachment -> "Add caption (optional)"
+                                            state.composerChannel == CallChannel.VOIP -> "SMSIP message"
+                                            else -> "Text message"
+                                        }
+                                    )
+                                },
+                                colors = TextFieldDefaults.colors(
+                                    focusedContainerColor = Color.Transparent,
+                                    unfocusedContainerColor = Color.Transparent,
+                                    focusedIndicatorColor = Color.Transparent,
+                                    unfocusedIndicatorColor = Color.Transparent
+                                ),
+                                maxLines = 4,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("message_composer_input")
+                            )
+                            if (state.composerChannel == CallChannel.VOIP && !smsipDisabled) {
+                                DottedPhotoTimerBadge(
+                                    mode = state.photoTimerMode,
+                                    onTapCycle = onCyclePhotoTimerMode,
+                                    onSelectMode = onSelectPhotoTimerMode
                                 )
-                            },
-                            colors = TextFieldDefaults.colors(
-                                focusedContainerColor = Color.Transparent,
-                                unfocusedContainerColor = Color.Transparent,
-                                focusedIndicatorColor = Color.Transparent,
-                                unfocusedIndicatorColor = Color.Transparent
-                            ),
-                            maxLines = 4,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("message_composer_input")
-                        )
+                            }
+                        }
                     }
                     if (draft.isNotBlank()) {
                         IconButton(
@@ -583,43 +697,95 @@ fun MessageThreadScreen(
 
     viewerItem?.let { item ->
         val uri = item.mediaUri
-        if (!uri.isNullOrBlank()) {
+        if (!uri.isNullOrBlank() && !item.photoExpired && !item.deletedForEveryone) {
             FullScreenImageViewerDialog(
                 uriString = uri,
                 mimeType = item.mediaMimeType ?: "image/jpeg",
+                photoTimerMode = item.photoTimerMode,
+                consumeOnFinish = !item.isOutgoing && item.photoTimerMode != PhotoTimerMode.ALWAYS,
                 onDismiss = { viewerItem = null },
+                onExpirePhoto = { onConsumeTimedPhoto(item.id) },
                 onShareError = onCopyMessage
             )
         }
     }
 
     deleteConfirmTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteConfirmTarget = null },
-            title = { Text("Delete message?") },
-            text = { Text("Remove this message from the conversation?") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val toDelete = target
-                        deleteConfirmTarget = null
-                        onDeleteMessage(toDelete)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    ),
-                    modifier = Modifier.testTag("confirm_delete_message_button")
-                ) {
-                    Text("Delete")
+        val canDeleteForEveryone = target.channel == CallChannel.VOIP &&
+            target.isOutgoing &&
+            !target.deletedForEveryone
+        if (canDeleteForEveryone) {
+            AlertDialog(
+                onDismissRequest = { deleteConfirmTarget = null },
+                title = { Text("Delete message?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Choose whether to remove this SMSIP message for everyone or only on this device.")
+                        Button(
+                            onClick = {
+                                val toDelete = target
+                                deleteConfirmTarget = null
+                                onDeleteMessage(toDelete, true)
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("confirm_delete_everyone_button")
+                        ) {
+                            Text("Delete for everyone")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val toDelete = target
+                                deleteConfirmTarget = null
+                                onDeleteMessage(toDelete, false)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("confirm_delete_message_button")
+                        ) {
+                            Text("Delete for me")
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { deleteConfirmTarget = null }) {
+                        Text("Cancel")
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteConfirmTarget = null }) {
-                    Text("Cancel")
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = { deleteConfirmTarget = null },
+                title = { Text("Delete message?") },
+                text = { Text("Remove this message from the conversation?") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val toDelete = target
+                            deleteConfirmTarget = null
+                            onDeleteMessage(toDelete, false)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        modifier = Modifier.testTag("confirm_delete_message_button")
+                    ) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deleteConfirmTarget = null }) {
+                        Text("Cancel")
+                    }
                 }
-            }
-        )
+            )
+        }
     }
 
     if (state.pendingFallbackBody != null || state.pendingFallbackAttachment != null) {
@@ -785,8 +951,157 @@ fun MessageThreadScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun DottedPhotoTimerBadge(
+    mode: PhotoTimerMode,
+    onTapCycle: () -> Unit,
+    onSelectMode: (PhotoTimerMode) -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val isActive = mode != PhotoTimerMode.ALWAYS
+    val strokeColor = if (isActive) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val fillColor = if (isActive) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+    } else {
+        Color.Transparent
+    }
+    val textColor = if (isActive) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Box(contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .combinedClickable(
+                    onClick = onTapCycle,
+                    onLongClick = { menuExpanded = true }
+                )
+                .semantics { contentDescription = "Photo timer: ${mode.displayLabel}" }
+                .testTag("photo_timer_badge"),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier.size(30.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    if (fillColor != Color.Transparent) {
+                        drawCircle(color = fillColor)
+                    }
+                    drawCircle(
+                        color = strokeColor,
+                        style = Stroke(
+                            width = 1.6.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(
+                                intervals = floatArrayOf(3.dp.toPx(), 2.5.dp.toPx()),
+                                phase = 0f
+                            )
+                        )
+                    )
+                }
+                Text(
+                    text = mode.shortBadge,
+                    fontSize = if (mode.shortBadge.length > 2) 9.sp else 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = textColor,
+                    maxLines = 1
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false }
+        ) {
+            PhotoTimerMode.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text("${option.displayLabel} (${option.shortBadge})") },
+                    onClick = {
+                        menuExpanded = false
+                        onSelectMode(option)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MaskedTimedPhotoCard(
+    mode: PhotoTimerMode,
+    isOutgoing: Boolean,
+    contentColor: Color,
+    textScale: Float,
+    onClick: () -> Unit
+) {
+    val dashColor = contentColor.copy(alpha = 0.8f)
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 6.dp)
+            .testTag("masked_timed_photo_card"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier.size(34.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawCircle(
+                    color = dashColor,
+                    style = Stroke(
+                        width = 1.7.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(
+                            intervals = floatArrayOf(3.dp.toPx(), 2.5.dp.toPx()),
+                            phase = 0f
+                        )
+                    )
+                )
+            }
+            Text(
+                text = mode.shortBadge,
+                fontSize = if (mode.shortBadge.length > 2) 10.sp else 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = contentColor,
+                maxLines = 1
+            )
+        }
+        Column(modifier = Modifier.weight(1f, fill = false)) {
+            Text(
+                text = if (mode == PhotoTimerMode.ONCE) "View-once photo" else "Timed photo · ${mode.shortBadge}",
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontSize = 14.sp * textScale
+                ),
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = if (isOutgoing) "Protected · Tap to preview" else "Tap to view",
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontSize = 12.sp * textScale
+                ),
+                color = contentColor.copy(alpha = 0.82f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun MessageBubble(
     item: UnifiedMessageItem,
+    textScale: Float,
     linkPreviews: Map<String, LinkPreviewData>,
     loadPreviewBitmap: suspend (String) -> Bitmap?,
     onImageClick: () -> Unit,
@@ -797,22 +1112,24 @@ private fun MessageBubble(
     onRequestDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    val detectedOtp = remember(item.id, item.body, item.isOutgoing) {
-        if (!item.isOutgoing) SmartMessageParser.extractOtp(item.body) else null
+    val detectedOtp = remember(item.id, item.body, item.isOutgoing, item.deletedForEveryone) {
+        if (!item.isOutgoing && !item.deletedForEveryone) SmartMessageParser.extractOtp(item.body) else null
     }
-    val urlSpans = remember(item.id, item.body) {
-        SmartMessageParser.extractUrls(item.body)
+    val urlSpans = remember(item.id, item.body, item.deletedForEveryone) {
+        if (!item.deletedForEveryone) SmartMessageParser.extractUrls(item.body) else emptyList()
     }
     val previewData = remember(urlSpans, linkPreviews) {
         urlSpans.firstNotNullOfOrNull { span -> linkPreviews[span.value] }
     }
     val alignment = if (item.isOutgoing) Alignment.End else Alignment.Start
     val containerColor = when {
+        item.deletedForEveryone -> MaterialTheme.colorScheme.surfaceContainerHigh
         item.isOutgoing && item.channel == CallChannel.VOIP -> MaterialTheme.colorScheme.primary
         item.isOutgoing -> MaterialTheme.colorScheme.secondary
         else -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
     val contentColor = when {
+        item.deletedForEveryone -> MaterialTheme.colorScheme.onSurfaceVariant
         item.isOutgoing && item.channel == CallChannel.VOIP -> MaterialTheme.colorScheme.onPrimary
         item.isOutgoing -> MaterialTheme.colorScheme.onSecondary
         else -> MaterialTheme.colorScheme.onSurface
@@ -826,6 +1143,11 @@ private fun MessageBubble(
     val timeText = remember(item.timestampMillis) {
         SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(item.timestampMillis))
     }
+    val metaTextScale = 1f + (textScale - 1f) * 0.4f
+    val hasTimedPhoto = !item.deletedForEveryone &&
+        !item.photoExpired &&
+        !item.mediaUri.isNullOrBlank() &&
+        item.photoTimerMode != PhotoTimerMode.ALWAYS
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -840,37 +1162,111 @@ private fun MessageBubble(
                     .clip(shape)
                     .combinedClickable(
                         onClick = {
-                            if (!item.mediaUri.isNullOrBlank()) {
+                            if (!item.deletedForEveryone && !item.photoExpired && !item.mediaUri.isNullOrBlank()) {
                                 onImageClick()
                             }
                         },
                         onLongClick = { menuExpanded = true }
                     )
             ) {
-                Column(modifier = Modifier.padding(horizontal = if (item.mediaUri != null) 8.dp else 14.dp, vertical = 8.dp)) {
-                    val mediaUri = item.mediaUri
-                    if (!mediaUri.isNullOrBlank()) {
-                        InlineBubbleImage(
-                            uriString = mediaUri,
-                            onClick = onImageClick
-                        )
-                        if (item.body.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(6.dp))
+                Column(modifier = Modifier.padding(horizontal = if (item.mediaUri != null && !hasTimedPhoto && !item.deletedForEveryone && !item.photoExpired) 8.dp else 14.dp, vertical = 8.dp)) {
+                    when {
+                        item.deletedForEveryone -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Block,
+                                    contentDescription = null,
+                                    tint = contentColor,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "This message was deleted",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontStyle = FontStyle.Italic,
+                                        fontSize = 14.sp * metaTextScale
+                                    ),
+                                    color = contentColor
+                                )
+                            }
                         }
-                    }
-                    if (item.body.isNotBlank()) {
-                        SmartMessageText(
-                            text = item.body,
-                            detectedOtp = detectedOtp,
-                            urlSpans = urlSpans,
-                            contentColor = contentColor,
-                            isOutgoing = item.isOutgoing,
-                            onOtpClick = onOtpCopy,
-                            onPhoneClick = onPhoneClick,
-                            onUrlClick = onUrlClick,
-                            onLongPress = { menuExpanded = true },
-                            modifier = Modifier.padding(horizontal = if (item.mediaUri != null) 6.dp else 0.dp)
-                        )
+                        item.photoExpired -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.TimerOff,
+                                    contentDescription = null,
+                                    tint = contentColor.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Photo expired",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontStyle = FontStyle.Italic,
+                                        fontSize = 14.sp * metaTextScale
+                                    ),
+                                    color = contentColor.copy(alpha = 0.85f)
+                                )
+                            }
+                            if (item.body.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                SmartMessageText(
+                                    text = item.body,
+                                    detectedOtp = detectedOtp,
+                                    urlSpans = urlSpans,
+                                    contentColor = contentColor,
+                                    isOutgoing = item.isOutgoing,
+                                    textScale = textScale,
+                                    onOtpClick = onOtpCopy,
+                                    onPhoneClick = onPhoneClick,
+                                    onUrlClick = onUrlClick,
+                                    onLongPress = { menuExpanded = true }
+                                )
+                            }
+                        }
+                        else -> {
+                            val mediaUri = item.mediaUri
+                            if (!mediaUri.isNullOrBlank()) {
+                                if (item.photoTimerMode != PhotoTimerMode.ALWAYS) {
+                                    MaskedTimedPhotoCard(
+                                        mode = item.photoTimerMode,
+                                        isOutgoing = item.isOutgoing,
+                                        contentColor = contentColor,
+                                        textScale = metaTextScale,
+                                        onClick = onImageClick
+                                    )
+                                } else {
+                                    InlineBubbleImage(
+                                        uriString = mediaUri,
+                                        onClick = onImageClick
+                                    )
+                                }
+                                if (item.body.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                }
+                            }
+                            if (item.body.isNotBlank()) {
+                                SmartMessageText(
+                                    text = item.body,
+                                    detectedOtp = detectedOtp,
+                                    urlSpans = urlSpans,
+                                    contentColor = contentColor,
+                                    isOutgoing = item.isOutgoing,
+                                    textScale = textScale,
+                                    onOtpClick = onOtpCopy,
+                                    onPhoneClick = onPhoneClick,
+                                    onUrlClick = onUrlClick,
+                                    onLongPress = { menuExpanded = true },
+                                    modifier = Modifier.padding(
+                                        horizontal = if (item.mediaUri != null && item.photoTimerMode == PhotoTimerMode.ALWAYS) 6.dp else 0.dp
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -878,7 +1274,7 @@ private fun MessageBubble(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false }
             ) {
-                if (!detectedOtp.isNullOrBlank()) {
+                if (!item.deletedForEveryone && !detectedOtp.isNullOrBlank()) {
                     DropdownMenuItem(
                         text = { Text("Copy OTP ($detectedOtp)") },
                         leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
@@ -888,7 +1284,7 @@ private fun MessageBubble(
                         }
                     )
                 }
-                if (item.body.isNotBlank()) {
+                if (!item.deletedForEveryone && item.body.isNotBlank()) {
                     DropdownMenuItem(
                         text = { Text("Copy text") },
                         leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
@@ -908,14 +1304,15 @@ private fun MessageBubble(
                 )
             }
         }
-        if (previewData != null) {
+        if (previewData != null && !item.deletedForEveryone) {
             OpenGraphLinkPreviewCard(
                 preview = previewData,
                 loadBitmap = loadPreviewBitmap,
-                onOpenUrl = onUrlClick
+                onOpenUrl = onUrlClick,
+                textScale = textScale
             )
         }
-        if (!detectedOtp.isNullOrBlank()) {
+        if (!detectedOtp.isNullOrBlank() && !item.deletedForEveryone) {
             OtpQuickCopyChip(
                 otp = detectedOtp,
                 onCopy = { onOtpCopy(detectedOtp) }
@@ -939,10 +1336,12 @@ private fun MessageBubble(
                     append(" · ")
                     append(timeText)
                 },
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp * (1f + (textScale - 1f) * 0.35f)
+                ),
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            if (item.isOutgoing) {
+            if (item.isOutgoing && !item.deletedForEveryone) {
                 val statusKey = item.status.uppercase()
                 val icon = when (statusKey) {
                     "QUEUED", "SENDING" -> Icons.Filled.Schedule

@@ -49,9 +49,18 @@ class VoicemailAudioManager @Inject constructor(
     val playbackState: StateFlow<VoicemailPlaybackState> = _playbackState.asStateFlow()
 
     val voicemailDir: File
-        get() = File(context.filesDir, "voicemail").apply { mkdirs() }
+        get() = PhoneStorageHelper.voicemailDir(context)
 
-    fun createGreetingFile(): File = File(voicemailDir, "custom_greeting.m4a")
+    fun createGreetingFile(): File {
+        val target = File(voicemailDir, "custom_greeting.m4a")
+        if (!target.exists()) {
+            val legacy = File(File(context.filesDir, "voicemail"), "custom_greeting.m4a")
+            if (legacy.exists() && legacy.length() > 0L) {
+                runCatching { legacy.copyTo(target, overwrite = false) }
+            }
+        }
+        return target
+    }
 
     fun createTempRecordingFile(prefix: String = "vm_rec"): File {
         return File(voicemailDir, "${prefix}_${System.currentTimeMillis()}.m4a")

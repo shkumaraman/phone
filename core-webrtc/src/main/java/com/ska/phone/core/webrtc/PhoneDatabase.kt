@@ -38,6 +38,33 @@ enum class WebRtcMessageStatus {
     FAILED
 }
 
+enum class PhotoTimerMode(
+    val shortBadge: String,
+    val displayLabel: String,
+    val durationSeconds: Int
+) {
+    ALWAYS("A", "Always", 0),
+    ONCE("1", "Once", 0),
+    SEC_10("10s", "10 seconds", 10),
+    SEC_30("30s", "30 seconds", 30);
+
+    fun nextMode(): PhotoTimerMode {
+        val values = entries
+        return values[(ordinal + 1) % values.size]
+    }
+
+    companion object {
+        fun fromRaw(raw: String?): PhotoTimerMode {
+            return when (raw?.trim()?.uppercase()) {
+                "ONCE", "1" -> ONCE
+                "SEC_10", "10S", "10" -> SEC_10
+                "SEC_30", "30S", "30" -> SEC_30
+                else -> ALWAYS
+            }
+        }
+    }
+}
+
 @Entity(tableName = "webrtc_messages")
 data class WebRtcMessageEntity(
     @PrimaryKey val id: String,
@@ -49,7 +76,30 @@ data class WebRtcMessageEntity(
     val timestampMillis: Long,
     val mediaUri: String? = null,
     val mediaMimeType: String? = null,
-    val mediaSizeBytes: Int = 0
+    val mediaSizeBytes: Int = 0,
+    val photoTimerMode: String = PhotoTimerMode.ALWAYS.name,
+    val photoExpired: Boolean = false,
+    val disappearingTtlSeconds: Long = 0L,
+    val expiresAtMillis: Long? = null,
+    val deletedForEveryone: Boolean = false
+)
+
+@Entity(tableName = "chat_disappearing_settings")
+data class ChatDisappearingSettingEntity(
+    @PrimaryKey val normalizedPeerNumber: String,
+    val durationSeconds: Long,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "cached_link_previews")
+data class CachedLinkPreviewEntity(
+    @PrimaryKey val url: String,
+    val domain: String,
+    val title: String,
+    val description: String? = null,
+    val imageUrl: String? = null,
+    val localThumbnailPath: String? = null,
+    val fetchedAtMillis: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "virtual_call_records")
@@ -129,11 +179,53 @@ interface WebRtcMessageDao {
     @Query("UPDATE webrtc_messages SET isRead = 1 WHERE peerNumber = :peerNumber AND isOutgoing = 0")
     suspend fun markConversationRead(peerNumber: String)
 
+    @Query("UPDATE webrtc_messages SET photoExpired = 1, mediaUri = NULL WHERE id = :id")
+    suspend fun markPhotoExpired(id: String)
+
+    @Query("UPDATE webrtc_messages SET deletedForEveryone = 1, body = '', mediaUri = NULL, mediaMimeType = NULL, mediaSizeBytes = 0 WHERE id = :id")
+    suspend fun markDeletedForEveryone(id: String)
+
+    @Query("SELECT * FROM webrtc_messages WHERE expiresAtMillis IS NOT NULL AND expiresAtMillis > 0 AND expiresAtMillis <= :nowMillis")
+    suspend fun getExpiredMessages(nowMillis: Long): List<WebRtcMessageEntity>
+
+    @Query("DELETE FROM webrtc_messages WHERE expiresAtMillis IS NOT NULL AND expiresAtMillis > 0 AND expiresAtMillis <= :nowMillis")
+    suspend fun deleteExpiredMessages(nowMillis: Long)
+
     @Query("DELETE FROM webrtc_messages WHERE id = :id")
     suspend fun deleteById(id: String)
 
     @Query("DELETE FROM webrtc_messages WHERE peerNumber = :peerNumber")
     suspend fun deleteConversation(peerNumber: String)
+}
+
+@Dao
+interface ChatDisappearingSettingDao {
+    @Query("SELECT * FROM chat_disappearing_settings")
+    fun observeAll(): Flow<List<ChatDisappearingSettingEntity>>
+
+    @Query("SELECT * FROM chat_disappearing_settings WHERE normalizedPeerNumber = :peerNumber LIMIT 1")
+    suspend fun getForPeer(peerNumber: String): ChatDisappearingSettingEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: ChatDisappearingSettingEntity)
+
+    @Query("DELETE FROM chat_disappearing_settings WHERE normalizedPeerNumber = :peerNumber")
+    suspend fun deleteForPeer(peerNumber: String)
+}
+
+@Dao
+interface CachedLinkPreviewDao {
+    @Query("SELECT * FROM cached_link_previews WHERE url = :url LIMIT 1")
+    suspend fun getByUrl(url: String): CachedLinkPreviewEntity?
+
+    @Query("SELECT * FROM cached_link_previews WHERE imageUrl = :imageUrl LIMIT 1")
+    suspend fun getByImageUrl(imageUrl: String): CachedLinkPreviewEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: CachedLinkPreviewEntity)
+
+    @Query("UPDATE cached_link_previews SET localThumbnailPath = :localPath WHERE imageUrl = :imageUrl")
+    suspend fun updateLocalThumbnailPath(imageUrl: String, localPath: String)
 }
 
 @Dao
@@ -285,9 +377,11 @@ interface CallRecordingDao {
         CallerFeedbackEntity::class,
         ScheduledMessageEntity::class,
         VoicemailEntity::class,
-        CallRecordingEntity::class
+        CallRecordingEntity::class,
+        ChatDisappearingSettingEntity::class,
+        CachedLinkPreviewEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class PhoneDatabase : RoomDatabase() {
@@ -300,4 +394,6 @@ abstract class PhoneDatabase : RoomDatabase() {
     abstract fun scheduledMessageDao(): ScheduledMessageDao
     abstract fun voicemailDao(): VoicemailDao
     abstract fun callRecordingDao(): CallRecordingDao
+    abstract fun chatDisappearingSettingDao(): ChatDisappearingSettingDao
+    abstract fun cachedLinkPreviewDao(): CachedLinkPreviewDao
 }

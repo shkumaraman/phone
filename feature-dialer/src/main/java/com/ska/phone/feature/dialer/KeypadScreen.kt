@@ -92,6 +92,10 @@ fun KeypadScreen(
     onSearchChange: (String) -> Unit,
     onDigit: (String) -> Unit,
     onSetDialNumber: (String) -> Unit,
+    onInsertDialText: (String) -> Unit = onDigit,
+    onDeleteAtCursor: () -> Unit = {},
+    onUpdateDialField: (String, TextRange) -> Unit = { text, _ -> onSetDialNumber(text) },
+    onUpdateDialSelection: (TextRange) -> Unit = {},
     onBackspace: () -> Unit,
     onClear: () -> Unit,
     onSelectSim: (Int) -> Unit,
@@ -111,41 +115,14 @@ fun KeypadScreen(
     var showClipboardMenu by remember { mutableStateOf(false) }
     var showPauseWaitMenu by remember { mutableStateOf(false) }
     var clipboardDialable by remember { mutableStateOf("") }
-    var dialSelection by remember { mutableStateOf(TextRange(state.dialNumber.length)) }
     val noSoftKeyboardInterceptor = remember {
         PlatformTextInputInterceptor { _, _ -> awaitCancellation() }
     }
-    LaunchedEffect(state.dialNumber) {
-        val len = state.dialNumber.length
-        if (dialSelection.start > len || dialSelection.end > len || len == 0) {
-            dialSelection = TextRange(len)
-        }
-    }
     val insertAtCursor: (String) -> Unit = { inserted ->
-        val current = state.dialNumber
-        val start = dialSelection.min.coerceIn(0, current.length)
-        val end = dialSelection.max.coerceIn(0, current.length)
-        val updated = current.substring(0, start) + inserted + current.substring(end)
-        dialSelection = TextRange(start + inserted.length)
-        onSetDialNumber(updated)
+        onInsertDialText(inserted)
     }
     val deleteAtCursor: () -> Unit = {
-        val current = state.dialNumber
-        val start = dialSelection.min.coerceIn(0, current.length)
-        val end = dialSelection.max.coerceIn(0, current.length)
-        when {
-            start != end -> {
-                val updated = current.substring(0, start) + current.substring(end)
-                dialSelection = TextRange(start)
-                onSetDialNumber(updated)
-            }
-            start > 0 -> {
-                val updated = current.substring(0, start - 1) + current.substring(start)
-                dialSelection = TextRange(start - 1)
-                onSetDialNumber(updated)
-            }
-            current.isEmpty() -> onBackspace()
-        }
+        onDeleteAtCursor()
     }
     val readClipboardDialable: () -> String = {
         val raw = clipboard?.primaryClip
@@ -241,7 +218,7 @@ fun KeypadScreen(
                     contentPadding = PaddingValues(vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(matches, key = { it.id }) { contact ->
+                    items(matches, key = { it.id }, contentType = { "dial_match" }) { contact ->
                         DialMatchRow(
                             contact = contact,
                             onSimCall = {
@@ -399,8 +376,8 @@ fun KeypadScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         val clampedSelection = TextRange(
-                            dialSelection.start.coerceIn(0, state.dialNumber.length),
-                            dialSelection.end.coerceIn(0, state.dialNumber.length)
+                            state.dialSelection.start.coerceIn(0, state.dialNumber.length),
+                            state.dialSelection.end.coerceIn(0, state.dialNumber.length)
                         )
                         val fieldValue = TextFieldValue(
                             text = state.dialNumber,
@@ -409,18 +386,15 @@ fun KeypadScreen(
                         InterceptPlatformTextInput(interceptor = noSoftKeyboardInterceptor) {
                             BasicTextField(
                                 value = fieldValue,
+                                enabled = state.dialNumber.isNotEmpty(),
                                 onValueChange = { updated ->
                                     val filteredText = updated.text.filter { ch ->
                                         ch.isDigit() || ch == '+' || ch == '*' || ch == '#' || ch == ',' || ch == ';'
                                     }
                                     if (filteredText != state.dialNumber) {
-                                        dialSelection = TextRange(
-                                            updated.selection.start.coerceIn(0, filteredText.length),
-                                            updated.selection.end.coerceIn(0, filteredText.length)
-                                        )
-                                        onSetDialNumber(filteredText)
-                                    } else {
-                                        dialSelection = updated.selection
+                                        onUpdateDialField(filteredText, updated.selection)
+                                    } else if (updated.selection != clampedSelection) {
+                                        onUpdateDialSelection(updated.selection)
                                     }
                                 },
                                 singleLine = true,
@@ -484,7 +458,6 @@ fun KeypadScreen(
                                     onClick = {
                                         showClipboardMenu = false
                                         clipboard?.setPrimaryClip(ClipData.newPlainText("Phone number", state.dialNumber))
-                                        dialSelection = TextRange(0)
                                         onClear()
                                         onMessageToast("Number cut")
                                     }
@@ -512,7 +485,6 @@ fun KeypadScreen(
                                     onClick = {
                                         showClipboardMenu = false
                                         if (clipboardDialable.isNotEmpty()) {
-                                            dialSelection = TextRange(clipboardDialable.length)
                                             onSetDialNumber(clipboardDialable)
                                             onMessageToast("Number pasted")
                                         } else {
@@ -541,7 +513,6 @@ fun KeypadScreen(
                                         if (state.callVibrationEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         }
-                                        dialSelection = TextRange(0)
                                         onClear()
                                     }
                                 }

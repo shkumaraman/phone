@@ -17,6 +17,7 @@ import com.ska.phone.core.telecom.SimSlotInfo
 import com.ska.phone.core.telecom.SmsEventBus
 import com.ska.phone.core.telecom.SmsRepository
 import android.graphics.Bitmap
+import com.ska.phone.core.telecom.ContactPhoneIndex
 import com.ska.phone.core.telecom.SmartMessageParser
 import com.ska.phone.core.telecom.findByPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
@@ -25,6 +26,7 @@ import com.ska.phone.core.webrtc.AppPreferencesDataStore
 import com.ska.phone.core.webrtc.LinkPreviewData
 import com.ska.phone.core.webrtc.LinkPreviewFetcher
 import com.ska.phone.core.webrtc.LocalDataRepository
+import com.ska.phone.core.webrtc.PhotoTimerMode
 import com.ska.phone.core.webrtc.ScheduledMessageEntity
 import com.ska.phone.core.webrtc.ScheduledMessageScheduler
 import com.ska.phone.core.webrtc.ScheduledMessageStatus
@@ -35,11 +37,13 @@ import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
 import java.util.UUID
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -79,7 +83,11 @@ data class UnifiedMessageItem(
     val status: String,
     val simLabel: String? = null,
     val mediaUri: String? = null,
-    val mediaMimeType: String? = null
+    val mediaMimeType: String? = null,
+    val photoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS,
+    val photoExpired: Boolean = false,
+    val expiresAtMillis: Long? = null,
+    val deletedForEveryone: Boolean = false
 )
 
 data class MessagesUiState(
@@ -95,12 +103,17 @@ data class MessagesUiState(
     val selectedSimId: Int? = null,
     val composerChannel: CallChannel = CallChannel.SIM,
     val signalingStatus: SignalingConnectionStatus = SignalingConnectionStatus.DISCONNECTED,
+    val isP2pDataChannelOpen: Boolean = false,
     val hasReadSms: Boolean = false,
     val hasSendSms: Boolean = false,
     val pendingAttachment: PendingMediaAttachment? = null,
+    val photoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS,
+    val activeDisappearingSeconds: Long = 0L,
+    val messageTextZoomScale: Float = 1.0f,
     val isCompressingMedia: Boolean = false,
     val pendingFallbackBody: String? = null,
     val pendingFallbackAttachment: PendingMediaAttachment? = null,
+    val pendingFallbackPhotoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS,
     val pendingMmsFallback: PendingMmsFallback? = null,
     val isReadOnlyThread: Boolean = false,
     val isCallableThread: Boolean = true,
@@ -137,6 +150,33 @@ class MessagesViewModel @Inject constructor(
         viewModelScope.launch {
             localDataRepository.scheduledMessages.collect { items ->
                 _uiState.update { it.copy(scheduledMessages = items) }
+            }
+        }
+        viewModelScope.launch {
+            webRtcCoordinator.isP2pDataChannelOpen.collect { open ->
+                _uiState.update { it.copy(isP2pDataChannelOpen = open) }
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                activePeerFlow,
+                preferencesDataStore.preferencesFlow,
+                localDataRepository.chatDisappearingSettings
+            ) { peer, prefs, overrides ->
+                val effective = if (peer.isBlank()) {
+                    prefs.defaultDisappearingSeconds
+                } else {
+                    overrides.firstOrNull { phoneNumbersMatch(it.normalizedPeerNumber, peer) }?.durationSeconds
+                        ?: prefs.defaultDisappearingSeconds
+                }
+                prefs.messageTextZoomScale.coerceIn(1.0f, 2.0f) to effective.coerceAtLeast(0L)
+            }.collect { (zoomScale, disappearingSec) ->
+                _uiState.update {
+                    it.copy(
+                        messageTextZoomScale = zoomScale,
+                        activeDisappearingSeconds = disappearingSec
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -205,12 +245,18 @@ class MessagesViewModel @Inject constructor(
                 val allContacts = (devContacts + mappedVirtualContacts)
                     .sortedBy { it.displayName.lowercase() }
                 val callableContacts = allContacts.filter { it.numbers.isNotEmpty() }
+                val contactIndex = ContactPhoneIndex(allContacts)
 
                 val webrtcGroups = webrtcMessages.groupBy { normalizePhoneNumber(it.peerNumber) }
                 val webrtcThreads = webrtcGroups.map { (_, list) ->
                     val latest = list.maxByOrNull { it.timestampMillis } ?: list.first()
-                    val matched = allContacts.findByPhoneNumber(latest.peerNumber)
+                    val matched = contactIndex.find(latest.peerNumber)
+                    val mode = PhotoTimerMode.fromRaw(latest.photoTimerMode)
                     val snippetText = when {
+                        latest.deletedForEveryone -> "This message was deleted"
+                        latest.photoExpired -> "Photo expired"
+                        !latest.mediaUri.isNullOrBlank() && mode != PhotoTimerMode.ALWAYS ->
+                            if (mode == PhotoTimerMode.ONCE) "View-once photo" else "Timed photo (${mode.shortBadge})"
                         !latest.mediaUri.isNullOrBlank() && latest.body.isNotBlank() -> "Photo · ${latest.body}"
                         !latest.mediaUri.isNullOrBlank() -> "Photo"
                         else -> latest.body
@@ -231,7 +277,7 @@ class MessagesViewModel @Inject constructor(
                     .sortedByDescending { it.timestampMillis }
                     .forEach { item ->
                         val normKey = normalizePhoneNumber(item.peerAddress).ifBlank { item.peerAddress }
-                        val matched = allContacts.findByPhoneNumber(item.peerAddress)
+                        val matched = contactIndex.find(item.peerAddress)
                         val resolved = item.copy(
                             displayName = matched?.displayName ?: item.peerAddress,
                             photoUri = matched?.photoUri ?: item.photoUri
@@ -243,11 +289,11 @@ class MessagesViewModel @Inject constructor(
                         }
                     }
 
-                Quadruple(mergedMap.values.toList(), status, allContacts, callableContacts)
-            }.collect { (threads, status, allContacts, callableContacts) ->
+                Quadruple(mergedMap.values.toList(), status, contactIndex, callableContacts)
+            }.flowOn(Dispatchers.Default).collect { (threads, status, contactIndex, callableContacts) ->
                 _uiState.update { state ->
                     val activeMatched = if (state.activePeerAddress.isNotBlank()) {
-                        allContacts.findByPhoneNumber(state.activePeerAddress)
+                        contactIndex.find(state.activePeerAddress)
                     } else {
                         null
                     }
@@ -289,12 +335,16 @@ class MessagesViewModel @Inject constructor(
                             channel = CallChannel.VOIP,
                             status = entity.status,
                             mediaUri = entity.mediaUri,
-                            mediaMimeType = entity.mediaMimeType
+                            mediaMimeType = entity.mediaMimeType,
+                            photoTimerMode = PhotoTimerMode.fromRaw(entity.photoTimerMode),
+                            photoExpired = entity.photoExpired,
+                            expiresAtMillis = entity.expiresAtMillis,
+                            deletedForEveryone = entity.deletedForEveryone
                         )
                     }
                     (smsMsgs + matchingVoip).sortedBy { it.timestampMillis }
                 }
-            }.collect { merged ->
+            }.flowOn(Dispatchers.Default).collect { merged ->
                 _uiState.update { it.copy(activeMessages = merged) }
                 requestLinkPreviewsFor(merged)
             }
@@ -389,6 +439,7 @@ class MessagesViewModel @Inject constructor(
                 activePeerPhotoUri = matchedContact?.photoUri ?: existingThread?.photoUri,
                 activePeerAvailability = if (isReadOnly) PeerAvailability.UNREGISTERED else PeerAvailability.CHECKING,
                 composerChannel = if (isReadOnly) CallChannel.SIM else (preferredChannel ?: existingThread?.channel ?: state.composerChannel),
+                photoTimerMode = PhotoTimerMode.ALWAYS,
                 isReadOnlyThread = isReadOnly,
                 isCallableThread = isCallable
             )
@@ -403,6 +454,7 @@ class MessagesViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            runCatching { localDataRepository.purgeExpiredDisappearingMessages() }
             loadSmsThread(cleaned)
             smsRepository.markThreadRead(cleaned)
             if (!isReadOnly) {
@@ -494,6 +546,36 @@ class MessagesViewModel @Inject constructor(
         _uiState.update { it.copy(composerChannel = channel) }
     }
 
+    fun cyclePhotoTimerMode() {
+        _uiState.update { it.copy(photoTimerMode = it.photoTimerMode.nextMode()) }
+    }
+
+    fun setPhotoTimerMode(mode: PhotoTimerMode) {
+        _uiState.update { it.copy(photoTimerMode = mode) }
+    }
+
+    fun updateTextZoomScale(scale: Float) {
+        val clamped = scale.coerceIn(1.0f, 2.0f)
+        if (kotlin.math.abs(_uiState.value.messageTextZoomScale - clamped) > 0.005f) {
+            _uiState.update { it.copy(messageTextZoomScale = clamped) }
+        }
+    }
+
+    fun commitTextZoomScale(scale: Float) {
+        val clamped = scale.coerceIn(1.0f, 2.0f)
+        _uiState.update { it.copy(messageTextZoomScale = clamped) }
+        viewModelScope.launch {
+            preferencesDataStore.setMessageTextZoomScale(clamped)
+        }
+    }
+
+    fun consumeTimedPhoto(messageId: String) {
+        if (messageId.isBlank()) return
+        viewModelScope.launch {
+            localDataRepository.markWebRtcPhotoExpired(messageId)
+        }
+    }
+
     fun attachImage(uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(isCompressingMedia = true) }
@@ -541,25 +623,32 @@ class MessagesViewModel @Inject constructor(
             return
         }
 
-        _uiState.update { it.copy(pendingAttachment = null) }
+        val selectedTimerMode = if (attachment != null) _uiState.value.photoTimerMode else PhotoTimerMode.ALWAYS
+        _uiState.update {
+            it.copy(
+                pendingAttachment = null,
+                photoTimerMode = if (attachment != null) PhotoTimerMode.ALWAYS else it.photoTimerMode
+            )
+        }
 
         if (_uiState.value.composerChannel == CallChannel.VOIP) {
             val availability = _uiState.value.activePeerAvailability
             if (availability == PeerAvailability.UNREGISTERED || availability == PeerAvailability.INACTIVE) {
                 applyPeerAvailability(availability, notifyIfDisabled = true)
-                _uiState.update { it.copy(pendingAttachment = attachment) }
+                _uiState.update { it.copy(pendingAttachment = attachment, photoTimerMode = selectedTimerMode) }
                 return
             }
-            if (!webRtcCoordinator.isSignalingOnline()) {
+            if (!webRtcCoordinator.isSignalingOnline() && !webRtcCoordinator.isP2pDataChannelOpen.value) {
                 _uiState.update {
                     it.copy(
                         pendingFallbackBody = trimmed,
-                        pendingFallbackAttachment = attachment
+                        pendingFallbackAttachment = attachment,
+                        pendingFallbackPhotoTimerMode = selectedTimerMode
                     )
                 }
                 return
             }
-            sendViaSmsip(peer, trimmed, attachment)
+            sendViaSmsip(peer, trimmed, attachment, selectedTimerMode)
         } else if (attachment != null) {
             sendViaMms(peer, trimmed, attachment)
         } else {
@@ -567,7 +656,12 @@ class MessagesViewModel @Inject constructor(
         }
     }
 
-    private fun sendViaSmsip(peer: String, body: String, attachment: PendingMediaAttachment?) {
+    private fun sendViaSmsip(
+        peer: String,
+        body: String,
+        attachment: PendingMediaAttachment?,
+        photoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS
+    ) {
         viewModelScope.launch {
             val base64 = attachment?.let { MediaCompressionHelper.encodeFileToBase64(it.localUri) }
             val result = webRtcCoordinator.sendVoipMessage(
@@ -576,7 +670,8 @@ class MessagesViewModel @Inject constructor(
                 mediaUri = attachment?.localUri,
                 mediaBase64 = base64,
                 mediaMimeType = attachment?.mimeType,
-                mediaSizeBytes = attachment?.sizeBytes ?: 0
+                mediaSizeBytes = attachment?.sizeBytes ?: 0,
+                photoTimerMode = photoTimerMode
             )
             result.peerAvailability?.let { availability ->
                 if (availability == PeerAvailability.UNREGISTERED || availability == PeerAvailability.INACTIVE) {
@@ -642,22 +737,36 @@ class MessagesViewModel @Inject constructor(
     fun confirmFallbackQueueVoip() {
         val body = _uiState.value.pendingFallbackBody ?: ""
         val attachment = _uiState.value.pendingFallbackAttachment
+        val timerMode = _uiState.value.pendingFallbackPhotoTimerMode
         val peer = _uiState.value.activePeerAddress
-        _uiState.update { it.copy(pendingFallbackBody = null, pendingFallbackAttachment = null) }
+        _uiState.update {
+            it.copy(
+                pendingFallbackBody = null,
+                pendingFallbackAttachment = null,
+                pendingFallbackPhotoTimerMode = PhotoTimerMode.ALWAYS
+            )
+        }
         viewModelScope.launch {
             webRtcCoordinator.queueVoipMessage(
                 peerNumber = peer,
                 body = body,
                 mediaUri = attachment?.localUri,
                 mediaMimeType = attachment?.mimeType,
-                mediaSizeBytes = attachment?.sizeBytes ?: 0
+                mediaSizeBytes = attachment?.sizeBytes ?: 0,
+                photoTimerMode = if (attachment != null) timerMode else PhotoTimerMode.ALWAYS
             )
             _uiState.update { it.copy(statusMessage = "Queued for SMSIP") }
         }
     }
 
     fun dismissFallback() {
-        _uiState.update { it.copy(pendingFallbackBody = null, pendingFallbackAttachment = null) }
+        _uiState.update {
+            it.copy(
+                pendingFallbackBody = null,
+                pendingFallbackAttachment = null,
+                pendingFallbackPhotoTimerMode = PhotoTimerMode.ALWAYS
+            )
+        }
     }
 
     fun createMmsFallbackIntent(): Intent? {
@@ -672,9 +781,16 @@ class MessagesViewModel @Inject constructor(
 
     fun sendMmsFallbackViaSmsip() {
         val fallback = _uiState.value.pendingMmsFallback ?: return
-        _uiState.update { it.copy(pendingMmsFallback = null, composerChannel = CallChannel.VOIP) }
-        if (webRtcCoordinator.isSignalingOnline()) {
-            sendViaSmsip(fallback.address, fallback.caption, fallback.attachment)
+        val timerMode = _uiState.value.photoTimerMode
+        _uiState.update {
+            it.copy(
+                pendingMmsFallback = null,
+                composerChannel = CallChannel.VOIP,
+                photoTimerMode = PhotoTimerMode.ALWAYS
+            )
+        }
+        if (webRtcCoordinator.isSignalingOnline() || webRtcCoordinator.isP2pDataChannelOpen.value) {
+            sendViaSmsip(fallback.address, fallback.caption, fallback.attachment, timerMode)
         } else {
             viewModelScope.launch {
                 webRtcCoordinator.queueVoipMessage(
@@ -682,7 +798,8 @@ class MessagesViewModel @Inject constructor(
                     body = fallback.caption,
                     mediaUri = fallback.attachment.localUri,
                     mediaMimeType = fallback.attachment.mimeType,
-                    mediaSizeBytes = fallback.attachment.sizeBytes
+                    mediaSizeBytes = fallback.attachment.sizeBytes,
+                    photoTimerMode = timerMode
                 )
                 _uiState.update { it.copy(statusMessage = "Photo queued for SMSIP") }
             }
@@ -707,11 +824,18 @@ class MessagesViewModel @Inject constructor(
         }
     }
 
-    fun deleteMessage(item: UnifiedMessageItem) {
+    fun deleteMessage(item: UnifiedMessageItem, deleteForEveryone: Boolean = false) {
         val peer = _uiState.value.activePeerAddress
         viewModelScope.launch {
             if (item.channel == CallChannel.VOIP) {
-                localDataRepository.deleteWebRtcMessage(item.id)
+                if (deleteForEveryone && item.isOutgoing && !item.deletedForEveryone && peer.isNotBlank()) {
+                    webRtcCoordinator.deleteMessageForEveryone(item.id, peer)
+                    _uiState.update { it.copy(statusMessage = "Message deleted for everyone") }
+                    refreshInbox()
+                    return@launch
+                } else {
+                    localDataRepository.deleteWebRtcMessage(item.id)
+                }
             } else {
                 val rawId = item.id.removePrefix("sms_")
                 smsRepository.deleteMessage(rawId)

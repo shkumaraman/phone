@@ -62,7 +62,7 @@ class CallRecordingManager @Inject constructor(
     val playbackState: StateFlow<CallRecordingPlaybackState> = _playbackState.asStateFlow()
 
     private val recordingsDir: File
-        get() = File(context.filesDir, "call_recordings").apply { mkdirs() }
+        get() = PhoneStorageHelper.callRecordingsDir(context)
 
     // Active recording metadata
     @Volatile
@@ -549,6 +549,7 @@ class CallRecordingManager @Inject constructor(
         scope.launch {
             runCatching {
                 recordingsDir.listFiles()?.forEach { it.delete() }
+                File(context.filesDir, "call_recordings").listFiles()?.forEach { it.delete() }
             }
             localDataRepository.clearAllCallRecordings()
         }

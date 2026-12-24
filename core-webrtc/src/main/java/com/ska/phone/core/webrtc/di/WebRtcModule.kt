@@ -2,11 +2,16 @@ package com.ska.phone.core.webrtc.di
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.ska.phone.core.webrtc.BlockedNumberDao
+import com.ska.phone.core.webrtc.CachedLinkPreviewDao
 import com.ska.phone.core.webrtc.CallNoteDao
 import com.ska.phone.core.webrtc.CallRecordingDao
 import com.ska.phone.core.webrtc.CallerFeedbackDao
+import com.ska.phone.core.webrtc.ChatDisappearingSettingDao
 import com.ska.phone.core.webrtc.PhoneDatabase
+import com.ska.phone.core.webrtc.PhoneStorageHelper
 import com.ska.phone.core.webrtc.ScheduledMessageDao
 import com.ska.phone.core.webrtc.StreamWebRtcCallEngine
 import com.ska.phone.core.webrtc.VirtualCallRecordDao
@@ -121,11 +126,48 @@ object WebRtcProvidesModule {
                 )
             }
         }
+        val migration5To6 = object : androidx.room.migration.Migration(5, 6) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN photoTimerMode TEXT NOT NULL DEFAULT 'ALWAYS'")
+                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN photoExpired INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN disappearingTtlSeconds INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN expiresAtMillis INTEGER")
+                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN deletedForEveryone INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS chat_disappearing_settings (" +
+                        "normalizedPeerNumber TEXT NOT NULL PRIMARY KEY, " +
+                        "durationSeconds INTEGER NOT NULL, " +
+                        "updatedAtMillis INTEGER NOT NULL)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS cached_link_previews (" +
+                        "url TEXT NOT NULL PRIMARY KEY, " +
+                        "domain TEXT NOT NULL, " +
+                        "title TEXT NOT NULL, " +
+                        "description TEXT, " +
+                        "imageUrl TEXT, " +
+                        "localThumbnailPath TEXT, " +
+                        "fetchedAtMillis INTEGER NOT NULL)"
+                )
+            }
+        }
+        val dbFile = PhoneStorageHelper.resolveDatabaseFile(context)
         return Room.databaseBuilder(
             context,
             PhoneDatabase::class.java,
-            "phone_local.db"
-        ).addMigrations(migration1To2, migration2To3, migration3To4, migration4To5)
+            dbFile.absolutePath
+        ).addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6)
+            .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+            .addCallback(object : RoomDatabase.Callback() {
+                override fun onOpen(db: SupportSQLiteDatabase) {
+                    super.onOpen(db)
+                    runCatching {
+                        db.query("PRAGMA synchronous = NORMAL").use { it.moveToFirst() }
+                        db.query("PRAGMA temp_store = MEMORY").use { it.moveToFirst() }
+                        db.query("PRAGMA cache_size = -8192").use { it.moveToFirst() }
+                    }
+                }
+            })
             .build()
     }
 
@@ -155,6 +197,12 @@ object WebRtcProvidesModule {
 
     @Provides
     fun provideCallRecordingDao(db: PhoneDatabase): CallRecordingDao = db.callRecordingDao()
+
+    @Provides
+    fun provideChatDisappearingSettingDao(db: PhoneDatabase): ChatDisappearingSettingDao = db.chatDisappearingSettingDao()
+
+    @Provides
+    fun provideCachedLinkPreviewDao(db: PhoneDatabase): CachedLinkPreviewDao = db.cachedLinkPreviewDao()
 }
 
 @Module

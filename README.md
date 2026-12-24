@@ -17,7 +17,7 @@
 
 ## Overview
 
-**Phone** combines classic dual-SIM cellular calling and SMS/MMS with peer-to-peer **WebRTC VoIP voice/video calling** and **SMSIP** internet messaging using a local Indian virtual number (`+91 XXXXX XXXXX`) permanently bound to a Play-compliant **Device ID** (`DEV-...`).
+**Phone** combines classic dual-SIM cellular calling and SMS/MMS with peer-to-peer **WebRTC VoIP voice/video calling** and **SMSIP** internet messaging using both a local Indian virtual number (`+91 XXXXX XXXXX`) and your auto-detected active SIM phone numbers, permanently bound to a Play-compliant **Device ID** (`DEV-...`).
 
 Everything is built around **Material 3 Expressive** UI patterns with adaptive layouts (`NavigationBar` on phones, `NavigationRail` on tablets/foldables) and zero broad storage permissions.
 
@@ -33,20 +33,24 @@ Everything is built around **Material 3 Expressive** UI patterns with adaptive l
 
 ### Calling & Dialer
 - **Edge-to-Edge Dual-SIM Keypad** with smart number entry, DTMF tones, contact search matches with DP, and quick SIM selection.
-- **VoIP Call & Video Call** powered by Stream WebRTC (`stream-webrtc-android`).
-- **Smart Safety Guards** for emergency bypass, Airplane Mode, missing SIM, and offline signaling fallback to SIM.
+- **VoIP Call & Video Call** powered by Stream WebRTC (`stream-webrtc-android`), reachable on both your Virtual Number and auto-detected SIM numbers (`on SIM 1` / `on SIM 2` / `on Virtual` line badges on incoming & active calls).
+- **Smart Safety Guards** for emergency bypass, Airplane Mode, missing SIM, offline signaling fallback to SIM, and cross-alias self-call protection.
 - **Unified Recents** with filters (`All`, `Missed`, `Outgoing`, `Incoming`, `Blocked`), inline call notes, contact photos, and number blocking.
 - **Contact Photos Everywhere** — cached bounded bitmaps (`LruCache`) shown on Contacts, Contact Detail, Create/Edit preview, Keypad matches, Recents, Messages Inbox, New Chat, Chat Header, and Active/Incoming Call screen, with colorful first-letter monograms when no photo exists.
 
 ### Messaging (`SMS` / `MMS` / `SMSIP`)
 - **Unified Inbox** combining carrier SMS/MMS threads and SMSIP internet chats with swipe-to-delete and contact DPs.
 - **Google Messages–style New Chat** screen with auto-focused `To:` field, first-tap keyboard/dialpad toggle, alphabetical contact cards, real contact photos, and instant **`Send to <number>`** action for unsaved numbers.
-- **Smart `SMSIP` Availability** directly inside the chat composer bar:
-  - **Online / Offline (registered):** `SMSIP` chip stays **enabled** (offline messages queue on the server and wake recipients via FCM).
+- **Smart `SMSIP` Availability & Reply Continuity** directly inside the chat composer bar:
+  - **Online / Offline (registered):** `SMSIP` chip stays **enabled** for both registered Virtual and SIM numbers (offline messages queue on the server and wake recipients via FCM).
+  - **Matched Reply Identity:** Replies to an incoming SMSIP chat automatically use the matching Virtual or SIM identity so recipient threads never split.
   - **Unregistered / Inactive number:** `SMSIP` chip is **disabled** with a subtle hint and the composer automatically switches to SIM (`SIM 1` / `SIM 2`).
   - **Header Call Icons:** `VoIP Call` and `Video Call` remain clickable with automatic SIM fallback.
-- **Photo Sharing** via the zero-permission Android Photo Picker or Camera, automatic compression, carrier MMS status tracking, and SMSIP fallback when carrier MMS is unavailable.
-- **Background Delivery** via Firebase Cloud Messaging (FCM) data pushes.
+- **Photo Sharing & Timed / View-Once Photos (`A`, `1`, `10s`, `30s`):** Zero-permission Android Photo Picker or Camera with automatic compression, carrier MMS tracking, and SMSIP dotted-circle timer selector inside the composer bar (`Always (A)`, `Once (1)`, `10s`, `30s`). View-once and timed photos stay masked inside chat bubbles, display a live countdown bar, block screenshots/screen recording (`FLAG_SECURE`) only inside the timed viewer, and auto-expire once viewed.
+- **Disappearing Messages (Local & Per-Chat):** Configure a global default disappearing timer in **Settings** (`Off`, `1 hour`, `24 hours`, `7 days`, `90 days`) or customize per contact inside **Contact Info**, with automatic local expiry cleanup of messages and media.
+- **Silent Pinch-to-Zoom & Fast Android `data/` + `media/` Storage:** Two-finger pinch smoothly resizes chat message text (`1.0x`–`2.0x`) without visual zoom overlays. Like WhatsApp, the app maintains its own organized scoped storage hierarchy with WAL-mode SQLite (`Android/data/<package>/files/Phone/` for live Room DB, DataStore preferences, Open Graph thumbnail cache, timed photos, and temp cache; `Android/media/<package>/Phone/` for `Phone Images`, `Phone Voice Notes`, `Phone Call Recordings`, and DB backup snapshots).
+- **Delete for Everyone & P2P DataChannel Routing:** Outgoing SMSIP messages support **Delete for everyone** or **Delete for me**, routing chat/receipts/deletes directly over an open WebRTC `DataChannel` (`phone_chat`) with Signaling WebSocket, REST, and silent FCM push fallback.
+- **Background Delivery** via Firebase Cloud Messaging (FCM) data pushes with incoming line metadata and remote delete synchronization.
 
 ### Contacts & Organise Suite
 - **Google Contacts–style UI** with `All contacts` account filter (`Phone`, `SIM`, `Gmail`, `VoIP Virtual`), alphabetical grouped cards, and real photo caching (`LruCache`).
@@ -57,16 +61,17 @@ Everything is built around **Material 3 Expressive** UI patterns with adaptive l
   - **Duplicate Finder & Cleanup** grouped by normalized phone number.
   - **Share Contact Card** as `.vcf` vCard (`FileProvider`) or plain text.
 
-### Virtual Number & Permanent `Device ID`
+### Virtual Number, Auto-Detected SIMs & Permanent `Device ID`
 - Each device derives a permanent, zero-permission **`Device ID`** (`DEV-<20-HEX>`, SHA-256 hash of `Settings.Secure.ANDROID_ID`, never raw IMEI/SERIAL/MAC).
-- Reinstalling the app on the same phone resolves the same `Device ID` and automatically restores the active virtual number from the signaling server.
-- Regenerating a number in **Settings** immediately deactivates the previous number (`is_active = 0`), disconnects its WebSocket, clears its queue, and binds the new number to the same `Device ID`.
-- View and copy both your virtual number and `Device ID` in **Settings**.
+- On launch, permission grant, or SIM swap, active SIM numbers (`SIM 1`, `SIM 2`) are automatically detected, normalized to E.164, and synced alongside your Indian Virtual Number on the same `Device ID` over a single WebSocket connection (carrier-hidden SIM numbers show a subtle unavailable note in Settings).
+- Reinstalling the app on the same phone resolves the same `Device ID` and automatically restores the active virtual number and SIM aliases from the signaling server.
+- Regenerating a virtual number in **Settings** immediately deactivates the previous virtual number (`is_active = 0`), disconnects its WebSocket, clears its queue, and binds the new virtual number while preserving active SIM aliases on the same `Device ID`.
+- View and copy your Virtual Number, registered SIM lines, and `Device ID` in **Settings → VoIP Reachable Lines** and check live per-SIM VoIP status in **Calling Accounts**.
 
 ### Settings & Controls
-- Dynamic color (Material You) & Light/Dark/System theme modes.
-- Calling accounts, default Phone/SMS role requests, default call/SMS SIM preferences.
-- Sound & vibration, voicemail settings, blocked numbers list, permissions manager.
+- Dynamic color (Material You), Light/Dark/System theme modes, and global **Default disappearing messages** timer (`Off`, `1 hour`, `24 hours`, `7 days`, `90 days`).
+- **Calling accounts**, default Phone/SMS role requests, default call/SMS SIM preferences, and live VoIP SIM auto-registration status pills.
+- Sound & vibration, voicemail settings, call recording rules, blocked numbers list, permissions manager (including `Phone Numbers` permission).
 - **Advanced Signaling** screen for custom REST & WebSocket server URLs, health check, and reconnect.
 - Built-in **Help & Feedback** sheet with copyable live diagnostics.
 
@@ -135,14 +140,19 @@ A complete Python signaling & SMSIP relay server lives in [`./server`](./server)
 
 ### Endpoints
 - `GET /health` — health status plus `active_numbers`, `inactive_numbers`, and `retention_days`
-- `POST /api/v1/numbers/register` — binds/restores active virtual number by `device_id` (or deactivates old number when `replace_existing: true`)
-- `GET /api/v1/peers/{number}` — returns `{ virtual_number, registered, active, online, last_seen_at, status }` (`online | offline | inactive | unregistered`)
-- `GET /api/v1/messages/pending?number=...` — fetches & clears queued offline SMSIP messages
-- `POST /api/v1/messages/send` — rejects `unregistered` (`404`) / `inactive` (`410`); delivers live over WebSocket or queues + triggers FCM push for registered offline peers
+- `POST /api/v1/numbers/register` — binds/restores active virtual number (and optional `sim_numbers`) by `device_id`, or deactivates old virtual number when `replace_existing: true`
+- `POST /api/v1/numbers/register-aliases` — syncs active hardware-detected `sim_numbers` alongside the device's `virtual_number`, deactivates removed SIMs, and protects existing `virtual` numbers from spoofing
+- `GET /api/v1/peers/{number}` — returns `{ virtual_number, registered, active, online, last_seen_at, status }` (`online | offline | inactive | unregistered`) for both Virtual and SIM numbers
+- `GET /api/v1/messages/pending?number=...&device_id=...` — fetches & clears queued offline SMSIP messages (including `photo_timer_mode` and `disappearing_ttl_seconds`) across all active lines on the device
+- `GET /api/v1/receipts/pending?number=...&device_id=...` — fetches & clears queued delivery/read receipts across all active lines on the device
+- `POST /api/v1/messages/send` — rejects `unregistered` (`404`) / `inactive` (`410`); delivers live over the device's WebSocket or queues + triggers FCM push for registered offline peers (preserving `photo_timer_mode` and `disappearing_ttl_seconds`)
+- `POST /api/v1/messages/delete` — cancels any unpopped queued copy, delivers live WebSocket `delete_message`, or queues offline delete + triggers silent FCM push
+- `GET /api/v1/messages/deletes/pending?number=...&device_id=...` — fetches & clears queued offline remote-delete commands on connect
+- `GET /api/v1/voicemail/inbox/{virtual_number}?device_id=...` — retrieves voicemails addressed to any active Virtual or SIM number on the device
 - `GET /api/v1/ice-servers` — returns STUN/TURN configuration from environment variables
 - `GET /api/v1/audio` — lists hardcoded call-status audio cues and upload availability
 - `GET /api/v1/audio/{sound_key}` — streams audio file from `server/assets/` (returns `404` until uploaded)
-- `WS /ws/{virtual_number}` — relays `offer`, `answer`, `ice_candidate`, `hangup`, `busy`, `chat_message`, `delivery_ack`, and `delivery_error`
+- `WS /ws/{virtual_number}` — relays `offer`, `answer`, `ice_candidate`, `hangup`, `busy`, `chat_message`, `delete_message`, `delivery_ack`, and `delivery_error` across same-device Virtual & SIM identities
 
 ### Call-Status Audio Assets (`server/assets/`)
 
@@ -204,9 +214,9 @@ Reference template: [`.env.example`](./.env.example).
 
 ## Permissions & Privacy
 
-- Uses **Storage Access Framework** (`OpenDocument` / `CreateDocument`) and **Android Photo Picker** — no broad storage permissions (`READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, or `READ_MEDIA_IMAGES`).
+- Uses **Storage Access Framework** (`OpenDocument` / `CreateDocument`), **Android Photo Picker**, and app-scoped `Android/data/<package>/files/Phone/` + `Android/media/<package>/Phone/` directories — zero broad storage permissions (`READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, or `READ_MEDIA_IMAGES`).
 - Uses a hashed, app-scoped **`Device ID`** (`SHA-256(ANDROID_ID)`) instead of restricted hardware identifiers (no IMEI/SERIAL/MAC).
-- Runtime permissions (`CONTACTS`, `CALL_LOG`, `SMS`, `PHONE_STATE`, `RECORD_AUDIO`, `CAMERA`, `POST_NOTIFICATIONS`) are requested gracefully when needed.
+- Runtime permissions (`CONTACTS`, `CALL_LOG`, `SMS`, `PHONE_STATE`, `PHONE_NUMBERS`, `RECORD_AUDIO`, `CAMERA`, `POST_NOTIFICATIONS`) are requested gracefully when needed.
 - Release builds enforce HTTPS/WSS (`cleartextTrafficPermitted="false"`) via `network_security_config.xml`.
 
 ---

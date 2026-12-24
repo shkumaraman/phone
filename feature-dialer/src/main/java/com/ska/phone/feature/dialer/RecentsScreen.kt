@@ -112,6 +112,7 @@ import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.CallRecordingEntity
 import com.ska.phone.core.webrtc.CallRecordingPlaybackState
+import com.ska.phone.core.telecom.safePositiveHashIndex
 import kotlin.math.abs
 
 private val BusinessCategories = listOf(
@@ -369,7 +370,7 @@ fun RecentsScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (showFavouritesStrip) {
-                    item(key = "favourites_strip") {
+                    item(key = "favourites_strip", contentType = "favourites_strip") {
                         RecentsFavouritesSection(
                             favourites = favourites,
                             expanded = isFavouritesExpanded,
@@ -381,7 +382,7 @@ fun RecentsScreen(
                         )
                     }
                 }
-                items(filtered, key = { it.id }) { entry ->
+                items(filtered, key = { it.id }, contentType = { "recent_call" }) { entry ->
                     val norm = normalizePhoneNumber(entry.number)
                     val note = state.callNotes[norm]
                     val callerTag = state.callerTags[norm]
@@ -407,7 +408,7 @@ fun RecentsScreen(
                     val showFeedbackPrompt = callerTag == null &&
                         !isBlocked &&
                         entry.number.isNotBlank() &&
-                        abs(norm.hashCode()) % 2 == 0
+                        safePositiveHashIndex(norm, 2) == 0
                     val promptIsSpam = abs(norm.hashCode()) % 4 == 2
 
                     SwipeToDismissBox(

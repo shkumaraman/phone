@@ -24,20 +24,24 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SimCard
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Voicemail
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -55,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
+import com.ska.phone.core.webrtc.PhoneStorageHelper
 import com.ska.phone.core.webrtc.ThemeMode
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
 
@@ -75,6 +80,7 @@ fun SettingsScreen(
     onOpenBlockedNumbers: () -> Unit,
     onOpenHelpFeedback: () -> Unit,
     onOpenAdvancedSignaling: () -> Unit,
+    onSetDefaultDisappearingSeconds: (Long) -> Unit = {},
     onCopyMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -83,6 +89,7 @@ fun SettingsScreen(
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
 
     var showRegenConfirm by remember { mutableStateOf(false) }
+    var showDisappearingDialog by remember { mutableStateOf(false) }
 
     val displayVirtualNumber = remember(state.preferences.virtualNumber) {
         IndianVirtualNumberGenerator.formatDisplay(state.preferences.virtualNumber)
@@ -124,7 +131,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item {
-                SettingsSectionCard(title = "Indian Virtual Number (VoIP)") {
+                SettingsSectionCard(title = "VoIP Reachable Lines") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -137,7 +144,7 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "VoIP calling and SMSIP line",
+                                text = "Virtual VoIP & SMSIP line",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -154,6 +161,84 @@ fun SettingsScreen(
                             Icon(Icons.Filled.ContentCopy, contentDescription = "Copy virtual number")
                         }
                     }
+
+                    if (state.simSlots.isNotEmpty()) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 10.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            state.simSlots.forEach { slot ->
+                                val normSim = IndianVirtualNumberGenerator.normalizeToE164(slot.number)
+                                val hasNumber = normSim.count { it.isDigit() } >= 7
+                                val formattedSim = if (hasNumber) {
+                                    IndianVirtualNumberGenerator.formatDisplay(normSim)
+                                } else {
+                                    ""
+                                }
+                                val isRegistered = hasNumber && normSim in state.preferences.registeredSimNumbers
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("voip_sim_line_${slot.slotIndex + 1}"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.SimCard,
+                                                contentDescription = null,
+                                                tint = if (hasNumber) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = if (hasNumber) formattedSim else "${slot.shortLabel} · ${slot.carrierName}",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            if (isRegistered) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.CheckCircle,
+                                                    contentDescription = "Registered for VoIP",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = when {
+                                                isRegistered -> "${slot.shortLabel} (${slot.carrierName}) · Auto-registered for VoIP & SMSIP"
+                                                hasNumber -> "${slot.shortLabel} (${slot.carrierName}) · Detected (syncing with server)"
+                                                else -> "Carrier did not share SIM number"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (hasNumber) {
+                                        IconButton(
+                                            onClick = {
+                                                clipboard?.setPrimaryClip(ClipData.newPlainText("sim_number", formattedSim))
+                                                onCopyMessage("${slot.shortLabel} number copied")
+                                            },
+                                            modifier = Modifier.testTag("copy_sim_number_${slot.slotIndex + 1}_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.ContentCopy,
+                                                contentDescription = "Copy ${slot.shortLabel} number",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (state.preferences.deviceId.isNotBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(
@@ -302,6 +387,16 @@ fun SettingsScreen(
 
             item {
                 SettingsNavRowCard(
+                    icon = Icons.Filled.Timer,
+                    title = "Default disappearing messages",
+                    subtitle = "${PhoneStorageHelper.formatDisappearingDuration(state.preferences.defaultDisappearingSeconds)} · Local SMSIP timer",
+                    testTag = "open_default_disappearing_row",
+                    onClick = { showDisappearingDialog = true }
+                )
+            }
+
+            item {
+                SettingsNavRowCard(
                     icon = Icons.Filled.Block,
                     title = "Blocked numbers",
                     subtitle = "${state.blockedNumbers.size} blocked",
@@ -355,6 +450,59 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRegenConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showDisappearingDialog) {
+        val options = listOf(
+            0L to "Off",
+            3600L to "1 hour",
+            86400L to "24 hours",
+            604800L to "7 days",
+            7776000L to "90 days"
+        )
+        AlertDialog(
+            onDismissRequest = { showDisappearingDialog = false },
+            title = { Text("Default disappearing messages") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Applies locally to new SMSIP messages unless customized in contact info.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    options.forEach { (seconds, label) ->
+                        val selected = state.preferences.defaultDisappearingSeconds == seconds
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onSetDefaultDisappearingSeconds(seconds)
+                                    showDisappearingDialog = false
+                                }
+                                .padding(horizontal = 4.dp)
+                                .testTag("default_disappearing_opt_$seconds"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = {
+                                    onSetDefaultDisappearingSeconds(seconds)
+                                    showDisappearingDialog = false
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(label, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDisappearingDialog = false }) { Text("Close") }
             }
         )
     }

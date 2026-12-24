@@ -159,7 +159,7 @@ object VCardHelper {
             val safeName = contact.displayName
                 .replace(Regex("[^A-Za-z0-9._-]"), "_")
                 .ifBlank { "contact" }
-            val dir = File(context.cacheDir, "shared_vcards").apply { mkdirs() }
+            val dir = AppStorageDirs.sharedVCardsDir(context)
             val file = File(dir, "$safeName.vcf")
             file.writeText(buildVCard(contact), StandardCharsets.UTF_8)
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)

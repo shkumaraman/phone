@@ -1,5 +1,7 @@
 package com.ska.phone.core.webrtc
 
+import android.content.Context
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import java.util.UUID
 import javax.inject.Inject
@@ -7,6 +9,7 @@ import javax.inject.Singleton
 
 @Singleton
 class LocalDataRepository @Inject constructor(
+    @ApplicationContext private val appContext: Context,
     private val callNoteDao: CallNoteDao,
     private val virtualContactDao: VirtualContactDao,
     private val webRtcMessageDao: WebRtcMessageDao,
@@ -15,7 +18,9 @@ class LocalDataRepository @Inject constructor(
     private val callerFeedbackDao: CallerFeedbackDao,
     private val scheduledMessageDao: ScheduledMessageDao,
     private val voicemailDao: VoicemailDao,
-    private val callRecordingDao: CallRecordingDao
+    private val callRecordingDao: CallRecordingDao,
+    private val chatDisappearingSettingDao: ChatDisappearingSettingDao,
+    private val cachedLinkPreviewDao: CachedLinkPreviewDao
 ) {
     val callNotes: Flow<List<CallNoteEntity>> = callNoteDao.observeAll()
     val virtualContacts: Flow<List<VirtualContactEntity>> = virtualContactDao.observeAll()
@@ -26,6 +31,7 @@ class LocalDataRepository @Inject constructor(
     val scheduledMessages: Flow<List<ScheduledMessageEntity>> = scheduledMessageDao.observeAll()
     val voicemails: Flow<List<VoicemailEntity>> = voicemailDao.observeAll()
     val callRecordings: Flow<List<CallRecordingEntity>> = callRecordingDao.observeAll()
+    val chatDisappearingSettings: Flow<List<ChatDisappearingSettingEntity>> = chatDisappearingSettingDao.observeAll()
 
     fun observeWebRtcConversation(peerNumber: String): Flow<List<WebRtcMessageEntity>> {
         val normalized = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
@@ -126,13 +132,89 @@ class LocalDataRepository @Inject constructor(
         webRtcMessageDao.markConversationRead(normalized)
     }
 
+    suspend fun getWebRtcMessageById(id: String): WebRtcMessageEntity? {
+        return webRtcMessageDao.getById(id)
+    }
+
+    suspend fun markWebRtcPhotoExpired(id: String) {
+        val existing = webRtcMessageDao.getById(id)
+        if (existing != null) {
+            PhoneStorageHelper.deleteMediaFileIfLocal(appContext, existing.mediaUri)
+            webRtcMessageDao.markPhotoExpired(id)
+        }
+    }
+
+    suspend fun markWebRtcMessageDeletedForEveryone(id: String) {
+        val existing = webRtcMessageDao.getById(id)
+        if (existing != null) {
+            PhoneStorageHelper.deleteMediaFileIfLocal(appContext, existing.mediaUri)
+            webRtcMessageDao.markDeletedForEveryone(id)
+        }
+    }
+
     suspend fun deleteWebRtcMessage(id: String) {
+        val existing = webRtcMessageDao.getById(id)
+        if (existing != null) {
+            PhoneStorageHelper.deleteMediaFileIfLocal(appContext, existing.mediaUri)
+        }
         webRtcMessageDao.deleteById(id)
     }
 
     suspend fun deleteWebRtcConversation(peerNumber: String) {
         val normalized = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
         webRtcMessageDao.deleteConversation(normalized)
+    }
+
+    suspend fun purgeExpiredDisappearingMessages(nowMillis: Long = System.currentTimeMillis()): Int {
+        val expired = webRtcMessageDao.getExpiredMessages(nowMillis)
+        if (expired.isEmpty()) return 0
+        expired.forEach { msg ->
+            PhoneStorageHelper.deleteMediaFileIfLocal(appContext, msg.mediaUri)
+        }
+        webRtcMessageDao.deleteExpiredMessages(nowMillis)
+        return expired.size
+    }
+
+    suspend fun setChatDisappearingDuration(peerNumber: String, durationSeconds: Long?) {
+        val normalized = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
+        if (normalized.isBlank()) return
+        if (durationSeconds == null) {
+            chatDisappearingSettingDao.deleteForPeer(normalized)
+        } else {
+            chatDisappearingSettingDao.upsert(
+                ChatDisappearingSettingEntity(
+                    normalizedPeerNumber = normalized,
+                    durationSeconds = durationSeconds.coerceAtLeast(0L),
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    suspend fun getChatDisappearingOverride(peerNumber: String): Long? {
+        val normalized = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
+        if (normalized.isBlank()) return null
+        return chatDisappearingSettingDao.getForPeer(normalized)?.durationSeconds
+    }
+
+    suspend fun getEffectiveDisappearingSeconds(peerNumber: String, defaultSeconds: Long): Long {
+        return getChatDisappearingOverride(peerNumber) ?: defaultSeconds.coerceAtLeast(0L)
+    }
+
+    suspend fun getCachedLinkPreview(url: String): CachedLinkPreviewEntity? {
+        return cachedLinkPreviewDao.getByUrl(url)
+    }
+
+    suspend fun getCachedLinkPreviewByImage(imageUrl: String): CachedLinkPreviewEntity? {
+        return cachedLinkPreviewDao.getByImageUrl(imageUrl)
+    }
+
+    suspend fun saveCachedLinkPreview(entity: CachedLinkPreviewEntity) {
+        cachedLinkPreviewDao.upsert(entity)
+    }
+
+    suspend fun updateLinkPreviewThumbnailPath(imageUrl: String, localPath: String) {
+        cachedLinkPreviewDao.updateLocalThumbnailPath(imageUrl, localPath)
     }
 
     suspend fun recordVirtualCall(

@@ -2,6 +2,7 @@ package com.ska.phone.feature.dialer
 
 import android.content.Context
 import android.net.Uri
+import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ska.phone.core.telecom.CallChannel
@@ -21,6 +22,7 @@ import com.ska.phone.core.telecom.RoleAndPermissionManager
 import com.ska.phone.core.telecom.SimManager
 import com.ska.phone.core.telecom.SimSlotInfo
 import com.ska.phone.core.telecom.SmsRepository
+import com.ska.phone.core.telecom.ContactPhoneIndex
 import com.ska.phone.core.telecom.VCardHelper
 import com.ska.phone.core.telecom.findByPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
@@ -40,6 +42,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -94,11 +97,17 @@ data class ContactDetailContext(
     val hasReadSms: Boolean = false,
     val recentMessages: List<ContactActivityMessage> = emptyList(),
     val connectedApps: List<ConnectedAppInfo> = emptyList(),
+    val disappearingOverrideSeconds: Long? = null,
+    val defaultDisappearingSeconds: Long = 0L,
     val isLoading: Boolean = false
-)
+) {
+    val effectiveDisappearingSeconds: Long
+        get() = disappearingOverrideSeconds ?: defaultDisappearingSeconds
+}
 
 data class DialerUiState(
     val dialNumber: String = "",
+    val dialSelection: TextRange = TextRange.Zero,
     val simSlots: List<SimSlotInfo> = emptyList(),
     val selectedSimId: Int? = null,
     val virtualNumber: String = "",
@@ -244,11 +253,12 @@ class DialerViewModel @Inject constructor(
                     }
                     .sortedBy { it.displayName.lowercase() }
 
+                val contactIndex = ContactPhoneIndex(mergedContacts)
                 val mergedCalls = (devCalls + mappedVirtualCalls)
                     .map { entry ->
                         val norm = normalizePhoneNumber(entry.number)
                         val isBlocked = blockedSet.contains(norm)
-                        val matchedContact = mergedContacts.findByPhoneNumber(entry.number)
+                        val matchedContact = contactIndex.find(entry.number)
                         entry.copy(
                             name = matchedContact?.displayName ?: entry.name.ifBlank { entry.number },
                             direction = if (isBlocked) CallDirection.BLOCKED else entry.direction,
@@ -259,6 +269,18 @@ class DialerViewModel @Inject constructor(
 
                 val computedDuplicates = computeDuplicateGroups(mergedContacts)
 
+                Tuple6(
+                    prefs,
+                    status,
+                    noteMap,
+                    callerTagMap,
+                    blockedSet,
+                    Triple(mergedCalls, mergedContacts, computedDuplicates)
+                )
+            }.flowOn(Dispatchers.Default).collect { result ->
+                val (prefs, status, noteMap, callerTagMap, blockedSet, listsTriple) = result
+                val (mergedCalls, mergedContacts, computedDuplicates) = listsTriple
+                val favNumbers = prefs.favoriteNumbers
                 _uiState.update { state ->
                     val resolvedSim = state.selectedSimId
                         ?: prefs.defaultCallSimId.takeIf { id -> state.simSlots.any { it.subscriptionId == id } }
@@ -279,7 +301,7 @@ class DialerViewModel @Inject constructor(
                         callVibrationEnabled = prefs.callVibrationEnabled
                     )
                 }
-            }.collect { }
+            }
         }
     }
 
@@ -321,21 +343,99 @@ class DialerViewModel @Inject constructor(
     }
 
     fun appendDigit(digit: String) {
-        _uiState.update { it.copy(dialNumber = it.dialNumber + digit) }
+        insertInDialNumber(digit)
+    }
+
+    fun insertInDialNumber(inserted: String) {
+        if (inserted.isEmpty()) return
+        _uiState.update { state ->
+            val current = state.dialNumber
+            val start = state.dialSelection.min.coerceIn(0, current.length)
+            val end = state.dialSelection.max.coerceIn(0, current.length)
+            val updated = current.substring(0, start) + inserted + current.substring(end)
+            val nextCursor = (start + inserted.length).coerceIn(0, updated.length)
+            state.copy(
+                dialNumber = updated,
+                dialSelection = TextRange(nextCursor)
+            )
+        }
     }
 
     fun setDialNumber(number: String) {
-        _uiState.update { it.copy(dialNumber = number) }
+        _uiState.update {
+            it.copy(
+                dialNumber = number,
+                dialSelection = TextRange(number.length)
+            )
+        }
+    }
+
+    fun updateDialField(text: String, selection: TextRange) {
+        val filtered = text.filter { ch ->
+            ch.isDigit() || ch == '+' || ch == '*' || ch == '#' || ch == ',' || ch == ';'
+        }
+        _uiState.update { state ->
+            val clamped = TextRange(
+                selection.start.coerceIn(0, filtered.length),
+                selection.end.coerceIn(0, filtered.length)
+            )
+            state.copy(
+                dialNumber = filtered,
+                dialSelection = clamped
+            )
+        }
+    }
+
+    fun updateDialSelection(selection: TextRange) {
+        _uiState.update { state ->
+            val len = state.dialNumber.length
+            val clamped = TextRange(
+                selection.start.coerceIn(0, len),
+                selection.end.coerceIn(0, len)
+            )
+            if (clamped == state.dialSelection) state else state.copy(dialSelection = clamped)
+        }
     }
 
     fun backspace() {
+        deleteAtDialCursor()
+    }
+
+    fun deleteAtDialCursor() {
         _uiState.update { state ->
-            state.copy(dialNumber = if (state.dialNumber.isNotEmpty()) state.dialNumber.dropLast(1) else "")
+            val current = state.dialNumber
+            if (current.isEmpty()) {
+                return@update if (state.dialSelection == TextRange.Zero) state else state.copy(dialSelection = TextRange.Zero)
+            }
+            val start = state.dialSelection.min.coerceIn(0, current.length)
+            val end = state.dialSelection.max.coerceIn(0, current.length)
+            when {
+                start != end -> {
+                    val updated = current.substring(0, start) + current.substring(end)
+                    state.copy(
+                        dialNumber = updated,
+                        dialSelection = TextRange(start.coerceIn(0, updated.length))
+                    )
+                }
+                start > 0 -> {
+                    val updated = current.substring(0, start - 1) + current.substring(start)
+                    state.copy(
+                        dialNumber = updated,
+                        dialSelection = TextRange((start - 1).coerceIn(0, updated.length))
+                    )
+                }
+                else -> state
+            }
         }
     }
 
     fun clearDialNumber() {
-        _uiState.update { it.copy(dialNumber = "") }
+        _uiState.update {
+            it.copy(
+                dialNumber = "",
+                dialSelection = TextRange.Zero
+            )
+        }
     }
 
     fun selectSim(subscriptionId: Int) {
@@ -419,6 +519,14 @@ class DialerViewModel @Inject constructor(
                 .filter { it.body.isNotBlank() }
                 .sortedByDescending { it.timestampMillis }
                 .take(20)
+            val defaultDisappearing = runCatching {
+                preferencesDataStore.preferencesFlow.first().defaultDisappearingSeconds
+            }.getOrDefault(0L)
+            val overrideDisappearing = if (primaryNumber.isNotBlank()) {
+                runCatching { localDataRepository.getChatDisappearingOverride(primaryNumber) }.getOrNull()
+            } else {
+                null
+            }
 
             if (_contactDetailContext.value.contactKey == key) {
                 _contactDetailContext.value = ContactDetailContext(
@@ -426,9 +534,32 @@ class DialerViewModel @Inject constructor(
                     hasReadSms = canReadSms,
                     recentMessages = mergedMsgs,
                     connectedApps = apps,
+                    disappearingOverrideSeconds = overrideDisappearing,
+                    defaultDisappearingSeconds = defaultDisappearing,
                     isLoading = false
                 )
             }
+        }
+    }
+
+    fun setContactDisappearingDuration(number: String, durationSeconds: Long?) {
+        val cleanNumber = number.trim()
+        if (cleanNumber.isBlank()) return
+        viewModelScope.launch {
+            localDataRepository.setChatDisappearingDuration(cleanNumber, durationSeconds)
+            val defaultSeconds = preferencesDataStore.preferencesFlow.first().defaultDisappearingSeconds
+            _contactDetailContext.update { ctx ->
+                ctx.copy(
+                    disappearingOverrideSeconds = durationSeconds,
+                    defaultDisappearingSeconds = defaultSeconds
+                )
+            }
+            val label = if (durationSeconds == null) {
+                "Default (${com.ska.phone.core.webrtc.PhoneStorageHelper.formatDisappearingDuration(defaultSeconds)})"
+            } else {
+                com.ska.phone.core.webrtc.PhoneStorageHelper.formatDisappearingDuration(durationSeconds)
+            }
+            _uiState.update { it.copy(statusMessage = "Disappearing messages: $label") }
         }
     }
 
@@ -931,5 +1062,14 @@ class DialerViewModel @Inject constructor(
         val third: C,
         val fourth: D,
         val fifth: E
+    )
+
+    private data class Tuple6<A, B, C, D, E, F>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D,
+        val fifth: E,
+        val sixth: F
     )
 }

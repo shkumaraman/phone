@@ -94,7 +94,7 @@ class CallAudioCuePlayer @Inject constructor(
     }
 
     private fun resolveCachedCueFile(url: String, normalizedKey: String): File? {
-        val cacheDir = File(context.cacheDir, AUDIO_CACHE_DIR).apply { mkdirs() }
+        val cacheDir = PhoneStorageHelper.callAudioCuesDir(context)
         val target = File(cacheDir, "$normalizedKey.mp3")
         if (target.exists() && target.length() > 1024L) {
             return target
