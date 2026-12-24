@@ -381,6 +381,7 @@ class ContactsRepository @Inject constructor(
             ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
                 .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, accountType)
                 .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, accountName)
+                .withValue(ContactsContract.RawContacts.STARRED, if (request.isFavorite) 1 else 0)
                 .build()
         )
 
@@ -458,6 +459,12 @@ class ContactsRepository @Inject constructor(
     private fun updateExistingContact(request: ContactSaveRequest, cleanName: String): Result<String> {
         val rawId = request.existingRawContactId ?: return Result.failure(IllegalArgumentException("Missing raw contact id"))
         val ops = ArrayList<ContentProviderOperation>()
+        ops.add(
+            ContentProviderOperation.newUpdate(ContactsContract.RawContacts.CONTENT_URI)
+                .withSelection("${ContactsContract.RawContacts._ID} = ?", arrayOf(rawId))
+                .withValue(ContactsContract.RawContacts.STARRED, if (request.isFavorite) 1 else 0)
+                .build()
+        )
         ops.add(
             ContentProviderOperation.newDelete(ContactsContract.Data.CONTENT_URI)
                 .withSelection(
@@ -586,6 +593,36 @@ class ContactsRepository @Inject constructor(
             context.contentResolver.delete(uri, null, null) > 0
         } catch (_: Exception) {
             false
+        }
+    }
+
+    suspend fun getOwnProfilePhotoUri(): String? = withContext(Dispatchers.IO) {
+        if (!hasReadContacts()) return@withContext null
+        try {
+            val projection = arrayOf(
+                ContactsContract.Profile.PHOTO_URI,
+                ContactsContract.Profile.PHOTO_THUMBNAIL_URI
+            )
+            context.contentResolver.query(
+                ContactsContract.Profile.CONTENT_URI,
+                projection,
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val photoIdx = cursor.getColumnIndex(ContactsContract.Profile.PHOTO_URI)
+                    val thumbIdx = cursor.getColumnIndex(ContactsContract.Profile.PHOTO_THUMBNAIL_URI)
+                    val photo = if (photoIdx >= 0) cursor.getString(photoIdx) else null
+                    val thumb = if (thumbIdx >= 0) cursor.getString(thumbIdx) else null
+                    return@withContext photo?.takeIf { it.isNotBlank() } ?: thumb?.takeIf { it.isNotBlank() }
+                }
+            }
+            null
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 

@@ -117,6 +117,7 @@ data class MessagesUiState(
     val pendingMmsFallback: PendingMmsFallback? = null,
     val isReadOnlyThread: Boolean = false,
     val isCallableThread: Boolean = true,
+    val isSelfChat: Boolean = false,
     val linkPreviews: Map<String, LinkPreviewData> = emptyMap(),
     val scheduledMessages: List<ScheduledMessageEntity> = emptyList(),
     val statusMessage: String? = null
@@ -430,6 +431,9 @@ class MessagesViewModel @Inject constructor(
             phoneNumbersMatch(it.peerAddress, cleaned)
         }
         val matchedContact = _uiState.value.contacts.findByPhoneNumber(cleaned)
+        val isLocalSelfSim = _uiState.value.simSlots.any { slot ->
+            slot.number.isNotBlank() && phoneNumbersMatch(slot.number, cleaned)
+        }
         val isReadOnly = SmartMessageParser.isReadOnlySender(cleaned)
         val isCallable = SmartMessageParser.isCallableSender(cleaned)
         _uiState.update { state ->
@@ -437,16 +441,36 @@ class MessagesViewModel @Inject constructor(
                 activePeerAddress = cleaned,
                 activePeerName = matchedContact?.displayName ?: existingThread?.displayName ?: cleaned,
                 activePeerPhotoUri = matchedContact?.photoUri ?: existingThread?.photoUri,
-                activePeerAvailability = if (isReadOnly) PeerAvailability.UNREGISTERED else PeerAvailability.CHECKING,
-                composerChannel = if (isReadOnly) CallChannel.SIM else (preferredChannel ?: existingThread?.channel ?: state.composerChannel),
+                activePeerAvailability = when {
+                    isLocalSelfSim -> PeerAvailability.ONLINE
+                    isReadOnly -> PeerAvailability.UNREGISTERED
+                    else -> PeerAvailability.CHECKING
+                },
+                composerChannel = when {
+                    isLocalSelfSim -> CallChannel.VOIP
+                    isReadOnly -> CallChannel.SIM
+                    else -> preferredChannel ?: existingThread?.channel ?: state.composerChannel
+                },
                 photoTimerMode = PhotoTimerMode.ALWAYS,
                 isReadOnlyThread = isReadOnly,
-                isCallableThread = isCallable
+                isCallableThread = isCallable,
+                isSelfChat = isLocalSelfSim
             )
         }
         peerLookupJob?.cancel()
         if (!isReadOnly) {
             peerLookupJob = viewModelScope.launch {
+                val isSelf = isLocalSelfSim || webRtcCoordinator.isOwnNumber(cleaned)
+                if (isSelf && phoneNumbersMatch(activePeerFlow.value, cleaned)) {
+                    _uiState.update {
+                        it.copy(
+                            isSelfChat = true,
+                            activePeerAvailability = PeerAvailability.ONLINE,
+                            composerChannel = CallChannel.VOIP
+                        )
+                    }
+                    return@launch
+                }
                 val availability = webRtcCoordinator.checkPeerAvailability(cleaned)
                 if (phoneNumbersMatch(activePeerFlow.value, cleaned)) {
                     applyPeerAvailability(availability, notifyIfDisabled = false)
@@ -481,6 +505,7 @@ class MessagesViewModel @Inject constructor(
                 activePeerAvailability = PeerAvailability.UNKNOWN,
                 isReadOnlyThread = false,
                 isCallableThread = true,
+                isSelfChat = false,
                 pendingAttachment = null,
                 pendingFallbackBody = null,
                 pendingFallbackAttachment = null,
@@ -631,6 +656,11 @@ class MessagesViewModel @Inject constructor(
             )
         }
 
+        if (_uiState.value.isSelfChat) {
+            sendViaSmsip(peer, trimmed, attachment, selectedTimerMode, isSelfChat = true)
+            return
+        }
+
         if (_uiState.value.composerChannel == CallChannel.VOIP) {
             val availability = _uiState.value.activePeerAvailability
             if (availability == PeerAvailability.UNREGISTERED || availability == PeerAvailability.INACTIVE) {
@@ -660,10 +690,15 @@ class MessagesViewModel @Inject constructor(
         peer: String,
         body: String,
         attachment: PendingMediaAttachment?,
-        photoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS
+        photoTimerMode: PhotoTimerMode = PhotoTimerMode.ALWAYS,
+        isSelfChat: Boolean = false
     ) {
         viewModelScope.launch {
-            val base64 = attachment?.let { MediaCompressionHelper.encodeFileToBase64(it.localUri) }
+            val base64 = if (isSelfChat) {
+                null
+            } else {
+                attachment?.let { MediaCompressionHelper.encodeFileToBase64(it.localUri) }
+            }
             val result = webRtcCoordinator.sendVoipMessage(
                 peerNumber = peer,
                 body = body,
@@ -673,6 +708,7 @@ class MessagesViewModel @Inject constructor(
                 mediaSizeBytes = attachment?.sizeBytes ?: 0,
                 photoTimerMode = photoTimerMode
             )
+            if (isSelfChat) return@launch
             result.peerAvailability?.let { availability ->
                 if (availability == PeerAvailability.UNREGISTERED || availability == PeerAvailability.INACTIVE) {
                     applyPeerAvailability(availability, notifyIfDisabled = true)
@@ -829,8 +865,11 @@ class MessagesViewModel @Inject constructor(
         viewModelScope.launch {
             if (item.channel == CallChannel.VOIP) {
                 if (deleteForEveryone && item.isOutgoing && !item.deletedForEveryone && peer.isNotBlank()) {
+                    val isSelf = _uiState.value.isSelfChat || webRtcCoordinator.isOwnNumber(peer)
                     webRtcCoordinator.deleteMessageForEveryone(item.id, peer)
-                    _uiState.update { it.copy(statusMessage = "Message deleted for everyone") }
+                    _uiState.update {
+                        it.copy(statusMessage = if (isSelf) "Message deleted" else "Message deleted for everyone")
+                    }
                     refreshInbox()
                     return@launch
                 } else {

@@ -202,7 +202,9 @@ class WebRtcCoordinator @Inject constructor(
 
     suspend fun checkPeerAvailability(peerNumber: String): PeerAvailability {
         val cleaned = peerNumber.trim()
-        if (cleaned.isBlank() || !networkMonitor.checkCurrentlyOnline()) {
+        if (cleaned.isBlank()) return PeerAvailability.UNKNOWN
+        if (isOwnNumber(cleaned)) return PeerAvailability.ONLINE
+        if (!networkMonitor.checkCurrentlyOnline()) {
             return PeerAvailability.UNKNOWN
         }
         val prefs = preferencesDataStore.ensureProvisioned()
@@ -210,6 +212,34 @@ class WebRtcCoordinator @Inject constructor(
         return signalingRepository.checkPeerStatus(prefs.signalingRestUrl, normalizedPeer)
             .map { it.toAvailability() }
             .getOrDefault(PeerAvailability.UNKNOWN)
+    }
+
+    suspend fun isOwnNumber(peerNumber: String): Boolean {
+        val candidateNorm = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
+        if (candidateNorm.isBlank()) return false
+        val prefs = runCatching { preferencesDataStore.ensureProvisioned() }.getOrNull()
+        if (isOwnVoipIdentity(candidateNorm, prefs)) return true
+        val detectedLines = cachedDetectedSimLines.ifEmpty {
+            runCatching { simIdentityProvider.getDetectedSimLines() }.getOrDefault(emptyList())
+        }
+        val ownCandidates = buildSet {
+            addAll(cachedOwnNumbers)
+            if (prefs != null) addAll(prefs.ownVoipIdentities())
+            detectedLines.forEach { line ->
+                val norm = IndianVirtualNumberGenerator.normalizeToE164(line.number)
+                if (norm.isNotBlank()) add(norm)
+            }
+        }
+        if (candidateNorm in ownCandidates) return true
+        val candidateDigits = candidateNorm.filter { it.isDigit() }
+        if (candidateDigits.length >= 10) {
+            val tail = candidateDigits.takeLast(10)
+            return ownCandidates.any { own ->
+                val ownDigits = own.filter { it.isDigit() }
+                ownDigits.length >= 10 && ownDigits.endsWith(tail)
+            }
+        }
+        return false
     }
 
     fun updateFcmToken(token: String) {
@@ -1172,13 +1202,14 @@ class WebRtcCoordinator @Inject constructor(
         )
         val resolvedMode = if (hasMedia) photoTimerMode else PhotoTimerMode.ALWAYS
 
+        val isSelf = isOwnNumber(normalizedPeer)
         localDataRepository.saveWebRtcMessage(
             WebRtcMessageEntity(
                 id = messageId,
                 peerNumber = normalizedPeer,
                 body = trimmed,
                 isOutgoing = true,
-                status = WebRtcMessageStatus.SENDING.name,
+                status = if (isSelf) WebRtcMessageStatus.READ.name else WebRtcMessageStatus.SENDING.name,
                 isRead = true,
                 timestampMillis = timestamp,
                 mediaUri = mediaUri,
@@ -1189,6 +1220,9 @@ class WebRtcCoordinator @Inject constructor(
                 expiresAtMillis = computeExpiresAtMillis(timestamp, effectiveTtl)
             )
         )
+        if (isSelf) {
+            return VoipSendResult(WebRtcMessageStatus.READ, PeerAvailability.ONLINE)
+        }
 
         val canUseP2pDataChannel = _callState.value.peerNumber == normalizedPeer &&
             isP2pDataChannelOpen.value &&
@@ -1294,7 +1328,7 @@ class WebRtcCoordinator @Inject constructor(
                 peerNumber = normalizedPeer,
                 body = trimmed,
                 isOutgoing = true,
-                status = WebRtcMessageStatus.QUEUED.name,
+                status = if (isOwnNumber(normalizedPeer)) WebRtcMessageStatus.READ.name else WebRtcMessageStatus.QUEUED.name,
                 isRead = true,
                 timestampMillis = timestamp,
                 mediaUri = mediaUri,
@@ -1312,6 +1346,7 @@ class WebRtcCoordinator @Inject constructor(
         val normalizedPeer = IndianVirtualNumberGenerator.normalizeToE164(peerNumber)
         if (cleanId.isBlank() || normalizedPeer.isBlank()) return
         localDataRepository.markWebRtcMessageDeletedForEveryone(cleanId)
+        if (isOwnNumber(normalizedPeer)) return
 
         val prefs = preferencesDataStore.ensureProvisioned()
         val fromIdentity = prefs.resolveOutgoingIdentity(normalizedPeer)

@@ -324,11 +324,6 @@ fun NewChatScreen(
                                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                 )
                             }
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Chat,
-                                contentDescription = "Open chat",
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
                         }
                     }
                 }

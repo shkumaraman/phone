@@ -389,7 +389,7 @@ fun SettingsScreen(
                 SettingsNavRowCard(
                     icon = Icons.Filled.Timer,
                     title = "Default disappearing messages",
-                    subtitle = "${PhoneStorageHelper.formatDisappearingDuration(state.preferences.defaultDisappearingSeconds)} · Local SMSIP timer",
+                    subtitle = "${PhoneStorageHelper.formatDisappearingDuration(state.preferences.defaultDisappearingSeconds)} · SMSIP timer",
                     testTag = "open_default_disappearing_row",
                     onClick = { showDisappearingDialog = true }
                 )
@@ -468,7 +468,7 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "Applies locally to new SMSIP messages unless customized in contact info.",
+                        text = "Applies to new SMSIP messages unless customized in contact info.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

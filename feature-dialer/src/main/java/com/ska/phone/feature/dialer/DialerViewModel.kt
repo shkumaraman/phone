@@ -111,6 +111,8 @@ data class DialerUiState(
     val simSlots: List<SimSlotInfo> = emptyList(),
     val selectedSimId: Int? = null,
     val virtualNumber: String = "",
+    val ownRegisteredSimNumbers: Set<String> = emptySet(),
+    val ownProfilePhotoUri: String? = null,
     val deviceId: String = "",
     val signalingStatus: SignalingConnectionStatus = SignalingConnectionStatus.DISCONNECTED,
     val recentsFilter: RecentsFilter = RecentsFilter.ALL,
@@ -285,8 +287,17 @@ class DialerViewModel @Inject constructor(
                     val resolvedSim = state.selectedSimId
                         ?: prefs.defaultCallSimId.takeIf { id -> state.simSlots.any { it.subscriptionId == id } }
                         ?: state.simSlots.firstOrNull()?.subscriptionId
+                    val resolvedOwnDp = _uiState.value.ownProfilePhotoUri?.takeIf { it.isNotBlank() }
+                        ?: resolveMatchingOwnContactPhoto(
+                            contacts = mergedContacts,
+                            virtualNumber = prefs.virtualNumber,
+                            simSlots = state.simSlots,
+                            registeredSimNumbers = prefs.registeredSimNumbers
+                        )
                     state.copy(
                         virtualNumber = prefs.virtualNumber,
+                        ownRegisteredSimNumbers = prefs.registeredSimNumbers,
+                        ownProfilePhotoUri = resolvedOwnDp,
                         deviceId = prefs.deviceId,
                         signalingStatus = status,
                         selectedSimId = resolvedSim,
@@ -321,14 +332,23 @@ class DialerViewModel @Inject constructor(
                 entry.copy(simLabel = simManager.getSlotLabel(sims, entry.simSubscriptionId))
             }
             val contacts = contactsRepository.getDeviceContacts()
+            val profilePhotoUri = contactsRepository.getOwnProfilePhotoUri()
             val targets = contactsRepository.getAvailableStorageTargets()
             deviceCallsFlow.value = calls
             deviceContactsFlow.value = contacts
             val roles = roleAndPermissionManager.getRoleStatus()
             val perms = roleAndPermissionManager.getPermissionStatuses()
             _uiState.update { state ->
+                val resolvedOwnDp = profilePhotoUri?.takeIf { it.isNotBlank() }
+                    ?: resolveMatchingOwnContactPhoto(
+                        contacts = contacts,
+                        virtualNumber = state.virtualNumber,
+                        simSlots = sims,
+                        registeredSimNumbers = state.ownRegisteredSimNumbers
+                    )
                 state.copy(
                     simSlots = sims,
+                    ownProfilePhotoUri = resolvedOwnDp,
                     selectedSimId = state.selectedSimId?.takeIf { id -> sims.any { it.subscriptionId == id } }
                         ?: sims.firstOrNull()?.subscriptionId,
                     storageTargets = targets,
@@ -340,6 +360,28 @@ class DialerViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    private fun resolveMatchingOwnContactPhoto(
+        contacts: List<DeviceContact>,
+        virtualNumber: String,
+        simSlots: List<SimSlotInfo>,
+        registeredSimNumbers: Set<String>
+    ): String? {
+        val candidates = buildList {
+            if (virtualNumber.isNotBlank()) add(virtualNumber)
+            simSlots.forEach { slot ->
+                if (slot.number.isNotBlank()) add(slot.number)
+            }
+            registeredSimNumbers.forEach { num ->
+                if (num.isNotBlank()) add(num)
+            }
+        }
+        candidates.forEach { num ->
+            val matchPhoto = contacts.findByPhoneNumber(num)?.photoUri
+            if (!matchPhoto.isNullOrBlank()) return matchPhoto
+        }
+        return null
     }
 
     fun appendDigit(digit: String) {
@@ -707,6 +749,10 @@ class DialerViewModel @Inject constructor(
                     email = request.email,
                     note = request.note
                 )
+                val norm = normalizePhoneNumber(request.primaryNumber)
+                if (norm.isNotBlank()) {
+                    preferencesDataStore.setFavoriteNumbers(listOf(norm), request.isFavorite)
+                }
                 refreshAll()
                 val msg = "Saved to VoIP Virtual"
                 _uiState.update { it.copy(statusMessage = msg) }

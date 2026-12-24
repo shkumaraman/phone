@@ -1,5 +1,7 @@
 package com.ska.phone.feature.dialer
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -25,10 +27,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SimCard
@@ -40,14 +46,17 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -62,12 +72,25 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.ska.phone.core.telecom.ContactPhotoCache
 import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.telecom.DeviceContact
 import com.ska.phone.core.telecom.VCardHelper
+import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
 
+private data class OwnNumberLine(
+    val id: String,
+    val label: String,
+    val subtitle: String,
+    val rawNumber: String,
+    val formattedNumber: String,
+    val isVirtual: Boolean
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContactsScreen(
     state: DialerUiState,
@@ -88,6 +111,7 @@ fun ContactsScreen(
     onClearCallHistory: () -> Unit,
     onOpenHelpFeedback: () -> Unit,
     onMessageToast: (String) -> Unit,
+    onMessageSelf: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -95,6 +119,7 @@ fun ContactsScreen(
     var showOrganizeSheet by remember { mutableStateOf(false) }
     var showCopyMoveDialog by remember { mutableStateOf(false) }
     var showDuplicatesSheet by remember { mutableStateOf(false) }
+    var showYourInfoSheet by remember { mutableStateOf(false) }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -162,12 +187,65 @@ fun ContactsScreen(
     }
 
     val isSearching = state.contactSearchQuery.isNotBlank()
-    val formattedVirtual = remember(state.virtualNumber) {
+    val ownLines = remember(state.virtualNumber, state.simSlots, state.ownRegisteredSimNumbers) {
+        val lines = mutableListOf<OwnNumberLine>()
         if (state.virtualNumber.isNotBlank()) {
-            IndianVirtualNumberGenerator.formatDisplay(state.virtualNumber)
-        } else {
-            ""
+            lines.add(
+                OwnNumberLine(
+                    id = "virtual",
+                    label = "Virtual number",
+                    subtitle = "VoIP & SMSIP",
+                    rawNumber = state.virtualNumber,
+                    formattedNumber = IndianVirtualNumberGenerator.formatDisplay(state.virtualNumber),
+                    isVirtual = true
+                )
+            )
         }
+        state.simSlots.forEach { slot ->
+            val cleaned = slot.number.trim()
+            if (cleaned.isNotBlank()) {
+                val alreadyListed = lines.any { it.rawNumber.isNotBlank() && phoneNumbersMatch(it.rawNumber, cleaned) }
+                if (!alreadyListed) {
+                    lines.add(
+                        OwnNumberLine(
+                            id = "sim_${slot.subscriptionId}",
+                            label = slot.shortLabel,
+                            subtitle = slot.carrierName.ifBlank { "Mobile network" },
+                            rawNumber = cleaned,
+                            formattedNumber = IndianVirtualNumberGenerator.formatDisplay(cleaned),
+                            isVirtual = false
+                        )
+                    )
+                }
+            } else {
+                lines.add(
+                    OwnNumberLine(
+                        id = "sim_empty_${slot.subscriptionId}",
+                        label = slot.shortLabel,
+                        subtitle = slot.carrierName.ifBlank { "Mobile network" },
+                        rawNumber = "",
+                        formattedNumber = "Number unavailable on SIM",
+                        isVirtual = false
+                    )
+                )
+            }
+        }
+        state.ownRegisteredSimNumbers.sorted().forEach { simNum ->
+            val cleaned = simNum.trim()
+            if (cleaned.isNotBlank() && lines.none { it.rawNumber.isNotBlank() && phoneNumbersMatch(it.rawNumber, cleaned) }) {
+                lines.add(
+                    OwnNumberLine(
+                        id = "reg_sim_$cleaned",
+                        label = "SIM number",
+                        subtitle = "Registered on SMSIP",
+                        rawNumber = cleaned,
+                        formattedNumber = IndianVirtualNumberGenerator.formatDisplay(cleaned),
+                        isVirtual = false
+                    )
+                )
+            }
+        }
+        lines.toList()
     }
 
     Box(
@@ -326,9 +404,10 @@ fun ContactsScreen(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(top = 4.dp, bottom = 92.dp)
             ) {
-                if (!isSearching && formattedVirtual.isNotBlank()) {
+                if (!isSearching && ownLines.isNotEmpty()) {
                     item(key = "your_info_card") {
                         Surface(
+                            onClick = { showYourInfoSheet = true },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 8.dp)
@@ -342,55 +421,25 @@ fun ContactsScreen(
                                     .padding(horizontal = 14.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primaryContainer),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "ME",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
+                                OwnProfileAvatar(
+                                    photoUri = state.ownProfilePhotoUri,
+                                    size = 44.dp
+                                )
                                 Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Your info",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Text(
-                                        text = formattedVirtual,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                IconButton(
-                                    onClick = {
-                                        val shareIntent = VCardHelper.createShareTextIntent(
-                                            title = "My virtual number",
-                                            body = "Reach me on Phone (VoIP / SMSIP): $formattedVirtual"
-                                        )
-                                        runCatching {
-                                            context.startActivity(Intent.createChooser(shareIntent, "Share your info"))
-                                        }.onFailure {
-                                            onMessageToast("No app available to share")
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("share_your_info_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Share,
-                                        contentDescription = "Share your info",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                                Text(
+                                    text = "Your Info",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = "Open Your Info",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }
@@ -571,6 +620,238 @@ fun ContactsScreen(
             onCleanAll = onCleanAllDuplicates,
             onDismiss = { showDuplicatesSheet = false }
         )
+    }
+
+    if (showYourInfoSheet) {
+        YourInfoBottomSheet(
+            photoUri = state.ownProfilePhotoUri,
+            ownLines = ownLines,
+            onCopyNumber = { number ->
+                val clipboard = context.getSystemService(ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(ClipData.newPlainText("My number", number))
+                onMessageToast("Number copied")
+            },
+            onShareText = { title, body ->
+                val shareIntent = VCardHelper.createShareTextIntent(title = title, body = body)
+                runCatching {
+                    context.startActivity(Intent.createChooser(shareIntent, "Share Your Info"))
+                }.onFailure {
+                    onMessageToast("No app available to share")
+                }
+            },
+            onMessageNumber = { rawNumber ->
+                showYourInfoSheet = false
+                onMessageSelf(rawNumber)
+            },
+            onDismiss = { showYourInfoSheet = false }
+        )
+    }
+}
+
+@Composable
+private fun OwnProfileAvatar(
+    photoUri: String?,
+    size: Dp,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var bitmap by remember(photoUri) {
+        mutableStateOf(photoUri?.let { ContactPhotoCache.getCached(it) })
+    }
+    LaunchedEffect(photoUri) {
+        if (!photoUri.isNullOrBlank() && bitmap == null) {
+            bitmap = ContactPhotoCache.load(context, photoUri)
+        }
+    }
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primaryContainer),
+        contentAlignment = Alignment.Center
+    ) {
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded.asImageBitmap(),
+                contentDescription = "Your Info photo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.matchParentSize()
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Filled.Person,
+                contentDescription = "Your Info",
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(size * 0.56f)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun YourInfoBottomSheet(
+    photoUri: String?,
+    ownLines: List<OwnNumberLine>,
+    onCopyNumber: (String) -> Unit,
+    onShareText: (String, String) -> Unit,
+    onMessageNumber: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val shareableLines = remember(ownLines) { ownLines.filter { it.rawNumber.isNotBlank() } }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            OwnProfileAvatar(photoUri = photoUri, size = 80.dp)
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "Your Info",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (shareableLines.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = if (shareableLines.size == 1) "1 number" else "${shareableLines.size} numbers",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                ownLines.forEach { line ->
+                    val hasNumber = line.rawNumber.isNotBlank()
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("your_info_line_${line.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (line.isVirtual) MaterialTheme.colorScheme.primaryContainer
+                                        else MaterialTheme.colorScheme.secondaryContainer
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (line.isVirtual) Icons.Filled.WifiCalling3 else Icons.Filled.SimCard,
+                                    contentDescription = line.label,
+                                    tint = if (line.isVirtual) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = line.formattedNumber,
+                                    style = if (hasNumber) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
+                                    color = if (hasNumber) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${line.label} · ${line.subtitle}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (hasNumber) {
+                                IconButton(
+                                    onClick = { onMessageNumber(line.rawNumber) },
+                                    modifier = Modifier.testTag("your_info_message_${line.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Chat,
+                                        contentDescription = "Message ${line.label}",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onCopyNumber(line.formattedNumber) },
+                                    modifier = Modifier.testTag("your_info_copy_${line.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.ContentCopy,
+                                        contentDescription = "Copy ${line.label}",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        onShareText(
+                                            line.label,
+                                            "${line.label}: ${line.formattedNumber}"
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("your_info_share_${line.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Share,
+                                        contentDescription = "Share ${line.label}",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (shareableLines.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(18.dp))
+                Button(
+                    onClick = {
+                        val text = shareableLines.joinToString("\n") {
+                            "${it.label}: ${it.formattedNumber}"
+                        }
+                        onShareText("My Phone numbers", text)
+                    },
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("your_info_share_all_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Share all numbers")
+                }
+            }
+        }
     }
 }
 

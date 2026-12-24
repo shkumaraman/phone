@@ -20,3 +20,6 @@ debug.keystore
 server/signaling.db
 __pycache__/
 *.pyc
+/public/
+.build-outputs/
+.aistudio/

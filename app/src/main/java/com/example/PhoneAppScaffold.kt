@@ -73,7 +73,9 @@ import com.ska.phone.core.telecom.findByPhoneNumber
 import com.ska.phone.core.telecom.normalizePhoneNumber
 import com.ska.phone.core.telecom.phoneNumbersMatch
 import com.ska.phone.feature.dialer.ClearCallHistoryDialog
+import com.ska.phone.feature.dialer.AddToContactsBottomSheet
 import com.ska.phone.feature.dialer.ContactDetailScreen
+import com.ska.phone.feature.dialer.ContactDraft
 import com.ska.phone.feature.dialer.ContactsScreen
 import com.ska.phone.feature.dialer.CreateEditContactScreen
 import com.ska.phone.feature.dialer.DialerViewModel
@@ -166,6 +168,8 @@ fun PhoneAppScaffold(
     var selectedContact by remember { mutableStateOf<DeviceContact?>(null) }
     var editingContact by remember { mutableStateOf<DeviceContact?>(null) }
     var prefillContactNumber by remember { mutableStateOf("") }
+    var contactEditorDraft by remember { mutableStateOf<ContactDraft?>(null) }
+    var showQuickAddSheet by remember { mutableStateOf(false) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
     var showHelpFeedbackSheet by remember { mutableStateOf(false) }
     var pendingVideoCallNumber by remember { mutableStateOf<String?>(null) }
@@ -400,8 +404,9 @@ fun PhoneAppScaffold(
                                 onVideoCall = startVideoCall,
                                 onAddContact = { number ->
                                     editingContact = null
+                                    contactEditorDraft = null
                                     prefillContactNumber = number
-                                    navController.navigate(RouteCreateEditContact)
+                                    showQuickAddSheet = true
                                 },
                                 onOpenSettings = {
                                     settingsViewModel.refreshSystemState()
@@ -438,8 +443,9 @@ fun PhoneAppScaffold(
                                 },
                                 onAddContact = { number ->
                                     editingContact = null
+                                    contactEditorDraft = null
                                     prefillContactNumber = number
-                                    navController.navigate(RouteCreateEditContact)
+                                    showQuickAddSheet = true
                                 },
                                 onOpenContact = { entry ->
                                     val saved = dialerState.contacts.findByPhoneNumber(entry.number)
@@ -511,8 +517,9 @@ fun PhoneAppScaffold(
                                 },
                                 onAddContact = {
                                     editingContact = null
+                                    contactEditorDraft = null
                                     prefillContactNumber = ""
-                                    navController.navigate(RouteCreateEditContact)
+                                    showQuickAddSheet = true
                                 },
                                 onRequestPermissions = { permissionsLauncher.launch(dialerViewModel.requiredPermissions()) },
                                 onOpenSettings = {
@@ -524,7 +531,11 @@ fun PhoneAppScaffold(
                                     dialerViewModel.refreshAll()
                                     showHelpFeedbackSheet = true
                                 },
-                                onMessageToast = toastMessage
+                                onMessageToast = toastMessage,
+                                onMessageSelf = { ownNumber ->
+                                    messagesViewModel.openThread(ownNumber, CallChannel.VOIP)
+                                    navController.navigate(RouteMessageThread)
+                                }
                             )
                         }
 
@@ -562,13 +573,15 @@ fun PhoneAppScaffold(
                                     onToggleFavorite = { dialerViewModel.toggleFavorite(current) },
                                     onEdit = {
                                         editingContact = current
+                                        contactEditorDraft = null
                                         prefillContactNumber = ""
                                         navController.navigate(RouteCreateEditContact)
                                     },
                                     onSaveUnsavedContact = {
                                         editingContact = null
+                                        contactEditorDraft = null
                                         prefillContactNumber = primaryNum
-                                        navController.navigate(RouteCreateEditContact)
+                                        showQuickAddSheet = true
                                     },
                                     onDelete = {
                                         dialerViewModel.deleteContact(current) {
@@ -616,6 +629,7 @@ fun PhoneAppScaffold(
                         composable<RouteCreateEditContact> {
                             CreateEditContactScreen(
                                 initialContact = editingContact,
+                                initialDraft = contactEditorDraft,
                                 prefillNumber = prefillContactNumber,
                                 storageTargets = dialerState.storageTargets,
                                 hasWriteContacts = dialerState.hasWriteContacts,
@@ -625,11 +639,15 @@ fun PhoneAppScaffold(
                                 onSave = { request ->
                                     dialerViewModel.saveContact(request) { ok, _ ->
                                         if (ok) {
+                                            contactEditorDraft = null
                                             navController.popBackStack()
                                         }
                                     }
                                 },
-                                onCancel = { navController.popBackStack() }
+                                onCancel = {
+                                    contactEditorDraft = null
+                                    navController.popBackStack()
+                                }
                             )
                         }
 
@@ -1075,5 +1093,32 @@ fun PhoneAppScaffold(
                 onDismiss = callViewModel::dismissVoicemailPrompt
             )
         }
+    }
+
+    if (showQuickAddSheet) {
+        AddToContactsBottomSheet(
+            prefillNumber = prefillContactNumber,
+            storageTargets = dialerState.storageTargets,
+            hasWriteContacts = dialerState.hasWriteContacts,
+            onRequestWritePermission = {
+                permissionsLauncher.launch(dialerViewModel.requiredPermissions())
+            },
+            onSave = { request ->
+                dialerViewModel.saveContact(request) { ok, _ ->
+                    if (ok) {
+                        showQuickAddSheet = false
+                        contactEditorDraft = null
+                    }
+                }
+            },
+            onMoreDetails = { draft ->
+                showQuickAddSheet = false
+                editingContact = null
+                contactEditorDraft = draft
+                prefillContactNumber = draft.primaryNumber
+                navController.navigate(RouteCreateEditContact)
+            },
+            onDismiss = { showQuickAddSheet = false }
+        )
     }
 }

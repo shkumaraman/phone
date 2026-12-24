@@ -143,7 +143,8 @@ data class ContactSaveRequest(
     val email: String = "",
     val note: String = "",
     val photoBytes: ByteArray? = null,
-    val target: ContactStorageTarget = ContactStorageTarget.DevicePhone
+    val target: ContactStorageTarget = ContactStorageTarget.DevicePhone,
+    val isFavorite: Boolean = false
 ) {
     val fullName: String
         get() = listOf(firstName.trim(), lastName.trim()).filter { it.isNotEmpty() }.joinToString(" ")

@@ -19,7 +19,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateZoom
+import kotlin.math.abs
+import kotlin.math.hypot
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -162,9 +163,12 @@ fun MessageThreadScreen(
     var selectedPhoneNumber by remember { mutableStateOf<String?>(null) }
     var showScheduleSheet by remember { mutableStateOf(false) }
     var showScheduledQueueSheet by remember { mutableStateOf(false) }
-    var localZoomScale by remember(state.activePeerAddress) { mutableFloatStateOf(state.messageTextZoomScale) }
+    var isPinching by remember { mutableStateOf(false) }
+    var localZoomScale by remember { mutableFloatStateOf(state.messageTextZoomScale.coerceIn(1.0f, 2.0f)) }
     LaunchedEffect(state.messageTextZoomScale) {
-        localZoomScale = state.messageTextZoomScale
+        if (!isPinching) {
+            localZoomScale = state.messageTextZoomScale.coerceIn(1.0f, 2.0f)
+        }
     }
     val listState = rememberLazyListState()
     val pendingForThread = remember(state.scheduledMessages, state.activePeerAddress) {
@@ -344,9 +348,8 @@ fun MessageThreadScreen(
             }
         }
 
-        val latestZoomScale by rememberUpdatedState(localZoomScale)
-        val latestOnZoomChanged by rememberUpdatedState(onTextZoomScaleChanged)
         val latestOnZoomCommit by rememberUpdatedState(onTextZoomScaleCommit)
+        val latestZoomScale by rememberUpdatedState(localZoomScale)
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -354,23 +357,54 @@ fun MessageThreadScreen(
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
-                        var wasPinching = false
-                        do {
-                            val event = awaitPointerEvent()
-                            val pressedCount = event.changes.count { it.pressed }
-                            if (pressedCount >= 2) {
-                                val zoomChange = event.calculateZoom()
-                                if (zoomChange != 1f) {
-                                    wasPinching = true
-                                    val nextScale = (latestZoomScale * zoomChange).coerceIn(1.0f, 2.0f)
-                                    localZoomScale = nextScale
-                                    latestOnZoomChanged(nextScale)
-                                    event.changes.forEach { it.consume() }
+                        var pinchStarted = false
+                        var startSpan = 0f
+                        var startScale = latestZoomScale
+                        var activePair: Pair<Long, Long>? = null
+                        var smoothedScale = latestZoomScale
+                        try {
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.size >= 2) {
+                                    val first = pressed[0]
+                                    val second = pressed[1]
+                                    val pair = first.id.value to second.id.value
+                                    val span = hypot(
+                                        first.position.x - second.position.x,
+                                        first.position.y - second.position.y
+                                    )
+                                    if (span >= 40f) {
+                                        if (!pinchStarted || activePair != pair) {
+                                            pinchStarted = true
+                                            isPinching = true
+                                            activePair = pair
+                                            startSpan = span
+                                            startScale = smoothedScale
+                                        } else if (startSpan >= 40f) {
+                                            val rawTarget = (startScale * (span / startSpan)).coerceIn(1.0f, 2.0f)
+                                            smoothedScale += (rawTarget - smoothedScale) * 0.45f
+                                            val clamped = smoothedScale.coerceIn(1.0f, 2.0f)
+                                            if (abs(clamped - latestZoomScale) >= 0.012f ||
+                                                (clamped == 1.0f && latestZoomScale != 1.0f) ||
+                                                (clamped == 2.0f && latestZoomScale != 2.0f)
+                                            ) {
+                                                localZoomScale = clamped
+                                            }
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                } else if (pinchStarted) {
+                                    activePair = null
                                 }
+                            } while (event.changes.any { it.pressed })
+                        } finally {
+                            if (pinchStarted) {
+                                isPinching = false
+                                val finalScale = localZoomScale.coerceIn(1.0f, 2.0f)
+                                localZoomScale = finalScale
+                                latestOnZoomCommit(finalScale)
                             }
-                        } while (event.changes.any { it.pressed })
-                        if (wasPinching) {
-                            latestOnZoomCommit(latestZoomScale)
                         }
                     }
                 }
@@ -440,17 +474,23 @@ fun MessageThreadScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
-                val smsipDisabled = state.activePeerAvailability == PeerAvailability.UNREGISTERED ||
-                    state.activePeerAvailability == PeerAvailability.INACTIVE
-                val statusHint = when (state.activePeerAvailability) {
-                    PeerAvailability.UNREGISTERED -> "Not on SMSIP · Using SIM"
-                    PeerAvailability.INACTIVE -> "Number inactive on SMSIP · Using SIM"
-                    PeerAvailability.OFFLINE -> if (state.composerChannel == CallChannel.VOIP) {
-                        "Recipient offline · Messages will queue"
-                    } else {
-                        null
+                val smsipDisabled = !state.isSelfChat && (
+                    state.activePeerAvailability == PeerAvailability.UNREGISTERED ||
+                        state.activePeerAvailability == PeerAvailability.INACTIVE
+                    )
+                val statusHint = if (state.isSelfChat) {
+                    null
+                } else {
+                    when (state.activePeerAvailability) {
+                        PeerAvailability.UNREGISTERED -> "Not on SMSIP · Using SIM"
+                        PeerAvailability.INACTIVE -> "Number inactive on SMSIP · Using SIM"
+                        PeerAvailability.OFFLINE -> if (state.composerChannel == CallChannel.VOIP) {
+                            "Recipient offline · Messages will queue"
+                        } else {
+                            null
+                        }
+                        else -> null
                     }
-                    else -> null
                 }
                 if (statusHint != null) {
                     Row(

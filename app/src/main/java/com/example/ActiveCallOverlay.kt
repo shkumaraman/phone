@@ -4,10 +4,13 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -1149,6 +1152,64 @@ private fun IncomingCallSliderBar(
     val scope = rememberCoroutineScope()
     val offsetX = remember { Animatable(0f) }
     val density = LocalDensity.current
+    var isDragging by remember { mutableStateOf(false) }
+
+    // Google Dialer-style widening fading pulse waves + gentle idle shake on the center handle
+    val pulseTransition = rememberInfiniteTransition(label = "incoming_slider_pulse")
+    val waveOneProgress by pulseTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "slider_wave_one"
+    )
+    val waveTwoProgress by pulseTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+            initialStartOffset = androidx.compose.animation.core.StartOffset(950)
+        ),
+        label = "slider_wave_two"
+    )
+    val idleShakeDp by pulseTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 2200
+                0f at 0 using LinearEasing
+                5f at 120 using FastOutSlowInEasing
+                -5f at 240 using FastOutSlowInEasing
+                4f at 350 using FastOutSlowInEasing
+                -3f at 460 using FastOutSlowInEasing
+                1.5f at 560 using FastOutSlowInEasing
+                0f at 660 using FastOutSlowInEasing
+                0f at 2200 using LinearEasing
+            },
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "slider_idle_shake"
+    )
+    val idleScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 2200
+                1f at 0 using LinearEasing
+                1.06f at 220 using FastOutSlowInEasing
+                1.02f at 460 using FastOutSlowInEasing
+                1f at 700 using FastOutSlowInEasing
+                1f at 2200 using LinearEasing
+            },
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "slider_idle_scale"
+    )
 
     BoxWithConstraints(
         modifier = Modifier
@@ -1161,9 +1222,44 @@ private fun IncomingCallSliderBar(
             ),
         contentAlignment = Alignment.Center
     ) {
-        val maxDragPx = with(density) { ((maxWidth - 84.dp) / 2f).toPx().coerceAtLeast(48f) }
+        val trackWidthDp = maxWidth
+        val maxDragPx = with(density) { ((trackWidthDp - 84.dp) / 2f).toPx().coerceAtLeast(48f) }
         val thresholdPx = maxDragPx * 0.65f
         val dragFraction = (offsetX.value / maxDragPx).coerceIn(-1f, 1f)
+
+        // Subtle directional tint on the pill track when swiping toward Decline or Answer
+        val trackTintColor = when {
+            dragFraction < 0f -> EndCallRed.copy(alpha = (-dragFraction * 0.26f).coerceIn(0f, 0.26f))
+            dragFraction > 0f -> AnswerGreen.copy(alpha = (dragFraction * 0.26f).coerceIn(0f, 0.26f))
+            else -> Color.Transparent
+        }
+        if (trackTintColor.alpha > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(trackTintColor)
+            )
+        }
+
+        // Two staggered expanding & fading soft pill waves behind the center handle
+        if (!isDragging) {
+            val baseWaveColor = if (overVideo) Color.White else AnswerGreen
+            val minWaveWidth = 64.dp
+            val maxWaveWidth = (trackWidthDp - 16.dp).coerceAtLeast(minWaveWidth)
+            listOf(waveOneProgress, waveTwoProgress).forEach { progress ->
+                val waveWidth = minWaveWidth + (maxWaveWidth - minWaveWidth) * progress
+                val waveAlpha = ((1f - progress) * (1f - progress)) * if (overVideo) 0.30f else 0.24f
+                if (waveAlpha > 0.005f) {
+                    Box(
+                        modifier = Modifier
+                            .width(waveWidth)
+                            .height(64.dp)
+                            .clip(RoundedCornerShape(32.dp))
+                            .background(baseWaveColor.copy(alpha = waveAlpha))
+                    )
+                }
+            }
+        }
 
         val thumbBg by animateColorAsState(
             targetValue = when {
@@ -1220,21 +1316,27 @@ private fun IncomingCallSliderBar(
             }
         }
 
+        val shakeOffsetPx = if (isDragging) 0f else with(density) { idleShakeDp.dp.toPx() }
+        val activeScale = if (isDragging) 1.04f else idleScale
+
         Surface(
             shape = CircleShape,
             color = thumbBg,
-            shadowElevation = 2.dp,
+            shadowElevation = 4.dp,
             modifier = Modifier
-                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                .offset { IntOffset((offsetX.value + shakeOffsetPx).roundToInt(), 0) }
+                .scale(activeScale)
                 .size(64.dp)
                 .pointerInput(maxDragPx) {
                     detectHorizontalDragGestures(
+                        onDragStart = { isDragging = true },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
                             val next = (offsetX.value + dragAmount).coerceIn(-maxDragPx, maxDragPx)
                             scope.launch { offsetX.snapTo(next) }
                         },
                         onDragEnd = {
+                            isDragging = false
                             scope.launch {
                                 when {
                                     offsetX.value <= -thresholdPx -> onDecline()
@@ -1244,6 +1346,7 @@ private fun IncomingCallSliderBar(
                             }
                         },
                         onDragCancel = {
+                            isDragging = false
                             scope.launch {
                                 offsetX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
                             }
