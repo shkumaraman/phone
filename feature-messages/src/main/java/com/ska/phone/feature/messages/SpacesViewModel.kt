@@ -1,0 +1,449 @@
+package com.ska.phone.feature.messages
+
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.ska.phone.core.telecom.MediaCompressionHelper
+import com.ska.phone.core.telecom.normalizePhoneNumber
+import com.ska.phone.core.webrtc.AppPreferencesDataStore
+import com.ska.phone.core.webrtc.IndianVirtualNumberGenerator
+import com.ska.phone.core.webrtc.SpaceEffectivePermissions
+import com.ska.phone.core.webrtc.SpaceEntity
+import com.ska.phone.core.webrtc.SpaceMemberEntity
+import com.ska.phone.core.webrtc.SpaceMessageEntity
+import com.ska.phone.core.webrtc.SpaceRepository
+import com.ska.phone.core.webrtc.SpaceRole
+import com.ska.phone.core.webrtc.WebRtcCoordinator
+import com.ska.phone.core.webrtc.evaluateSpacePermissions
+import com.ska.phone.core.webrtc.network.PeerAvailability
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+data class SpaceUiState(
+    val activeSpaceId: String = "",
+    val activeSpace: SpaceEntity? = null,
+    val members: List<SpaceMemberEntity> = emptyList(),
+    val messages: List<SpaceMessageEntity> = emptyList(),
+    val ownNumbers: Set<String> = emptySet(),
+    val selfMember: SpaceMemberEntity? = null,
+    val permissions: SpaceEffectivePermissions? = null,
+    val slowModeRemainingSeconds: Int = 0,
+    val pendingAttachment: PendingMediaAttachment? = null,
+    val isCompressingMedia: Boolean = false,
+    val isBusy: Boolean = false,
+    val smsipStatuses: Map<String, PeerAvailability> = emptyMap(),
+    val toastMessage: String? = null
+)
+
+@HiltViewModel
+class SpacesViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val spaceRepository: SpaceRepository,
+    private val webRtcCoordinator: WebRtcCoordinator,
+    private val preferencesDataStore: AppPreferencesDataStore
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(SpaceUiState())
+    val uiState: StateFlow<SpaceUiState> = _uiState.asStateFlow()
+
+    private var observeJob: Job? = null
+    private var slowModeTickerJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            preferencesDataStore.preferencesFlow.collect { prefs ->
+                val own = prefs.ownVoipIdentities()
+                _uiState.update { state ->
+                    val self = state.members.firstOrNull { it.memberNumber in own }
+                    val perms = state.activeSpace?.let { evaluateSpacePermissions(it, self) }
+                    state.copy(ownNumbers = own, selfMember = self, permissions = perms)
+                }
+            }
+        }
+    }
+
+    fun clearToast() {
+        _uiState.update { it.copy(toastMessage = null) }
+    }
+
+    fun checkSmsipStatus(rawNumber: String) {
+        val norm = IndianVirtualNumberGenerator.normalizeToE164(rawNumber)
+        if (norm.isBlank()) return
+        if (_uiState.value.smsipStatuses[norm] == PeerAvailability.CHECKING) return
+        _uiState.update {
+            it.copy(smsipStatuses = it.smsipStatuses + (norm to PeerAvailability.CHECKING))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val availability = webRtcCoordinator.checkPeerAvailability(norm)
+            _uiState.update {
+                it.copy(smsipStatuses = it.smsipStatuses + (norm to availability))
+            }
+        }
+    }
+
+    fun openSpace(spaceId: String) {
+        if (spaceId.isBlank()) return
+        spaceRepository.activeOpenSpaceId = spaceId
+        observeJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeSpaceId = spaceId,
+                pendingAttachment = null,
+                slowModeRemainingSeconds = 0
+            )
+        }
+        observeJob = viewModelScope.launch {
+            combine(
+                spaceRepository.observeSpace(spaceId),
+                spaceRepository.observeMembers(spaceId),
+                spaceRepository.observeMessages(spaceId),
+                preferencesDataStore.preferencesFlow
+            ) { space, members, messages, prefs ->
+                val own = prefs.ownVoipIdentities()
+                val self = members.firstOrNull { it.memberNumber in own }
+                val perms = space?.let { evaluateSpacePermissions(it, self) }
+                SpaceSnapshot(space, members, messages, own, self, perms)
+            }.collect { snap ->
+                _uiState.update {
+                    it.copy(
+                        activeSpace = snap.space,
+                        members = snap.members,
+                        messages = snap.messages,
+                        ownNumbers = snap.own,
+                        selfMember = snap.self,
+                        permissions = snap.perms
+                    )
+                }
+                restartSlowModeTicker(snap.space, snap.self, snap.perms)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.markSpaceRead(spaceId)
+            spaceRepository.refreshSpace(spaceId)
+        }
+    }
+
+    fun closeSpace() {
+        spaceRepository.activeOpenSpaceId = ""
+        observeJob?.cancel()
+        slowModeTickerJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeSpaceId = "",
+                pendingAttachment = null,
+                slowModeRemainingSeconds = 0
+            )
+        }
+    }
+
+    private fun restartSlowModeTicker(
+        space: SpaceEntity?,
+        self: SpaceMemberEntity?,
+        perms: SpaceEffectivePermissions?
+    ) {
+        slowModeTickerJob?.cancel()
+        if (space == null || self == null || perms == null || perms.isSlowModeExempt || space.slowModeSeconds <= 0) {
+            _uiState.update { it.copy(slowModeRemainingSeconds = 0) }
+            return
+        }
+        slowModeTickerJob = viewModelScope.launch {
+            while (true) {
+                val targetMs = self.lastSentAtMillis + space.slowModeSeconds * 1000L
+                val remainingMs = targetMs - System.currentTimeMillis()
+                if (remainingMs <= 0L) {
+                    _uiState.update { it.copy(slowModeRemainingSeconds = 0) }
+                    break
+                }
+                _uiState.update { it.copy(slowModeRemainingSeconds = ((remainingMs + 999L) / 1000L).toInt()) }
+                delay(1000L)
+            }
+        }
+    }
+
+    fun createSpace(
+        name: String,
+        description: String,
+        members: List<Pair<String, String>>,
+        onCreated: (String) -> Unit
+    ) {
+        if (name.trim().isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "Enter a Space name") }
+            return
+        }
+        if (members.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "Select at least one participant") }
+            return
+        }
+        _uiState.update { it.copy(isBusy = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = spaceRepository.createSpace(name, description, members)
+            _uiState.update { it.copy(isBusy = false) }
+            result.onSuccess { space ->
+                launch(Dispatchers.Main) {
+                    openSpace(space.spaceId)
+                    onCreated(space.spaceId)
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(toastMessage = err.message ?: "Failed to create Space") }
+            }
+        }
+    }
+
+    fun attachMedia(uri: Uri) {
+        val perms = _uiState.value.permissions
+        if (perms != null && !perms.canSendMedia) {
+            _uiState.update { it.copy(toastMessage = "Sending media is disabled in this Space") }
+            return
+        }
+        _uiState.update { it.copy(isCompressingMedia = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = MediaCompressionHelper.compressAndSave(
+                context = context,
+                sourceUri = uri,
+                maxDimension = 1280,
+                maxBytes = 350_000,
+                isEphemeral = false
+            )
+            result.onSuccess { compressed ->
+                val previous = _uiState.value.pendingAttachment?.localUri
+                if (previous != null && previous != compressed.localUriString) {
+                    MediaCompressionHelper.deleteLocalFileIfOwned(context, previous)
+                }
+                _uiState.update {
+                    it.copy(
+                        isCompressingMedia = false,
+                        pendingAttachment = PendingMediaAttachment(
+                            localUri = compressed.localUriString,
+                            mimeType = compressed.mimeType,
+                            sizeBytes = compressed.sizeBytes,
+                            width = compressed.width,
+                            height = compressed.height
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isCompressingMedia = false,
+                        toastMessage = err.message ?: "Could not load selected photo"
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearAttachment() {
+        val previous = _uiState.value.pendingAttachment?.localUri
+        _uiState.update { it.copy(pendingAttachment = null) }
+        if (previous != null) {
+            MediaCompressionHelper.deleteLocalFileIfOwned(context, previous)
+        }
+    }
+
+    fun sendMessage(text: String) {
+        val spaceId = _uiState.value.activeSpaceId
+        val attachment = _uiState.value.pendingAttachment
+        val cleanText = text.trim()
+        if (spaceId.isBlank() || (cleanText.isEmpty() && attachment == null)) return
+        _uiState.update { it.copy(pendingAttachment = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = spaceRepository.sendMessage(
+                spaceId = spaceId,
+                body = cleanText,
+                mediaUri = attachment?.localUri,
+                mediaMimeType = attachment?.mimeType,
+                mediaSizeBytes = attachment?.sizeBytes ?: 0
+            )
+            res.onFailure { err ->
+                _uiState.update { it.copy(toastMessage = err.message ?: "Message not sent") }
+            }
+        }
+    }
+
+    fun deleteMessageForMe(messageId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.deleteMessageForMe(messageId)
+        }
+    }
+
+    fun deleteMessageForEveryone(message: SpaceMessageEntity) {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.deleteMessageForEveryone(spaceId, message)
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't delete") } }
+        }
+    }
+
+    fun pinMessage(message: SpaceMessageEntity) {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        val preview = when {
+            !message.mediaUri.isNullOrBlank() && message.body.isNotBlank() -> "Photo · ${message.body}"
+            !message.mediaUri.isNullOrBlank() -> "Photo"
+            else -> message.body
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.pinMessage(spaceId, message.id, preview, message.senderName.ifBlank { message.senderNumber })
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Message pinned") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't pin message") } }
+        }
+    }
+
+    fun unpinMessage() {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.pinMessage(spaceId, null, null, null)
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Message unpinned") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't unpin message") } }
+        }
+    }
+
+    fun updateSpaceInfo(name: String, description: String) {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.updateSpaceInfo(spaceId, name, description)
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Space info updated") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't update info") } }
+        }
+    }
+
+    fun updateSpaceRules(
+        canSendMessages: Boolean,
+        canSendMedia: Boolean,
+        canSendLinks: Boolean,
+        canAddMembers: Boolean,
+        canEditInfo: Boolean,
+        canPinMessages: Boolean,
+        slowModeSeconds: Int
+    ) {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.updateSpaceRules(
+                spaceId = spaceId,
+                canSendMessages = canSendMessages,
+                canSendMedia = canSendMedia,
+                canSendLinks = canSendLinks,
+                canAddMembers = canAddMembers,
+                canEditInfo = canEditInfo,
+                canPinMessages = canPinMessages,
+                slowModeSeconds = slowModeSeconds
+            )
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Rules updated") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't update rules") } }
+        }
+    }
+
+    fun addMembers(members: List<Pair<String, String>>) {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank() || members.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.addMembers(spaceId, members)
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Members added") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't add members") } }
+        }
+    }
+
+    fun removeMember(memberNumber: String) {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.removeMember(spaceId, memberNumber)
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Member removed") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't remove member") } }
+        }
+    }
+
+    fun updateMemberRole(
+        memberNumber: String,
+        role: SpaceRole,
+        adminCanEditInfo: Boolean = false,
+        adminCanDeleteMessages: Boolean = false,
+        adminCanRestrictMembers: Boolean = false,
+        adminCanPinMessages: Boolean = false,
+        adminCanAddMembers: Boolean = false,
+        adminCanManageRules: Boolean = false,
+        isRestricted: Boolean = false,
+        restrictedCanSendMessages: Boolean = false,
+        restrictedCanSendMedia: Boolean = false,
+        restrictedCanSendLinks: Boolean = false
+    ) {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.updateMemberRoleAndPermissions(
+                spaceId = spaceId,
+                memberNumber = memberNumber,
+                role = role,
+                adminCanEditInfo = adminCanEditInfo,
+                adminCanDeleteMessages = adminCanDeleteMessages,
+                adminCanRestrictMembers = adminCanRestrictMembers,
+                adminCanPinMessages = adminCanPinMessages,
+                adminCanAddMembers = adminCanAddMembers,
+                adminCanManageRules = adminCanManageRules,
+                isRestricted = isRestricted,
+                restrictedCanSendMessages = restrictedCanSendMessages,
+                restrictedCanSendMedia = restrictedCanSendMedia,
+                restrictedCanSendLinks = restrictedCanSendLinks
+            )
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Member updated") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't update member") } }
+        }
+    }
+
+    fun transferOwnership(newOwnerNumber: String) {
+        val spaceId = _uiState.value.activeSpaceId
+        if (spaceId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.transferOwnership(spaceId, newOwnerNumber)
+                .onSuccess { _uiState.update { it.copy(toastMessage = "Ownership transferred") } }
+                .onFailure { err -> _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't transfer ownership") } }
+        }
+    }
+
+    fun leaveSpace(spaceId: String, onLeft: () -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            spaceRepository.leaveSpace(spaceId)
+                .onSuccess {
+                    if (_uiState.value.activeSpaceId == spaceId) {
+                        closeSpace()
+                    }
+                    _uiState.update { it.copy(toastMessage = "Left Space") }
+                    launch(Dispatchers.Main) { onLeft() }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(toastMessage = err.message ?: "Couldn't leave Space") }
+                }
+        }
+    }
+
+    suspend fun resolveNormalized(raw: String): String {
+        val prefs = preferencesDataStore.preferencesFlow.first()
+        val norm = normalizePhoneNumber(raw)
+        return norm.ifBlank { prefs.virtualNumber }
+    }
+
+    private data class SpaceSnapshot(
+        val space: SpaceEntity?,
+        val members: List<SpaceMemberEntity>,
+        val messages: List<SpaceMessageEntity>,
+        val own: Set<String>,
+        val self: SpaceMemberEntity?,
+        val perms: SpaceEffectivePermissions?
+    )
+}

@@ -46,43 +46,19 @@ class StartupSmokeTest {
     }
 
     @Test
-    fun `room v5 to v6 migration succeeds and syncs snapshots to Android data and media`() = runBlocking {
+    fun `database db initializes cleanly with Space tables and syncs snapshots`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val dbFile = context.getDatabasePath("phone_local.db")
+        val dbFile = context.getDatabasePath("database.db")
         dbFile.parentFile?.mkdirs()
         listOf("", "-wal", "-shm").forEach { suffix ->
             File(dbFile.path + suffix).delete()
         }
 
-        val v5Db = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        val db = WebRtcProvidesModule.provideDatabase(context)
         try {
-            v5Db.execSQL("CREATE TABLE IF NOT EXISTS `call_notes` (`normalizedNumber` TEXT NOT NULL, `note` TEXT NOT NULL, `updatedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`normalizedNumber`))")
-            v5Db.execSQL("CREATE TABLE IF NOT EXISTS `virtual_contacts` (`id` TEXT NOT NULL, `firstName` TEXT NOT NULL, `lastName` TEXT NOT NULL, `displayName` TEXT NOT NULL, `phoneNumber` TEXT NOT NULL, `email` TEXT NOT NULL, `note` TEXT NOT NULL, `updatedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`id`))")
-            v5Db.execSQL("CREATE TABLE IF NOT EXISTS `webrtc_messages` (`id` TEXT NOT NULL, `peerNumber` TEXT NOT NULL, `body` TEXT NOT NULL, `isOutgoing` INTEGER NOT NULL, `status` TEXT NOT NULL, `isRead` INTEGER NOT NULL, `timestampMillis` INTEGER NOT NULL, `mediaUri` TEXT, `mediaMimeType` TEXT, `mediaSizeBytes` INTEGER NOT NULL, PRIMARY KEY(`id`))")
-            v5Db.execSQL("CREATE TABLE IF NOT EXISTS `virtual_call_records` (`id` TEXT NOT NULL, `peerNumber` TEXT NOT NULL, `peerName` TEXT NOT NULL, `direction` TEXT NOT NULL, `timestampMillis` INTEGER NOT NULL, `durationSeconds` INTEGER NOT NULL, PRIMARY KEY(`id`))")
-            v5Db.execSQL("CREATE TABLE IF NOT EXISTS `blocked_numbers` (`normalizedNumber` TEXT NOT NULL, `displayNumber` TEXT NOT NULL, `label` TEXT NOT NULL, `blockedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`normalizedNumber`))")
-            v5Db.execSQL("CREATE TABLE IF NOT EXISTS `caller_feedback` (`normalizedNumber` TEXT NOT NULL, `feedbackType` TEXT NOT NULL, `category` TEXT NOT NULL, `label` TEXT NOT NULL, `updatedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`normalizedNumber`))")
-            v5Db.execSQL("CREATE TABLE IF NOT EXISTS `scheduled_messages` (`id` TEXT NOT NULL, `peerAddress` TEXT NOT NULL, `peerName` TEXT NOT NULL, `body` TEXT NOT NULL, `channel` TEXT NOT NULL, `simSubscriptionId` INTEGER, `scheduledAtMillis` INTEGER NOT NULL, `status` TEXT NOT NULL, `errorMessage` TEXT, `createdAtMillis` INTEGER NOT NULL, PRIMARY KEY(`id`))")
-            v5Db.execSQL("CREATE TABLE IF NOT EXISTS `voicemails` (`id` TEXT NOT NULL, `peerNumber` TEXT NOT NULL, `peerName` TEXT NOT NULL, `audioUri` TEXT NOT NULL, `durationSeconds` INTEGER NOT NULL, `timestampMillis` INTEGER NOT NULL, `isRead` INTEGER NOT NULL, `isOutgoing` INTEGER NOT NULL, PRIMARY KEY(`id`))")
-            v5Db.execSQL("CREATE TABLE IF NOT EXISTS `call_recordings` (`id` TEXT NOT NULL, `peerNumber` TEXT NOT NULL, `peerName` TEXT NOT NULL, `channel` TEXT NOT NULL, `filePath` TEXT NOT NULL, `durationSeconds` INTEGER NOT NULL, `fileSizeBytes` INTEGER NOT NULL, `timestampMillis` INTEGER NOT NULL, `isTwoWay` INTEGER NOT NULL, PRIMARY KEY(`id`))")
-            v5Db.execSQL(
-                "INSERT INTO `webrtc_messages` (`id`, `peerNumber`, `body`, `isOutgoing`, `status`, `isRead`, `timestampMillis`, `mediaUri`, `mediaMimeType`, `mediaSizeBytes`) " +
-                    "VALUES ('msg_v5_1', '+919876543210', 'Legacy v5 message', 1, 'SENT', 1, 1700000000000, NULL, NULL, 0)"
-            )
-            v5Db.version = 5
-        } finally {
-            v5Db.close()
-        }
-
-        val migratedDb = WebRtcProvidesModule.provideDatabase(context)
-        try {
-            val existing = migratedDb.webRtcMessageDao().getById("msg_v5_1")
-            assertEquals("Legacy v5 message", existing?.body)
-            assertEquals("ALWAYS", existing?.photoTimerMode)
-
-            migratedDb.webRtcMessageDao().upsert(
+            db.webRtcMessageDao().upsert(
                 WebRtcMessageEntity(
-                    id = "msg_v6_1",
+                    id = "msg_v1_1",
                     peerNumber = "+919876543210",
                     body = "Timed photo",
                     isOutgoing = true,
@@ -92,32 +68,40 @@ class StartupSmokeTest {
                     photoTimerMode = "ONCE"
                 )
             )
-            migratedDb.chatDisappearingSettingDao().upsert(
+            db.chatDisappearingSettingDao().upsert(
                 ChatDisappearingSettingEntity(
                     normalizedPeerNumber = "+919876543210",
                     durationSeconds = 86400L
                 )
             )
-            migratedDb.cachedLinkPreviewDao().upsert(
+            db.cachedLinkPreviewDao().upsert(
                 CachedLinkPreviewEntity(
                     url = "https://example.com",
                     domain = "example.com",
                     title = "Example"
                 )
             )
-
-            assertEquals(1, migratedDb.chatDisappearingSettingDao().observeAll().first().size)
-            assertEquals("Example", migratedDb.cachedLinkPreviewDao().getByUrl("https://example.com")?.title)
+            db.spaceDao().upsert(
+                com.ska.phone.core.webrtc.SpaceEntity(
+                    spaceId = "space_test_1",
+                    name = "Team",
+                    ownerNumber = "+919876543210"
+                )
+            )
+            assertEquals("Team", db.spaceDao().getById("space_test_1")?.name)
+            assertEquals(1, db.chatDisappearingSettingDao().observeAll().first().size)
+            assertEquals("Example", db.cachedLinkPreviewDao().getByUrl("https://example.com")?.title)
 
             AppStorageDirs.initializeHierarchy(context)
-            PhoneStorageHelper.syncDatabaseSnapshot(context, migratedDb)
+            PhoneStorageHelper.syncDatabaseSnapshot(context, db)
 
-            val dataBackup = File(PhoneStorageHelper.dataDatabasesDir(context), "phone_local.db")
-            val mediaBackup = File(PhoneStorageHelper.mediaDatabasesBackupDir(context), "phone_local.db")
+            val dataBackup = File(PhoneStorageHelper.dataDatabasesDir(context), "database.db")
+            val mediaBackup = File(PhoneStorageHelper.mediaDatabasesBackupDir(context), "database.db")
+            assertTrue("Expected database.db live file", dbFile.exists())
             assertTrue("Expected Android/data DB snapshot", dataBackup.exists() && dataBackup.length() > 0L)
             assertTrue("Expected Android/media DB snapshot", mediaBackup.exists() && mediaBackup.length() > 0L)
         } finally {
-            migratedDb.close()
+            db.close()
         }
     }
 }

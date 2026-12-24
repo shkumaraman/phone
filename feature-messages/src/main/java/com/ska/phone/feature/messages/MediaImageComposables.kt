@@ -517,8 +517,8 @@ internal fun FullScreenImageViewerDialog(
                                 )
                                 Text(
                                     text = when (photoTimerMode) {
-                                        PhotoTimerMode.ONCE -> "View once · Screenshot blocked"
-                                        else -> "${remainingSeconds}s · Screenshot blocked"
+                                        PhotoTimerMode.ONCE -> "View once"
+                                        else -> "${remainingSeconds}s"
                                     },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = Color.White

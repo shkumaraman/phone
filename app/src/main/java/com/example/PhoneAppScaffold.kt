@@ -83,10 +83,14 @@ import com.ska.phone.feature.dialer.HelpFeedbackSheet
 import com.ska.phone.feature.dialer.KeypadScreen
 import com.ska.phone.feature.dialer.RecentsScreen
 import com.ska.phone.feature.dialer.SimCallFallbackSheet
+import com.ska.phone.feature.messages.CreateSpaceScreen
 import com.ska.phone.feature.messages.MessageThreadScreen
 import com.ska.phone.feature.messages.MessagesInboxScreen
 import com.ska.phone.feature.messages.MessagesViewModel
 import com.ska.phone.feature.messages.NewChatScreen
+import com.ska.phone.feature.messages.SpaceInfoScreen
+import com.ska.phone.feature.messages.SpaceThreadScreen
+import com.ska.phone.feature.messages.SpacesViewModel
 import com.ska.phone.feature.settings.AdvancedSignalingScreen
 import com.ska.phone.feature.settings.BlockedNumbersScreen
 import com.ska.phone.feature.settings.CallRecordingSettingsScreen
@@ -107,6 +111,9 @@ import kotlinx.serialization.Serializable
 @Serializable data object RouteCreateEditContact
 @Serializable data object RouteNewChat
 @Serializable data object RouteMessageThread
+@Serializable data object RouteCreateSpace
+@Serializable data object RouteSpaceThread
+@Serializable data object RouteSpaceInfo
 @Serializable data object RouteSettings
 @Serializable data object RouteCallingAccounts
 @Serializable data object RouteSoundVibration
@@ -145,10 +152,12 @@ fun PhoneAppScaffold(
     val navController = rememberNavController()
     val dialerViewModel: DialerViewModel = hiltViewModel()
     val messagesViewModel: MessagesViewModel = hiltViewModel()
+    val spacesViewModel: SpacesViewModel = hiltViewModel()
     val settingsViewModel: SettingsViewModel = hiltViewModel()
 
     val dialerState by dialerViewModel.uiState.collectAsStateWithLifecycle()
     val messagesState by messagesViewModel.uiState.collectAsStateWithLifecycle()
+    val spaceState by spacesViewModel.uiState.collectAsStateWithLifecycle()
     val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
     val activeCall by callViewModel.activeCall.collectAsStateWithLifecycle()
     val localVideoTrack by callViewModel.localVideoTrack.collectAsStateWithLifecycle()
@@ -184,6 +193,14 @@ fun PhoneAppScaffold(
     LaunchedEffect(activeCall.phase) {
         if (activeCall.phase == CallPhase.IDLE || activeCall.phase == CallPhase.ENDED || activeCall.phase == CallPhase.RINGING_INCOMING) {
             isCallMinimized = false
+        }
+    }
+
+    LaunchedEffect(spaceState.toastMessage) {
+        val msg = spaceState.toastMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            spacesViewModel.clearToast()
         }
     }
 
@@ -660,11 +677,16 @@ fun PhoneAppScaffold(
                                     messagesViewModel.openThread(address, channel)
                                     navController.navigate(RouteMessageThread)
                                 },
+                                onOpenSpace = { spaceId ->
+                                    spacesViewModel.openSpace(spaceId)
+                                    navController.navigate(RouteSpaceThread)
+                                },
                                 onStartChat = {
                                     messagesViewModel.refreshInbox()
                                     navController.navigate(RouteNewChat)
                                 },
                                 onDeleteThread = messagesViewModel::deleteThread,
+                                onLeaveSpace = { spaceId -> spacesViewModel.leaveSpace(spaceId) },
                                 onRequestPermissions = { permissionsLauncher.launch(dialerViewModel.requiredPermissions()) },
                                 onOpenSettings = {
                                     settingsViewModel.refreshSystemState()
@@ -687,6 +709,116 @@ fun PhoneAppScaffold(
                                     navController.navigate(RouteMessageThread) {
                                         popUpTo(RouteNewChat) { inclusive = true }
                                     }
+                                },
+                                onCreateSpace = {
+                                    navController.navigate(RouteCreateSpace)
+                                }
+                            )
+                        }
+
+                        composable<RouteCreateSpace> {
+                            CreateSpaceScreen(
+                                contacts = messagesState.contacts,
+                                smsipStatuses = spaceState.smsipStatuses,
+                                isBusy = spaceState.isBusy,
+                                onCheckSmsipStatus = spacesViewModel::checkSmsipStatus,
+                                onCreateSpace = { name, description, members ->
+                                    spacesViewModel.createSpace(name, description, members) {
+                                        navController.navigate(RouteSpaceThread) {
+                                            popUpTo(RouteNewChat) { inclusive = true }
+                                        }
+                                    }
+                                },
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
+
+                        composable<RouteSpaceThread> {
+                            SpaceThreadScreen(
+                                state = spaceState,
+                                onBack = {
+                                    spacesViewModel.closeSpace()
+                                    navController.popBackStack()
+                                },
+                                onOpenInfo = { navController.navigate(RouteSpaceInfo) },
+                                onSendMessage = spacesViewModel::sendMessage,
+                                onAttachMedia = spacesViewModel::attachMedia,
+                                onClearAttachment = spacesViewModel::clearAttachment,
+                                onPinMessage = spacesViewModel::pinMessage,
+                                onUnpinMessage = spacesViewModel::unpinMessage,
+                                onDeleteForMe = spacesViewModel::deleteMessageForMe,
+                                onDeleteForEveryone = spacesViewModel::deleteMessageForEveryone,
+                                onToast = toastMessage
+                            )
+                        }
+
+                        composable<RouteSpaceInfo> {
+                            SpaceInfoScreen(
+                                state = spaceState,
+                                contacts = messagesState.contacts,
+                                onBack = { navController.popBackStack() },
+                                onUpdateInfo = spacesViewModel::updateSpaceInfo,
+                                onUpdateRules = spacesViewModel::updateSpaceRules,
+                                onAddMembers = spacesViewModel::addMembers,
+                                onRemoveMember = spacesViewModel::removeMember,
+                                onMakeOrUpdateAdmin = { num, e, d, r, p, a, m ->
+                                    spacesViewModel.updateMemberRole(
+                                        memberNumber = num,
+                                        role = com.ska.phone.core.webrtc.SpaceRole.ADMIN,
+                                        adminCanEditInfo = e,
+                                        adminCanDeleteMessages = d,
+                                        adminCanRestrictMembers = r,
+                                        adminCanPinMessages = p,
+                                        adminCanAddMembers = a,
+                                        adminCanManageRules = m
+                                    )
+                                },
+                                onDismissAdmin = { num ->
+                                    spacesViewModel.updateMemberRole(
+                                        memberNumber = num,
+                                        role = com.ska.phone.core.webrtc.SpaceRole.MEMBER
+                                    )
+                                },
+                                onRestrictMember = { num, isRest, msg, media, links ->
+                                    spacesViewModel.updateMemberRole(
+                                        memberNumber = num,
+                                        role = com.ska.phone.core.webrtc.SpaceRole.MEMBER,
+                                        isRestricted = isRest,
+                                        restrictedCanSendMessages = msg,
+                                        restrictedCanSendMedia = media,
+                                        restrictedCanSendLinks = links
+                                    )
+                                },
+                                onTransferOwnership = spacesViewModel::transferOwnership,
+                                onUnpinMessage = spacesViewModel::unpinMessage,
+                                onLeaveSpace = {
+                                    spacesViewModel.leaveSpace(spaceState.activeSpaceId) {
+                                        navController.popBackStack(RouteMessages, inclusive = false)
+                                    }
+                                },
+                                onCheckSmsipStatus = spacesViewModel::checkSmsipStatus,
+                                onSimCall = { number -> callViewModel.placeSimCall(number, messagesState.selectedSimId) },
+                                onVoipCall = { number -> callViewModel.placeVoipCall(number, messagesState.selectedSimId) },
+                                onVideoCall = startVideoCall,
+                                onMessageMember = { number ->
+                                    spacesViewModel.closeSpace()
+                                    messagesViewModel.openThread(number)
+                                    navController.navigate(RouteMessageThread)
+                                },
+                                onViewContact = { addr ->
+                                    val saved = dialerState.contacts.findByPhoneNumber(addr)
+                                    val target = saved ?: DeviceContact(
+                                        id = "unsaved:${normalizePhoneNumber(addr)}",
+                                        rawContactId = null,
+                                        firstName = "",
+                                        lastName = "",
+                                        displayName = addr,
+                                        numbers = listOf(LabeledPhoneNumber(number = addr, label = "Mobile")),
+                                        isFavorite = dialerState.favoriteNumbers.any { phoneNumbersMatch(it, addr) },
+                                        isSaved = false
+                                    )
+                                    selectedContact = target
+                                    navController.navigate(RouteContactDetail)
                                 }
                             )
                         }
@@ -1100,6 +1232,7 @@ fun PhoneAppScaffold(
             prefillNumber = prefillContactNumber,
             storageTargets = dialerState.storageTargets,
             hasWriteContacts = dialerState.hasWriteContacts,
+            existingContacts = dialerState.contacts,
             onRequestWritePermission = {
                 permissionsLauncher.launch(dialerViewModel.requiredPermissions())
             },
@@ -1113,7 +1246,7 @@ fun PhoneAppScaffold(
             },
             onMoreDetails = { draft ->
                 showQuickAddSheet = false
-                editingContact = null
+                editingContact = draft.existingContact
                 contactEditorDraft = draft
                 prefillContactNumber = draft.primaryNumber
                 navController.navigate(RouteCreateEditContact)

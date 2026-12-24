@@ -161,7 +161,6 @@ Place your audio files in [`server/assets/`](https://github.com/shkumaraman/phon
 | Sound Key | Exact Filename | When It Plays |
 |---|---|---|
 | `ringing` | `ringing.mp3` | Outgoing VoIP ringback tone (looped) |
-| `incoming_ring` | `incoming_ring.mp3` | Incoming VoIP ringtone (looped) |
 | `busy` | `busy.mp3` | Peer rejected call or is busy |
 | `not_connecting` | `not_connecting.mp3` | Connection, network, or timeout failure |
 | `switched_off` | `switched_off.mp3` | Peer is offline / unreachable |

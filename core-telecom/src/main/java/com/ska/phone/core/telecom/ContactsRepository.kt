@@ -344,18 +344,31 @@ class ContactsRepository @Inject constructor(
         if (!hasWriteContacts()) {
             return@withContext Result.failure(SecurityException("Write contacts permission is required."))
         }
-        val cleanName = request.fullName.ifBlank { request.primaryNumber.trim() }
-        if (request.primaryNumber.isBlank()) {
+        val numbersToSave = request.resolvedPhoneNumbers
+        if (numbersToSave.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Phone number is required."))
         }
+        val cleanName = request.fullName.ifBlank { numbersToSave.first().number }
 
         if (request.target is ContactStorageTarget.SimCard &&
             request.target.accountType.isNullOrBlank() &&
             request.existingRawContactId.isNullOrBlank()
         ) {
-            val adnResult = insertIntoSimAdn(request.target.subscriptionId, cleanName, request.primaryNumber.trim())
+            val primary = numbersToSave.first()
+            val adnResult = insertIntoSimAdn(request.target.subscriptionId, cleanName, primary.number)
             if (adnResult.isSuccess) {
-                return@withContext adnResult
+                var failedExtras = 0
+                numbersToSave.drop(1).forEachIndexed { index, extra ->
+                    val tagSuffix = " ${index + 2}"
+                    val extraName = cleanName.take((14 - tagSuffix.length).coerceAtLeast(1)) + tagSuffix
+                    val extraRes = insertIntoSimAdn(request.target.subscriptionId, extraName, extra.number)
+                    if (extraRes.isFailure) failedExtras++
+                }
+                return@withContext if (failedExtras > 0) {
+                    Result.success("${adnResult.getOrDefault("")}|sim_extra_failed:$failedExtras")
+                } else {
+                    adnResult
+                }
             }
             return@withContext Result.failure(
                 IllegalStateException(
@@ -395,22 +408,13 @@ class ContactsRepository @Inject constructor(
                 .build()
         )
 
-        ops.add(
-            ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
-                .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, request.primaryNumber.trim())
-                .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, mapPhoneLabelToType(request.primaryLabel))
-                .build()
-        )
-
-        if (request.secondaryNumber.isNotBlank()) {
+        numbersToSave.forEach { entry ->
             ops.add(
                 ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
                     .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
                     .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
-                    .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, request.secondaryNumber.trim())
-                    .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, mapPhoneLabelToType(request.secondaryLabel))
+                    .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, entry.number)
+                    .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, mapPhoneLabelToType(entry.label))
                     .build()
             )
         }
@@ -488,21 +492,13 @@ class ContactsRepository @Inject constructor(
                 .withValue(ContactsContract.CommonDataKinds.StructuredName.FAMILY_NAME, request.lastName.trim())
                 .build()
         )
-        ops.add(
-            ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawId.toLong())
-                .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
-                .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, request.primaryNumber.trim())
-                .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, mapPhoneLabelToType(request.primaryLabel))
-                .build()
-        )
-        if (request.secondaryNumber.isNotBlank()) {
+        request.resolvedPhoneNumbers.forEach { entry ->
             ops.add(
                 ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
                     .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawId.toLong())
                     .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
-                    .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, request.secondaryNumber.trim())
-                    .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, mapPhoneLabelToType(request.secondaryLabel))
+                    .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, entry.number)
+                    .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, mapPhoneLabelToType(entry.label))
                     .build()
             )
         }

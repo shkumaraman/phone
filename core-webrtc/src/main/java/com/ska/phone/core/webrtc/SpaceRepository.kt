@@ -1,0 +1,556 @@
+package com.ska.phone.core.webrtc
+
+import android.content.Context
+import android.net.Uri
+import android.util.Base64
+import com.ska.phone.core.webrtc.network.AddSpaceMembersRestRequest
+import com.ska.phone.core.webrtc.network.CreateSpaceRestRequest
+import com.ska.phone.core.webrtc.network.DeleteSpaceMessageRestRequest
+import com.ska.phone.core.webrtc.network.PinSpaceMessageRestRequest
+import com.ska.phone.core.webrtc.network.SendSpaceMessageRestRequest
+import com.ska.phone.core.webrtc.network.SignalingApi
+import com.ska.phone.core.webrtc.network.SignalingEnvelope
+import com.ska.phone.core.webrtc.network.SpaceDto
+import com.ska.phone.core.webrtc.network.SpaceMemberInputDto
+import com.ska.phone.core.webrtc.network.TransferOwnershipRestRequest
+import com.ska.phone.core.webrtc.network.UpdateMemberRoleRestRequest
+import com.ska.phone.core.webrtc.network.UpdateSpaceInfoRestRequest
+import com.ska.phone.core.webrtc.network.UpdateSpaceRulesRestRequest
+import com.squareup.moshi.Moshi
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.Flow
+import okhttp3.OkHttpClient
+import org.json.JSONObject
+import retrofit2.HttpException
+import retrofit2.Retrofit
+import retrofit2.converter.moshi.MoshiConverterFactory
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class SpaceRepository @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val spaceDao: SpaceDao,
+    private val spaceMemberDao: SpaceMemberDao,
+    private val spaceMessageDao: SpaceMessageDao,
+    private val preferencesDataStore: AppPreferencesDataStore,
+    private val networkMonitor: NetworkMonitor,
+    private val okHttpClient: OkHttpClient,
+    private val moshi: Moshi
+) {
+    val allSpaces: Flow<List<SpaceEntity>> = spaceDao.observeAll()
+    val allSpaceMembers: Flow<List<SpaceMemberEntity>> = spaceMemberDao.observeAll()
+    val allSpaceMessages: Flow<List<SpaceMessageEntity>> = spaceMessageDao.observeAll()
+
+    fun observeSpace(spaceId: String): Flow<SpaceEntity?> = spaceDao.observeById(spaceId)
+    fun observeMembers(spaceId: String): Flow<List<SpaceMemberEntity>> = spaceMemberDao.observeForSpace(spaceId)
+    fun observeMessages(spaceId: String): Flow<List<SpaceMessageEntity>> = spaceMessageDao.observeForSpace(spaceId)
+
+    @Volatile
+    var activeOpenSpaceId: String = ""
+
+    private var cachedBaseUrl: String = ""
+    private var cachedApi: SignalingApi? = null
+
+    private fun apiFor(restBaseUrl: String): SignalingApi {
+        val normalized = restBaseUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
+        val existing = cachedApi
+        if (existing != null && cachedBaseUrl == normalized) return existing
+        val created = Retrofit.Builder()
+            .baseUrl(normalized)
+            .client(okHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(SignalingApi::class.java)
+        cachedBaseUrl = normalized
+        cachedApi = created
+        return created
+    }
+
+    private fun parseHttpError(t: Throwable): String {
+        if (t is HttpException) {
+            val raw = runCatching { t.response()?.errorBody()?.string().orEmpty() }.getOrDefault("")
+            val detail = runCatching { JSONObject(raw).optString("detail") }.getOrDefault("")
+            if (detail.isNotBlank()) return detail
+        }
+        return t.message?.takeIf { it.isNotBlank() } ?: "Unable to reach server"
+    }
+
+    private suspend fun persistSpaceDto(dto: SpaceDto) {
+        if (dto.spaceId.isBlank()) return
+        spaceDao.upsert(dto.toEntity())
+        val members = dto.toMemberEntities()
+        spaceMemberDao.deleteAllForSpace(dto.spaceId)
+        if (members.isNotEmpty()) {
+            spaceMemberDao.upsertAll(members)
+        }
+    }
+
+    private suspend fun addSystemEvent(spaceId: String, text: String, timestamp: Long = System.currentTimeMillis()) {
+        if (spaceId.isBlank() || text.isBlank()) return
+        spaceMessageDao.upsert(
+            SpaceMessageEntity(
+                id = "sys_${UUID.randomUUID()}",
+                spaceId = spaceId,
+                senderNumber = "",
+                senderName = "",
+                body = text,
+                isOutgoing = false,
+                isSystemEvent = true,
+                status = WebRtcMessageStatus.DELIVERED.name,
+                isRead = true,
+                timestampMillis = timestamp
+            )
+        )
+    }
+
+    suspend fun syncPendingEventsAndSpaces() {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        if (!networkMonitor.checkCurrentlyOnline() || prefs.virtualNumber.isBlank()) return
+        val api = apiFor(prefs.signalingRestUrl)
+        runCatching {
+            api.getMySpaces(prefs.virtualNumber, prefs.deviceId)
+        }.onSuccess { spaces ->
+            spaces.forEach { dto -> persistSpaceDto(dto) }
+        }
+        runCatching {
+            api.getPendingSpaceEvents(prefs.virtualNumber, prefs.deviceId)
+        }.onSuccess { envelopes ->
+            envelopes.forEach { handleIncomingEnvelope(it) }
+        }
+    }
+
+    suspend fun refreshSpace(spaceId: String): Result<SpaceEntity> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        if (!networkMonitor.checkCurrentlyOnline()) {
+            val local = spaceDao.getById(spaceId)
+            return if (local != null) Result.success(local) else Result.failure(IllegalStateException("Offline"))
+        }
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).getSpace(spaceId)
+            persistSpaceDto(dto)
+            dto.toEntity()
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun createSpace(
+        name: String,
+        description: String,
+        members: List<Pair<String, String>>,
+        avatarTintIndex: Int = kotlin.math.abs(name.hashCode()) % 6
+    ): Result<SpaceEntity> {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) return Result.failure(IllegalArgumentException("Enter a Space name"))
+        val prefs = preferencesDataStore.ensureProvisioned()
+        if (!networkMonitor.checkCurrentlyOnline()) {
+            return Result.failure(IllegalStateException("Internet connection required to create a Space"))
+        }
+        val memberDtos = members.map { (num, disp) ->
+            SpaceMemberInputDto(
+                memberNumber = IndianVirtualNumberGenerator.normalizeToE164(num),
+                displayName = disp.trim().ifBlank { num }
+            )
+        }.filter { it.memberNumber.isNotBlank() }
+
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).createSpace(
+                CreateSpaceRestRequest(
+                    name = cleanName,
+                    description = description.trim(),
+                    ownerNumber = prefs.virtualNumber,
+                    ownerName = IndianVirtualNumberGenerator.formatDisplay(prefs.virtualNumber).ifBlank { "You" },
+                    avatarTintIndex = avatarTintIndex,
+                    members = memberDtos
+                )
+            )
+            persistSpaceDto(dto)
+            addSystemEvent(dto.spaceId, "You created \"$cleanName\"", dto.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis())
+            dto.toEntity()
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun updateSpaceInfo(spaceId: String, name: String, description: String): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).updateSpaceInfo(
+                spaceId,
+                UpdateSpaceInfoRestRequest(
+                    actorNumber = prefs.virtualNumber,
+                    name = name.trim(),
+                    description = description.trim()
+                )
+            )
+            persistSpaceDto(dto)
+            addSystemEvent(spaceId, "Space info updated")
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun updateSpaceRules(
+        spaceId: String,
+        canSendMessages: Boolean,
+        canSendMedia: Boolean,
+        canSendLinks: Boolean,
+        canAddMembers: Boolean,
+        canEditInfo: Boolean,
+        canPinMessages: Boolean,
+        slowModeSeconds: Int
+    ): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).updateSpaceRules(
+                spaceId,
+                UpdateSpaceRulesRestRequest(
+                    actorNumber = prefs.virtualNumber,
+                    canSendMessages = canSendMessages,
+                    canSendMedia = canSendMedia,
+                    canSendLinks = canSendLinks,
+                    canAddMembers = canAddMembers,
+                    canEditInfo = canEditInfo,
+                    canPinMessages = canPinMessages,
+                    slowModeSeconds = slowModeSeconds
+                )
+            )
+            persistSpaceDto(dto)
+            addSystemEvent(spaceId, "Space rules updated")
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun addMembers(spaceId: String, members: List<Pair<String, String>>): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val inputs = members.map { (num, disp) ->
+            SpaceMemberInputDto(
+                memberNumber = IndianVirtualNumberGenerator.normalizeToE164(num),
+                displayName = disp.trim().ifBlank { num }
+            )
+        }.filter { it.memberNumber.isNotBlank() }
+        if (inputs.isEmpty()) return Result.success(Unit)
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).addSpaceMembers(
+                spaceId,
+                AddSpaceMembersRestRequest(
+                    actorNumber = prefs.virtualNumber,
+                    members = inputs
+                )
+            )
+            persistSpaceDto(dto)
+            addSystemEvent(spaceId, "Added ${inputs.joinToString { it.displayName }}")
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun removeMember(spaceId: String, memberNumber: String): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val targetNorm = IndianVirtualNumberGenerator.normalizeToE164(memberNumber)
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).removeSpaceMember(
+                spaceId = spaceId,
+                memberNumber = targetNorm,
+                actorNumber = prefs.virtualNumber
+            )
+            persistSpaceDto(dto)
+            addSystemEvent(spaceId, "Removed member")
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun leaveSpace(spaceId: String): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        return runCatching {
+            runCatching {
+                apiFor(prefs.signalingRestUrl).removeSpaceMember(
+                    spaceId = spaceId,
+                    memberNumber = prefs.virtualNumber,
+                    actorNumber = prefs.virtualNumber
+                )
+            }.onFailure { err ->
+                if (err is HttpException && err.code() == 409) {
+                    throw IllegalStateException(parseHttpError(err))
+                }
+                if (err is HttpException && err.code() != 404) {
+                    throw IllegalStateException(parseHttpError(err))
+                }
+            }
+            spaceMessageDao.deleteAllForSpace(spaceId)
+            spaceMemberDao.deleteAllForSpace(spaceId)
+            spaceDao.deleteById(spaceId)
+        }
+    }
+
+    suspend fun updateMemberRoleAndPermissions(
+        spaceId: String,
+        memberNumber: String,
+        role: SpaceRole,
+        adminCanEditInfo: Boolean = false,
+        adminCanDeleteMessages: Boolean = false,
+        adminCanRestrictMembers: Boolean = false,
+        adminCanPinMessages: Boolean = false,
+        adminCanAddMembers: Boolean = false,
+        adminCanManageRules: Boolean = false,
+        isRestricted: Boolean = false,
+        restrictedCanSendMessages: Boolean = false,
+        restrictedCanSendMedia: Boolean = false,
+        restrictedCanSendLinks: Boolean = false
+    ): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val targetNorm = IndianVirtualNumberGenerator.normalizeToE164(memberNumber)
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).updateSpaceMemberRole(
+                spaceId = spaceId,
+                memberNumber = targetNorm,
+                request = UpdateMemberRoleRestRequest(
+                    actorNumber = prefs.virtualNumber,
+                    role = role.name,
+                    adminCanEditInfo = adminCanEditInfo,
+                    adminCanDeleteMessages = adminCanDeleteMessages,
+                    adminCanRestrictMembers = adminCanRestrictMembers,
+                    adminCanPinMessages = adminCanPinMessages,
+                    adminCanAddMembers = adminCanAddMembers,
+                    adminCanManageRules = adminCanManageRules,
+                    isRestricted = isRestricted,
+                    restrictedCanSendMessages = restrictedCanSendMessages,
+                    restrictedCanSendMedia = restrictedCanSendMedia,
+                    restrictedCanSendLinks = restrictedCanSendLinks
+                )
+            )
+            persistSpaceDto(dto)
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun transferOwnership(spaceId: String, newOwnerNumber: String): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val targetNorm = IndianVirtualNumberGenerator.normalizeToE164(newOwnerNumber)
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).transferSpaceOwnership(
+                spaceId = spaceId,
+                request = TransferOwnershipRestRequest(
+                    actorNumber = prefs.virtualNumber,
+                    newOwnerNumber = targetNorm
+                )
+            )
+            persistSpaceDto(dto)
+            addSystemEvent(spaceId, "Ownership transferred")
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun pinMessage(
+        spaceId: String,
+        messageId: String?,
+        preview: String?,
+        senderName: String?
+    ): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        return runCatching {
+            val dto = apiFor(prefs.signalingRestUrl).pinSpaceMessage(
+                spaceId = spaceId,
+                request = PinSpaceMessageRestRequest(
+                    actorNumber = prefs.virtualNumber,
+                    messageId = messageId,
+                    preview = preview,
+                    senderName = senderName
+                )
+            )
+            persistSpaceDto(dto)
+            addSystemEvent(spaceId, if (messageId != null) "Pinned a message" else "Unpinned message")
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun sendMessage(
+        spaceId: String,
+        body: String,
+        mediaUri: String? = null,
+        mediaMimeType: String? = null,
+        mediaSizeBytes: Int = 0
+    ): Result<SpaceMessageEntity> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val space = spaceDao.getById(spaceId)
+            ?: return Result.failure(IllegalStateException("Space not found"))
+        val ownNums = prefs.ownVoipIdentities()
+        val members = spaceMemberDao.getForSpace(spaceId)
+        val selfMember = members.firstOrNull { it.memberNumber in ownNums }
+        val perms = evaluateSpacePermissions(space, selfMember)
+
+        if (!perms.canSendMessages) {
+            return Result.failure(IllegalStateException(perms.disabledReason ?: "You cannot send messages here"))
+        }
+        val hasMedia = !mediaUri.isNullOrBlank()
+        if (hasMedia && !perms.canSendMedia) {
+            return Result.failure(IllegalStateException("Sending media is disabled in this Space"))
+        }
+        if (!perms.canSendLinks && containsUrl(body)) {
+            return Result.failure(IllegalStateException("Sending links is disabled in this Space"))
+        }
+        val now = System.currentTimeMillis()
+        if (!perms.isSlowModeExempt && space.slowModeSeconds > 0 && selfMember != null && selfMember.lastSentAtMillis > 0L) {
+            val elapsed = now - selfMember.lastSentAtMillis
+            if (elapsed < space.slowModeSeconds * 1000L) {
+                val waitSec = ((space.slowModeSeconds * 1000L - elapsed + 999L) / 1000L).toInt()
+                return Result.failure(IllegalStateException("Slow mode active. Wait ${waitSec}s"))
+            }
+        }
+
+        val encodedMedia = mediaUri?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching {
+                val file = File(Uri.parse(raw).path ?: raw)
+                if (file.exists() && file.length() > 0L) {
+                    Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+                } else null
+            }.getOrNull()
+        }
+
+        val msgId = "smsg_${UUID.randomUUID()}"
+        val senderNum = selfMember?.memberNumber ?: prefs.virtualNumber
+        val senderName = selfMember?.displayName?.ifBlank { "You" } ?: "You"
+        val optimistic = SpaceMessageEntity(
+            id = msgId,
+            spaceId = spaceId,
+            senderNumber = senderNum,
+            senderName = senderName,
+            body = body,
+            isOutgoing = true,
+            status = WebRtcMessageStatus.SENDING.name,
+            isRead = true,
+            timestampMillis = now,
+            mediaUri = mediaUri,
+            mediaMimeType = mediaMimeType,
+            mediaSizeBytes = mediaSizeBytes
+        )
+        spaceMessageDao.upsert(optimistic)
+        spaceDao.touchUpdatedAt(spaceId, now)
+
+        if (!networkMonitor.checkCurrentlyOnline()) {
+            spaceMessageDao.updateStatus(msgId, WebRtcMessageStatus.FAILED.name)
+            return Result.failure(IllegalStateException("No internet connection"))
+        }
+
+        return runCatching {
+            apiFor(prefs.signalingRestUrl).sendSpaceMessage(
+                spaceId = spaceId,
+                request = SendSpaceMessageRestRequest(
+                    id = msgId,
+                    senderNumber = senderNum,
+                    senderName = senderName,
+                    body = body,
+                    timestamp = now,
+                    mediaBase64 = encodedMedia,
+                    mediaMimeType = if (encodedMedia != null) mediaMimeType ?: "image/jpeg" else null
+                )
+            )
+            spaceMessageDao.updateStatus(msgId, WebRtcMessageStatus.SENT.name)
+            spaceMemberDao.updateLastSentAt(spaceId, senderNum, now)
+            optimistic.copy(status = WebRtcMessageStatus.SENT.name)
+        }.recoverCatching { err ->
+            spaceMessageDao.updateStatus(msgId, WebRtcMessageStatus.FAILED.name)
+            throw IllegalStateException(parseHttpError(err))
+        }
+    }
+
+    suspend fun deleteMessageForMe(messageId: String) {
+        val existing = spaceMessageDao.getById(messageId)
+        if (existing != null) {
+            PhoneStorageHelper.deleteMediaFileIfLocal(context, existing.mediaUri)
+        }
+        spaceMessageDao.deleteById(messageId)
+    }
+
+    suspend fun deleteMessageForEveryone(spaceId: String, message: SpaceMessageEntity): Result<Unit> {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        return runCatching {
+            apiFor(prefs.signalingRestUrl).deleteSpaceMessage(
+                spaceId = spaceId,
+                request = DeleteSpaceMessageRestRequest(
+                    actorNumber = prefs.virtualNumber,
+                    messageId = message.id,
+                    senderNumber = message.senderNumber
+                )
+            )
+            PhoneStorageHelper.deleteMediaFileIfLocal(context, message.mediaUri)
+            spaceMessageDao.markDeletedForEveryone(message.id)
+        }.recoverCatching { throw IllegalStateException(parseHttpError(it)) }
+    }
+
+    suspend fun markSpaceRead(spaceId: String) {
+        spaceMessageDao.markSpaceRead(spaceId)
+    }
+
+    suspend fun handleIncomingEnvelope(envelope: SignalingEnvelope) {
+        val prefs = preferencesDataStore.ensureProvisioned()
+        val ownNums = prefs.ownVoipIdentities()
+        when (envelope.type) {
+            "space_event" -> {
+                val json = runCatching { JSONObject(envelope.body.orEmpty()) }.getOrNull() ?: return
+                val eventType = json.optString("event_type")
+                val note = json.optString("note")
+                val spaceJson = json.optJSONObject("space") ?: return
+                val adapter = moshi.adapter(SpaceDto::class.java)
+                val dto = runCatching { adapter.fromJson(spaceJson.toString()) }.getOrNull() ?: return
+                val stillMember = dto.members.any { it.memberNumber in ownNums }
+                if (eventType == "space_member_removed" && !stillMember) {
+                    spaceMessageDao.deleteAllForSpace(dto.spaceId)
+                    spaceMemberDao.deleteAllForSpace(dto.spaceId)
+                    spaceDao.deleteById(dto.spaceId)
+                    return
+                }
+                persistSpaceDto(dto)
+                if (note.isNotBlank()) {
+                    addSystemEvent(dto.spaceId, note, envelope.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis())
+                }
+            }
+            "space_message" -> {
+                val spaceId = envelope.to.trim()
+                if (spaceId.isBlank()) return
+                val senderNorm = IndianVirtualNumberGenerator.normalizeToE164(envelope.from)
+                val savedMedia = envelope.mediaBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
+                    saveSpaceMedia(b64, envelope.mediaMimeType)
+                }
+                val isOpen = activeOpenSpaceId == spaceId
+                val ts = envelope.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
+                spaceMessageDao.upsert(
+                    SpaceMessageEntity(
+                        id = envelope.id.ifBlank { "smsg_${UUID.randomUUID()}" },
+                        spaceId = spaceId,
+                        senderNumber = senderNorm,
+                        senderName = envelope.status?.takeIf { it.isNotBlank() }
+                            ?: IndianVirtualNumberGenerator.formatDisplay(senderNorm),
+                        body = envelope.body.orEmpty(),
+                        isOutgoing = senderNorm in ownNums,
+                        status = WebRtcMessageStatus.DELIVERED.name,
+                        isRead = isOpen || senderNorm in ownNums,
+                        timestampMillis = ts,
+                        mediaUri = savedMedia,
+                        mediaMimeType = if (savedMedia != null) envelope.mediaMimeType ?: "image/jpeg" else null
+                    )
+                )
+                spaceDao.touchUpdatedAt(spaceId, ts)
+                if (spaceDao.getById(spaceId) == null) {
+                    refreshSpace(spaceId)
+                }
+            }
+            "space_message_deleted" -> {
+                val msgId = envelope.id.trim()
+                if (msgId.isNotBlank()) {
+                    val existing = spaceMessageDao.getById(msgId)
+                    if (existing != null) {
+                        PhoneStorageHelper.deleteMediaFileIfLocal(context, existing.mediaUri)
+                    }
+                    spaceMessageDao.markDeletedForEveryone(msgId)
+                }
+            }
+        }
+    }
+
+    private fun saveSpaceMedia(base64Data: String, mimeType: String?): String? {
+        return runCatching {
+            val clean = base64Data.substringAfter("base64,", base64Data).trim()
+            val bytes = Base64.decode(clean, Base64.DEFAULT)
+            if (bytes.isEmpty()) return@runCatching null
+            val ext = if (mimeType?.contains("png", ignoreCase = true) == true) "png" else "jpg"
+            val outFile = File(PhoneStorageHelper.mediaDir(context), "sp_${UUID.randomUUID()}.$ext")
+            FileOutputStream(outFile).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+            }
+            Uri.fromFile(outFile).toString()
+        }.getOrNull()
+    }
+}

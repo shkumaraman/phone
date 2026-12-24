@@ -13,6 +13,9 @@ import com.ska.phone.core.webrtc.ChatDisappearingSettingDao
 import com.ska.phone.core.webrtc.PhoneDatabase
 import com.ska.phone.core.webrtc.PhoneStorageHelper
 import com.ska.phone.core.webrtc.ScheduledMessageDao
+import com.ska.phone.core.webrtc.SpaceDao
+import com.ska.phone.core.webrtc.SpaceMemberDao
+import com.ska.phone.core.webrtc.SpaceMessageDao
 import com.ska.phone.core.webrtc.StreamWebRtcCallEngine
 import com.ska.phone.core.webrtc.VirtualCallRecordDao
 import com.ska.phone.core.webrtc.VirtualContactDao
@@ -63,100 +66,13 @@ object WebRtcProvidesModule {
     @Provides
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): PhoneDatabase {
-        val migration1To2 = object : androidx.room.migration.Migration(1, 2) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN mediaUri TEXT")
-                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN mediaMimeType TEXT")
-                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN mediaSizeBytes INTEGER NOT NULL DEFAULT 0")
-            }
-        }
-        val migration2To3 = object : androidx.room.migration.Migration(2, 3) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS caller_feedback (" +
-                        "normalizedNumber TEXT NOT NULL PRIMARY KEY, " +
-                        "feedbackType TEXT NOT NULL, " +
-                        "category TEXT NOT NULL DEFAULT '', " +
-                        "label TEXT NOT NULL DEFAULT '', " +
-                        "updatedAtMillis INTEGER NOT NULL DEFAULT 0)"
-                )
-            }
-        }
-        val migration3To4 = object : androidx.room.migration.Migration(3, 4) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS scheduled_messages (" +
-                        "id TEXT NOT NULL PRIMARY KEY, " +
-                        "peerAddress TEXT NOT NULL, " +
-                        "peerName TEXT NOT NULL, " +
-                        "body TEXT NOT NULL, " +
-                        "channel TEXT NOT NULL, " +
-                        "simSubscriptionId INTEGER, " +
-                        "scheduledAtMillis INTEGER NOT NULL, " +
-                        "status TEXT NOT NULL DEFAULT 'SCHEDULED', " +
-                        "errorMessage TEXT, " +
-                        "createdAtMillis INTEGER NOT NULL DEFAULT 0)"
-                )
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS voicemails (" +
-                        "id TEXT NOT NULL PRIMARY KEY, " +
-                        "peerNumber TEXT NOT NULL, " +
-                        "peerName TEXT NOT NULL, " +
-                        "audioUri TEXT NOT NULL, " +
-                        "durationSeconds INTEGER NOT NULL, " +
-                        "timestampMillis INTEGER NOT NULL, " +
-                        "isRead INTEGER NOT NULL DEFAULT 0, " +
-                        "isOutgoing INTEGER NOT NULL DEFAULT 0)"
-                )
-            }
-        }
-        val migration4To5 = object : androidx.room.migration.Migration(4, 5) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS call_recordings (" +
-                        "id TEXT NOT NULL PRIMARY KEY, " +
-                        "peerNumber TEXT NOT NULL, " +
-                        "peerName TEXT NOT NULL, " +
-                        "channel TEXT NOT NULL, " +
-                        "filePath TEXT NOT NULL, " +
-                        "durationSeconds INTEGER NOT NULL, " +
-                        "fileSizeBytes INTEGER NOT NULL, " +
-                        "timestampMillis INTEGER NOT NULL, " +
-                        "isTwoWay INTEGER NOT NULL DEFAULT 0)"
-                )
-            }
-        }
-        val migration5To6 = object : androidx.room.migration.Migration(5, 6) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN photoTimerMode TEXT NOT NULL DEFAULT 'ALWAYS'")
-                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN photoExpired INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN disappearingTtlSeconds INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN expiresAtMillis INTEGER")
-                db.execSQL("ALTER TABLE webrtc_messages ADD COLUMN deletedForEveryone INTEGER NOT NULL DEFAULT 0")
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS chat_disappearing_settings (" +
-                        "normalizedPeerNumber TEXT NOT NULL PRIMARY KEY, " +
-                        "durationSeconds INTEGER NOT NULL, " +
-                        "updatedAtMillis INTEGER NOT NULL)"
-                )
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS cached_link_previews (" +
-                        "url TEXT NOT NULL PRIMARY KEY, " +
-                        "domain TEXT NOT NULL, " +
-                        "title TEXT NOT NULL, " +
-                        "description TEXT, " +
-                        "imageUrl TEXT, " +
-                        "localThumbnailPath TEXT, " +
-                        "fetchedAtMillis INTEGER NOT NULL)"
-                )
-            }
-        }
         val dbName = PhoneStorageHelper.ensureInternalDatabaseReady(context)
         return Room.databaseBuilder(
             context,
             PhoneDatabase::class.java,
             dbName
-        ).addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6)
+        )
+            .fallbackToDestructiveMigration(dropAllTables = true)
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: SupportSQLiteDatabase) {
@@ -203,6 +119,15 @@ object WebRtcProvidesModule {
 
     @Provides
     fun provideCachedLinkPreviewDao(db: PhoneDatabase): CachedLinkPreviewDao = db.cachedLinkPreviewDao()
+
+    @Provides
+    fun provideSpaceDao(db: PhoneDatabase): SpaceDao = db.spaceDao()
+
+    @Provides
+    fun provideSpaceMemberDao(db: PhoneDatabase): SpaceMemberDao = db.spaceMemberDao()
+
+    @Provides
+    fun provideSpaceMessageDao(db: PhoneDatabase): SpaceMessageDao = db.spaceMessageDao()
 }
 
 @Module

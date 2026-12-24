@@ -22,11 +22,12 @@ except ImportError:
     credentials = None
     messaging = None
 
+from spaces import cleanup_stale_space_events, create_spaces_router, init_space_tables
+
 DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "signaling.db"))
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 CALL_AUDIO_FILES: Dict[str, str] = {
     "ringing": "ringing.mp3",
-    "incoming_ring": "incoming_ring.mp3",
     "busy": "busy.mp3",
     "not_connecting": "not_connecting.mp3",
     "switched_off": "switched_off.mp3",
@@ -193,6 +194,7 @@ def init_db() -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_receipts_to ON pending_receipts(to_number, timestamp)"
             )
+            init_space_tables(conn)
             conn.commit()
         finally:
             conn.close()
@@ -603,6 +605,7 @@ def cleanup_stale_records() -> dict:
                 """,
                 (pending_cutoff,),
             )
+            cleanup_stale_space_events(conn, pending_cutoff)
             conn.commit()
             return {
                 "deleted_devices": cur_devices.rowcount or 0,
@@ -917,6 +920,19 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+
+app.include_router(
+    create_spaces_router(
+        get_db=get_db,
+        db_lock=db_lock,
+        normalize_number=normalize_number,
+        resolve_peer_status=resolve_peer_status,
+        resolve_device_numbers_for_identity=resolve_device_numbers_for_identity,
+        are_same_device=are_same_device,
+        manager=manager,
+        send_fcm_data=send_fcm_data,
+    )
 )
 
 

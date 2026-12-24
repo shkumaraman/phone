@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -78,8 +79,10 @@ fun MessagesInboxScreen(
     emptyIllustrationRes: Int,
     onSearchChange: (String) -> Unit,
     onOpenThread: (String, CallChannel?) -> Unit,
+    onOpenSpace: (String) -> Unit = {},
     onStartChat: () -> Unit,
     onDeleteThread: (UnifiedThreadItem) -> Unit,
+    onLeaveSpace: (String) -> Unit = {},
     onRequestPermissions: () -> Unit,
     onOpenSettings: () -> Unit,
     onSendScheduledNow: (String) -> Unit = {},
@@ -279,7 +282,11 @@ fun MessagesInboxScreen(
                     contentPadding = PaddingValues(top = 4.dp, bottom = 92.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(filtered, key = { "${it.channel.name}_${it.peerAddress}" }, contentType = { "thread" }) { thread ->
+                    items(
+                        filtered,
+                        key = { if (it.isSpace) "SPACE_${it.spaceId ?: it.peerAddress}" else "${it.channel.name}_${it.peerAddress}" },
+                        contentType = { if (it.isSpace) "space" else "thread" }
+                    ) { thread ->
                         val dismissState = rememberSwipeToDismissBoxState()
                         LaunchedEffect(dismissState.currentValue) {
                             if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart) {
@@ -301,7 +308,7 @@ fun MessagesInboxScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Delete,
-                                        contentDescription = "Delete conversation",
+                                        contentDescription = if (thread.isSpace) "Leave Space" else "Delete conversation",
                                         tint = MaterialTheme.colorScheme.onErrorContainer
                                     )
                                 }
@@ -309,7 +316,13 @@ fun MessagesInboxScreen(
                         ) {
                             ThreadRowCard(
                                 thread = thread,
-                                onClick = { onOpenThread(thread.peerAddress, thread.channel) },
+                                onClick = {
+                                    if (thread.isSpace && !thread.spaceId.isNullOrBlank()) {
+                                        onOpenSpace(thread.spaceId)
+                                    } else {
+                                        onOpenThread(thread.peerAddress, thread.channel)
+                                    }
+                                },
                                 onRequestDelete = { deleteConfirmTarget = thread }
                             )
                         }
@@ -334,14 +347,26 @@ fun MessagesInboxScreen(
     deleteConfirmTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteConfirmTarget = null },
-            title = { Text("Delete conversation?") },
-            text = { Text("Delete all messages with ${target.displayName}?") },
+            title = { Text(if (target.isSpace) "Leave Space?" else "Delete conversation?") },
+            text = {
+                Text(
+                    if (target.isSpace) {
+                        "Leave ${target.displayName} and clear its messages from this phone?"
+                    } else {
+                        "Delete all messages with ${target.displayName}?"
+                    }
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {
                         val toDelete = target
                         deleteConfirmTarget = null
-                        onDeleteThread(toDelete)
+                        if (toDelete.isSpace && !toDelete.spaceId.isNullOrBlank()) {
+                            onLeaveSpace(toDelete.spaceId)
+                        } else {
+                            onDeleteThread(toDelete)
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
@@ -349,7 +374,7 @@ fun MessagesInboxScreen(
                     ),
                     modifier = Modifier.testTag("confirm_delete_thread_button")
                 ) {
-                    Text("Delete")
+                    Text(if (target.isSpace) "Leave" else "Delete")
                 }
             },
             dismissButton = {
@@ -407,11 +432,19 @@ private fun ThreadRowCard(
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                RecipientAvatar(
-                    name = thread.displayName,
-                    photoUri = thread.photoUri,
-                    size = 46.dp
-                )
+                if (thread.isSpace) {
+                    SpaceAvatar(
+                        name = thread.displayName,
+                        tintIndex = thread.avatarTintIndex,
+                        size = 46.dp
+                    )
+                } else {
+                    RecipientAvatar(
+                        name = thread.displayName,
+                        photoUri = thread.photoUri,
+                        size = 46.dp
+                    )
+                }
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
@@ -451,20 +484,24 @@ private fun ThreadRowCard(
                             modifier = Modifier.weight(1f)
                         )
                         Surface(
-                            color = if (thread.channel == CallChannel.VOIP) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.secondaryContainer
+                            color = when {
+                                thread.isSpace -> MaterialTheme.colorScheme.tertiaryContainer
+                                thread.channel == CallChannel.VOIP -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.secondaryContainer
                             },
                             shape = RoundedCornerShape(50)
                         ) {
                             Text(
-                                text = if (thread.channel == CallChannel.VOIP) "SMSIP" else thread.simLabel ?: "SMS",
+                                text = when {
+                                    thread.isSpace -> "Space"
+                                    thread.channel == CallChannel.VOIP -> "SMSIP"
+                                    else -> thread.simLabel ?: "SMS"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (thread.channel == CallChannel.VOIP) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                color = when {
+                                    thread.isSpace -> MaterialTheme.colorScheme.onTertiaryContainer
+                                    thread.channel == CallChannel.VOIP -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    else -> MaterialTheme.colorScheme.onSecondaryContainer
                                 },
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                             )
@@ -494,7 +531,7 @@ private fun ThreadRowCard(
             onDismissRequest = { menuExpanded = false }
         ) {
             DropdownMenuItem(
-                text = { Text("Delete conversation") },
+                text = { Text(if (thread.isSpace) "Leave Space" else "Delete conversation") },
                 leadingIcon = { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.error) },
                 onClick = {
                     menuExpanded = false
@@ -502,5 +539,38 @@ private fun ThreadRowCard(
                 }
             )
         }
+    }
+}
+
+internal val SpaceAvatarPalette = listOf(
+    Color(0xFF006B5E) to Color(0xFF9EF2E4),
+    Color(0xFF2B5EA7) to Color(0xFFD3E3FD),
+    Color(0xFF3E6373) to Color(0xFFC2E8FA),
+    Color(0xFF7B5800) to Color(0xFFFFDF9B),
+    Color(0xFF8C4A32) to Color(0xFFFFDBCF),
+    Color(0xFF5C4B99) to Color(0xFFE4DFFF)
+)
+
+@Composable
+internal fun SpaceAvatar(
+    name: String,
+    tintIndex: Int = 0,
+    size: androidx.compose.ui.unit.Dp = 44.dp
+) {
+    val paletteIdx = if (tintIndex >= 0) tintIndex % SpaceAvatarPalette.size else 0
+    val (fg, bg) = SpaceAvatarPalette[paletteIdx]
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(bg),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Groups,
+            contentDescription = name.ifBlank { "Space" },
+            tint = fg,
+            modifier = Modifier.size(size * 0.54f)
+        )
     }
 }

@@ -71,4 +71,78 @@ interface SignalingApi {
         @Query("number") number: String,
         @Query("device_id") deviceId: String? = null
     ): List<PendingReceiptDto>
+
+    @GET("api/v1/spaces/events/pending")
+    suspend fun getPendingSpaceEvents(
+        @Query("number") number: String,
+        @Query("device_id") deviceId: String? = null
+    ): List<SignalingEnvelope>
+
+    @GET("api/v1/spaces/mine")
+    suspend fun getMySpaces(
+        @Query("number") number: String,
+        @Query("device_id") deviceId: String? = null
+    ): List<SpaceDto>
+
+    @POST("api/v1/spaces")
+    suspend fun createSpace(@Body request: CreateSpaceRestRequest): SpaceDto
+
+    @GET("api/v1/spaces/{spaceId}")
+    suspend fun getSpace(@Path("spaceId") spaceId: String): SpaceDto
+
+    @PUT("api/v1/spaces/{spaceId}/info")
+    suspend fun updateSpaceInfo(
+        @Path("spaceId") spaceId: String,
+        @Body request: UpdateSpaceInfoRestRequest
+    ): SpaceDto
+
+    @PUT("api/v1/spaces/{spaceId}/rules")
+    suspend fun updateSpaceRules(
+        @Path("spaceId") spaceId: String,
+        @Body request: UpdateSpaceRulesRestRequest
+    ): SpaceDto
+
+    @POST("api/v1/spaces/{spaceId}/members")
+    suspend fun addSpaceMembers(
+        @Path("spaceId") spaceId: String,
+        @Body request: AddSpaceMembersRestRequest
+    ): SpaceDto
+
+    @DELETE("api/v1/spaces/{spaceId}/members/{memberNumber}")
+    suspend fun removeSpaceMember(
+        @Path("spaceId") spaceId: String,
+        @Path("memberNumber") memberNumber: String,
+        @Query("actor_number") actorNumber: String
+    ): SpaceDto
+
+    @PUT("api/v1/spaces/{spaceId}/members/{memberNumber}/role")
+    suspend fun updateSpaceMemberRole(
+        @Path("spaceId") spaceId: String,
+        @Path("memberNumber") memberNumber: String,
+        @Body request: UpdateMemberRoleRestRequest
+    ): SpaceDto
+
+    @POST("api/v1/spaces/{spaceId}/transfer-ownership")
+    suspend fun transferSpaceOwnership(
+        @Path("spaceId") spaceId: String,
+        @Body request: TransferOwnershipRestRequest
+    ): SpaceDto
+
+    @PUT("api/v1/spaces/{spaceId}/pin")
+    suspend fun pinSpaceMessage(
+        @Path("spaceId") spaceId: String,
+        @Body request: PinSpaceMessageRestRequest
+    ): SpaceDto
+
+    @POST("api/v1/spaces/{spaceId}/messages")
+    suspend fun sendSpaceMessage(
+        @Path("spaceId") spaceId: String,
+        @Body request: SendSpaceMessageRestRequest
+    ): SendSpaceMessageResponse
+
+    @POST("api/v1/spaces/{spaceId}/messages/delete")
+    suspend fun deleteSpaceMessage(
+        @Path("spaceId") spaceId: String,
+        @Body request: DeleteSpaceMessageRestRequest
+    ): Map<String, String>
 }

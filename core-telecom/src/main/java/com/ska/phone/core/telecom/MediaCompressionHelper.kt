@@ -48,7 +48,8 @@ object MediaCompressionHelper {
         context: Context,
         sourceUri: Uri,
         maxDimension: Int = 1280,
-        maxBytes: Int = 350_000
+        maxBytes: Int = 350_000,
+        isEphemeral: Boolean = false
     ): Result<CompressedMediaResult> = withContext(Dispatchers.IO) {
         runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -91,7 +92,11 @@ object MediaCompressionHelper {
             if (oriented !== decoded) oriented.recycle()
             decoded.recycle()
 
-            val dir = AppStorageDirs.mediaImagesDir(context)
+            val dir = if (isEphemeral) {
+                AppStorageDirs.timedMediaDir(context)
+            } else {
+                AppStorageDirs.mediaImagesDir(context)
+            }
             val outFile = File(dir, "img_${UUID.randomUUID()}.jpg")
             FileOutputStream(outFile).use { fos ->
                 fos.write(bytes)
@@ -139,6 +144,81 @@ object MediaCompressionHelper {
             if (!file.exists()) return@runCatching null
             Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
         }.getOrNull()
+    }
+
+    suspend fun moveFileToTimedCache(
+        context: Context,
+        uriString: String
+    ): String? = withContext(Dispatchers.IO) {
+        relocateLocalMedia(
+            context = context,
+            uriString = uriString,
+            targetDir = AppStorageDirs.timedMediaDir(context),
+            prefix = "ephemeral_"
+        )
+    }
+
+    suspend fun moveFileToMediaImages(
+        context: Context,
+        uriString: String
+    ): String? = withContext(Dispatchers.IO) {
+        relocateLocalMedia(
+            context = context,
+            uriString = uriString,
+            targetDir = AppStorageDirs.mediaImagesDir(context),
+            prefix = "img_"
+        )
+    }
+
+    private fun relocateLocalMedia(
+        context: Context,
+        uriString: String,
+        targetDir: File,
+        prefix: String
+    ): String? {
+        return runCatching {
+            val parsed = Uri.parse(uriString)
+            val path = parsed.path ?: return@runCatching null
+            val source = File(path).canonicalFile
+            if (!source.exists() || !source.isFile) return@runCatching null
+            val targetCanonical = targetDir.canonicalFile
+            if (source.parentFile?.canonicalFile == targetCanonical) {
+                return@runCatching uriString
+            }
+            val isOwned = AppStorageDirs.ownedStorageRoots(context).any { root ->
+                source.path.startsWith(root.path + File.separator)
+            }
+            if (!isOwned) return@runCatching null
+            val ext = source.extension.ifBlank { "jpg" }
+            val dest = File(targetCanonical, "$prefix${UUID.randomUUID()}.$ext")
+            source.inputStream().use { input ->
+                FileOutputStream(dest).use { output ->
+                    input.copyTo(output)
+                    output.flush()
+                }
+            }
+            source.delete()
+            Uri.fromFile(dest).toString()
+        }.getOrNull()
+    }
+
+    fun deleteLocalFileIfOwned(context: Context, uriString: String?) {
+        val raw = uriString?.trim().orEmpty()
+        if (raw.isBlank()) return
+        runCatching {
+            val path = when {
+                raw.startsWith("file://", ignoreCase = true) -> Uri.parse(raw).path
+                raw.startsWith("/") -> raw
+                else -> null
+            } ?: return@runCatching
+            val file = File(path).canonicalFile
+            val isOwned = AppStorageDirs.ownedStorageRoots(context).any { root ->
+                file.path.startsWith(root.path + File.separator)
+            }
+            if (isOwned && file.exists()) {
+                file.delete()
+            }
+        }
     }
 
     suspend fun recompressForMms(

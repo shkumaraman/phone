@@ -31,8 +31,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,24 +38,28 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Notes
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddAPhoto
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Phone
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -76,6 +78,14 @@ import com.ska.phone.core.telecom.ContactPhotoCache
 import com.ska.phone.core.telecom.ContactSaveRequest
 import com.ska.phone.core.telecom.ContactStorageTarget
 import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.LabeledPhoneNumber
+import com.ska.phone.core.telecom.phoneNumbersMatch
+
+private data class EditablePhoneRow(
+    val id: Long,
+    val number: String,
+    val label: String
+)
 
 @Composable
 fun CreateEditContactScreen(
@@ -91,42 +101,71 @@ fun CreateEditContactScreen(
 ) {
     BackHandler(onBack = onCancel)
     val context = LocalContext.current
+    val effectiveContact = initialContact ?: initialDraft?.existingContact
+    val isEditing = effectiveContact != null
 
-    var firstName by remember(initialContact, initialDraft) {
-        mutableStateOf(initialContact?.firstName ?: initialDraft?.firstName.orEmpty())
-    }
-    var lastName by remember(initialContact, initialDraft) {
-        mutableStateOf(initialContact?.lastName ?: initialDraft?.lastName.orEmpty())
-    }
-    var nameExpanded by remember(initialContact, initialDraft) {
-        val hasLast = (initialContact?.lastName ?: initialDraft?.lastName.orEmpty()).isNotBlank()
-        mutableStateOf(initialContact != null || hasLast)
-    }
-    var primaryNumber by remember(initialContact, initialDraft, prefillNumber) {
+    var firstName by remember(effectiveContact, initialDraft) {
         mutableStateOf(
-            initialContact?.numbers?.firstOrNull()?.number
-                ?: initialDraft?.primaryNumber?.ifBlank { prefillNumber }
-                ?: prefillNumber
+            effectiveContact?.firstName?.ifBlank { initialDraft?.firstName.orEmpty() }
+                ?: initialDraft?.firstName.orEmpty()
         )
     }
-    var primaryLabel by remember(initialContact, initialDraft) {
+    var lastName by remember(effectiveContact, initialDraft) {
         mutableStateOf(
-            initialContact?.numbers?.firstOrNull()?.label
-                ?: initialDraft?.primaryLabel
-                ?: "Mobile"
+            effectiveContact?.lastName?.ifBlank { initialDraft?.lastName.orEmpty() }
+                ?: initialDraft?.lastName.orEmpty()
         )
     }
-    var secondaryNumber by remember(initialContact) {
-        mutableStateOf(initialContact?.numbers?.getOrNull(1)?.number.orEmpty())
+    var nameExpanded by remember(effectiveContact, initialDraft) {
+        val hasLast = (effectiveContact?.lastName ?: initialDraft?.lastName.orEmpty()).isNotBlank()
+        mutableStateOf(effectiveContact != null || hasLast)
     }
-    var email by remember(initialContact) { mutableStateOf(initialContact?.email.orEmpty()) }
-    var note by remember(initialContact) { mutableStateOf(initialContact?.note.orEmpty()) }
-    var isFavorite by remember(initialContact, initialDraft) {
-        mutableStateOf(initialContact?.isFavorite ?: initialDraft?.isFavorite ?: false)
+
+    var nextRowId by remember(effectiveContact, initialDraft, prefillNumber) { mutableLongStateOf(1L) }
+    val phoneRows = remember(effectiveContact, initialDraft, prefillNumber) {
+        val seed = buildList {
+            if (effectiveContact != null) {
+                addAll(
+                    effectiveContact.numbers.map {
+                        LabeledPhoneNumber(
+                            number = it.number,
+                            label = it.label.ifBlank { "Mobile" }
+                        )
+                    }
+                )
+                val extraFromDraft = initialDraft?.primaryNumber?.trim().orEmpty()
+                if (extraFromDraft.isNotBlank() && none { phoneNumbersMatch(it.number, extraFromDraft) }) {
+                    add(
+                        LabeledPhoneNumber(
+                            number = extraFromDraft,
+                            label = nextSuggestedPhoneLabel(this)
+                        )
+                    )
+                }
+            } else {
+                val initialNum = initialDraft?.primaryNumber?.ifBlank { prefillNumber } ?: prefillNumber
+                val initialLbl = initialDraft?.primaryLabel?.ifBlank { "Mobile" } ?: "Mobile"
+                add(LabeledPhoneNumber(number = initialNum, label = initialLbl))
+            }
+            if (isEmpty()) {
+                add(LabeledPhoneNumber(number = prefillNumber, label = "Mobile"))
+            }
+        }
+        mutableStateListOf<EditablePhoneRow>().apply {
+            seed.forEachIndexed { index, item ->
+                add(EditablePhoneRow(id = index.toLong(), number = item.number, label = item.label))
+            }
+            nextRowId = seed.size.toLong() + 1L
+        }
     }
-    var selectedTarget by remember(initialContact, initialDraft, storageTargets) {
+
+    var email by remember(effectiveContact) { mutableStateOf(effectiveContact?.email.orEmpty()) }
+    var note by remember(effectiveContact) { mutableStateOf(effectiveContact?.note.orEmpty()) }
+    val preservedFavorite = effectiveContact?.isFavorite ?: initialDraft?.isFavorite ?: false
+
+    var selectedTarget by remember(effectiveContact, initialDraft, storageTargets) {
         mutableStateOf(
-            initialContact?.storageTarget
+            effectiveContact?.storageTarget
                 ?: initialDraft?.selectedTarget
                 ?: storageTargets.firstOrNull { it is ContactStorageTarget.GoogleAccount }
                 ?: storageTargets.firstOrNull()
@@ -135,11 +174,11 @@ fun CreateEditContactScreen(
     }
     var showTargetSheet by remember { mutableStateOf(false) }
     var pickedPhotoBytes by remember { mutableStateOf<ByteArray?>(null) }
-    var existingPhotoBitmap by remember(initialContact?.photoUri) {
-        mutableStateOf(initialContact?.photoUri?.let { ContactPhotoCache.getCached(it) })
+    var existingPhotoBitmap by remember(effectiveContact?.photoUri) {
+        mutableStateOf(effectiveContact?.photoUri?.let { ContactPhotoCache.getCached(it) })
     }
-    LaunchedEffect(initialContact?.photoUri) {
-        val uri = initialContact?.photoUri
+    LaunchedEffect(effectiveContact?.photoUri) {
+        val uri = effectiveContact?.photoUri
         if (!uri.isNullOrBlank() && existingPhotoBitmap == null) {
             existingPhotoBitmap = ContactPhotoCache.load(context, uri)
         }
@@ -164,8 +203,8 @@ fun CreateEditContactScreen(
         }
     }
 
-    val labels = listOf("Mobile", "Home", "Work", "Other")
-    val isEditing = initialContact != null
+    val labels = remember { listOf("Mobile", "Home", "Work", "Other") }
+    val hasAnyValidNumber = phoneRows.any { it.number.isNotBlank() }
 
     Column(
         modifier = modifier
@@ -199,17 +238,7 @@ fun CreateEditContactScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(
-                onClick = { isFavorite = !isFavorite },
-                modifier = Modifier.testTag("create_contact_favorite_button")
-            ) {
-                Icon(
-                    imageVector = if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarOutline,
-                    contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
-                    tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Spacer(modifier = Modifier.width(4.dp))
+            Spacer(modifier = Modifier.width(6.dp))
             Button(
                 onClick = {
                     val needsWritePerm = selectedTarget !is ContactStorageTarget.VoipVirtual
@@ -217,29 +246,37 @@ fun CreateEditContactScreen(
                         onRequestWritePermission()
                         return@Button
                     }
+                    val validNumbers = phoneRows
+                        .map { LabeledPhoneNumber(it.number.trim(), it.label.ifBlank { "Mobile" }) }
+                        .filter { it.number.isNotBlank() }
+                    if (validNumbers.isEmpty()) return@Button
+                    val primary = validNumbers.first()
+                    val secondary = validNumbers.getOrNull(1)
                     onSave(
                         ContactSaveRequest(
-                            existingContactId = initialContact?.id,
-                            existingRawContactId = initialContact?.rawContactId,
+                            existingContactId = effectiveContact?.id,
+                            existingRawContactId = effectiveContact?.rawContactId,
                             firstName = firstName.trim(),
                             lastName = lastName.trim(),
-                            primaryNumber = primaryNumber.trim(),
-                            primaryLabel = primaryLabel,
-                            secondaryNumber = secondaryNumber.trim(),
+                            primaryNumber = primary.number,
+                            primaryLabel = primary.label,
+                            secondaryNumber = secondary?.number.orEmpty(),
+                            secondaryLabel = secondary?.label ?: "Work",
+                            phoneNumbers = validNumbers,
                             email = email.trim(),
                             note = note.trim(),
                             photoBytes = pickedPhotoBytes,
                             target = selectedTarget,
-                            isFavorite = isFavorite
+                            isFavorite = preservedFavorite
                         )
                     )
                 },
-                enabled = primaryNumber.isNotBlank(),
+                enabled = hasAnyValidNumber,
                 shape = RoundedCornerShape(50),
                 contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp),
                 modifier = Modifier
                     .padding(end = 8.dp)
-                    .heightIn(min = 44.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("save_contact_button")
             ) {
                 Text("Save")
@@ -350,7 +387,7 @@ fun CreateEditContactScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    StorageAccountMonogramBadge(target = selectedTarget)
+                    StorageAccountAvatarBadge(target = selectedTarget)
                     if (!isEditing) {
                         Icon(
                             imageVector = if (showTargetSheet) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
@@ -435,58 +472,65 @@ fun CreateEditContactScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            OutlinedTextField(
-                value = primaryNumber,
-                onValueChange = { primaryNumber = it },
-                label = { Text("Phone ($primaryLabel)") },
-                leadingIcon = {
-                    CountryCodeLeadingPicker(
-                        phoneNumber = primaryNumber,
-                        onSelectDialCode = { code ->
-                            primaryNumber = applyCountryDialCode(primaryNumber, code)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                phoneRows.forEachIndexed { index, row ->
+                    DynamicPhoneNumberRow(
+                        row = row,
+                        index = index,
+                        labels = labels,
+                        canRemove = phoneRows.size > 1,
+                        onNumberChange = { updated ->
+                            val pos = phoneRows.indexOfFirst { it.id == row.id }
+                            if (pos >= 0) {
+                                phoneRows[pos] = phoneRows[pos].copy(number = updated)
+                            }
+                        },
+                        onLabelChange = { updatedLabel ->
+                            val pos = phoneRows.indexOfFirst { it.id == row.id }
+                            if (pos >= 0) {
+                                phoneRows[pos] = phoneRows[pos].copy(label = updatedLabel)
+                            }
+                        },
+                        onRemove = {
+                            val pos = phoneRows.indexOfFirst { it.id == row.id }
+                            if (pos >= 0 && phoneRows.size > 1) {
+                                phoneRows.removeAt(pos)
+                            }
                         }
-                    )
-                },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                singleLine = true,
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("contact_phone_input")
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(labels) { label ->
-                    FilterChip(
-                        selected = primaryLabel == label,
-                        onClick = { primaryLabel = label },
-                        label = { Text(label) },
-                        shape = RoundedCornerShape(50)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
-            if (selectedTarget !is ContactStorageTarget.VoipVirtual && selectedTarget !is ContactStorageTarget.SimCard) {
-                OutlinedTextField(
-                    value = secondaryNumber,
-                    onValueChange = { secondaryNumber = it },
-                    label = { Text("Second number (optional)") },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Filled.Phone,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+            TextButton(
+                onClick = {
+                    val existingLabels = phoneRows.map { LabeledPhoneNumber(it.number, it.label) }
+                    val newLabel = nextSuggestedPhoneLabel(existingLabels)
+                    phoneRows.add(
+                        EditablePhoneRow(
+                            id = nextRowId++,
+                            number = "",
+                            label = newLabel
                         )
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                    singleLine = true,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    )
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .align(Alignment.Start)
+                    .heightIn(min = 48.dp)
+                    .testTag("add_phone_row_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
                 )
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Add phone")
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             OutlinedTextField(
                 value = email,
@@ -539,5 +583,110 @@ fun CreateEditContactScreen(
             },
             onDismiss = { showTargetSheet = false }
         )
+    }
+}
+
+@Composable
+private fun DynamicPhoneNumberRow(
+    row: EditablePhoneRow,
+    index: Int,
+    labels: List<String>,
+    canRemove: Boolean,
+    onNumberChange: (String) -> Unit,
+    onLabelChange: (String) -> Unit,
+    onRemove: () -> Unit
+) {
+    var labelMenuExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedTextField(
+            value = row.number,
+            onValueChange = onNumberChange,
+            label = { Text("Phone") },
+            leadingIcon = {
+                CountryCodeLeadingPicker(
+                    phoneNumber = row.number,
+                    onSelectDialCode = { code ->
+                        onNumberChange(applyCountryDialCode(row.number, code))
+                    }
+                )
+            },
+            trailingIcon = if (canRemove) {
+                {
+                    IconButton(
+                        onClick = onRemove,
+                        modifier = Modifier.testTag("remove_phone_row_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Remove phone number",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            } else {
+                null
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+            singleLine = true,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier
+                .weight(1f)
+                .testTag(if (index == 0) "contact_phone_input" else "contact_phone_input_$index")
+        )
+
+        Box(modifier = Modifier.padding(top = 6.dp)) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { labelMenuExpanded = true }
+                    .testTag("phone_label_dropdown_$index")
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 12.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = row.label.ifBlank { "Mobile" },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
+                    )
+                    Icon(
+                        imageVector = Icons.Filled.ArrowDropDown,
+                        contentDescription = "Choose phone label",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            DropdownMenu(
+                expanded = labelMenuExpanded,
+                onDismissRequest = { labelMenuExpanded = false }
+            ) {
+                val options = if (row.label.isNotBlank() && labels.none { it.equals(row.label, ignoreCase = true) }) {
+                    listOf(row.label) + labels
+                } else {
+                    labels
+                }
+                options.forEach { option ->
+                    DropdownMenuItem(
+                        text = { Text(option) },
+                        onClick = {
+                            labelMenuExpanded = false
+                            onLabelChange(option)
+                        }
+                    )
+                }
+            }
+        }
     }
 }

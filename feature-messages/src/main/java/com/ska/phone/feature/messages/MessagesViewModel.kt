@@ -30,7 +30,9 @@ import com.ska.phone.core.webrtc.PhotoTimerMode
 import com.ska.phone.core.webrtc.ScheduledMessageEntity
 import com.ska.phone.core.webrtc.ScheduledMessageScheduler
 import com.ska.phone.core.webrtc.ScheduledMessageStatus
+import com.ska.phone.core.webrtc.SpaceRepository
 import com.ska.phone.core.webrtc.WebRtcCoordinator
+import com.ska.phone.core.webrtc.allNumberPairs
 import com.ska.phone.core.webrtc.WebRtcMessageStatus
 import com.ska.phone.core.webrtc.network.PeerAvailability
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
@@ -71,7 +73,11 @@ data class UnifiedThreadItem(
     val unreadCount: Int,
     val channel: CallChannel,
     val simLabel: String? = null,
-    val photoUri: String? = null
+    val photoUri: String? = null,
+    val isSpace: Boolean = false,
+    val spaceId: String? = null,
+    val memberCount: Int = 0,
+    val avatarTintIndex: Int = 0
 )
 
 data class UnifiedMessageItem(
@@ -133,7 +139,8 @@ class MessagesViewModel @Inject constructor(
     private val preferencesDataStore: AppPreferencesDataStore,
     private val webRtcCoordinator: WebRtcCoordinator,
     private val linkPreviewFetcher: LinkPreviewFetcher,
-    private val scheduledMessageScheduler: ScheduledMessageScheduler
+    private val scheduledMessageScheduler: ScheduledMessageScheduler,
+    private val spaceRepository: SpaceRepository
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MessagesUiState())
@@ -141,6 +148,8 @@ class MessagesViewModel @Inject constructor(
 
     private val smsThreadsFlow = MutableStateFlow<List<UnifiedThreadItem>>(emptyList())
     private val smsThreadMessagesFlow = MutableStateFlow<List<UnifiedMessageItem>>(emptyList())
+    private val baseThreadsFlow = MutableStateFlow<List<UnifiedThreadItem>>(emptyList())
+    private val spaceThreadsFlow = MutableStateFlow<List<UnifiedThreadItem>>(emptyList())
     private val deviceContactsFlow = MutableStateFlow<List<DeviceContact>>(emptyList())
     private val activePeerFlow = MutableStateFlow("")
     private var peerLookupJob: Job? = null
@@ -148,6 +157,53 @@ class MessagesViewModel @Inject constructor(
 
     init {
         refreshInbox()
+        viewModelScope.launch {
+            combine(
+                spaceRepository.allSpaces,
+                spaceRepository.allSpaceMessages,
+                spaceRepository.allSpaceMembers
+            ) { spaces, messages, members ->
+                val msgsBySpace = messages.groupBy { it.spaceId }
+                val membersBySpace = members.groupBy { it.spaceId }
+                spaces.map { space ->
+                    val sMsgs = msgsBySpace[space.spaceId].orEmpty()
+                    val latest = sMsgs.maxByOrNull { it.timestampMillis }
+                    val unread = sMsgs.count { !it.isOutgoing && !it.isSystemEvent && !it.isRead }
+                    val memberCount = membersBySpace[space.spaceId]?.size ?: 0
+                    val snippet = when {
+                        latest == null -> if (space.description.isNotBlank()) space.description else "$memberCount members"
+                        latest.deletedForEveryone -> "This message was deleted"
+                        latest.isSystemEvent -> latest.body
+                        !latest.mediaUri.isNullOrBlank() && latest.body.isNotBlank() ->
+                            "${if (latest.isOutgoing) "You" else latest.senderName}: Photo · ${latest.body}"
+                        !latest.mediaUri.isNullOrBlank() ->
+                            "${if (latest.isOutgoing) "You" else latest.senderName}: Photo"
+                        else -> "${if (latest.isOutgoing) "You" else latest.senderName.ifBlank { latest.senderNumber }}: ${latest.body}"
+                    }
+                    UnifiedThreadItem(
+                        peerAddress = space.spaceId,
+                        displayName = space.name,
+                        snippet = snippet,
+                        timestampMillis = latest?.timestampMillis ?: space.updatedAtMillis,
+                        unreadCount = unread,
+                        channel = CallChannel.VOIP,
+                        isSpace = true,
+                        spaceId = space.spaceId,
+                        memberCount = memberCount,
+                        avatarTintIndex = space.avatarTintIndex
+                    )
+                }
+            }.flowOn(Dispatchers.Default).collect { items ->
+                spaceThreadsFlow.value = items
+            }
+        }
+        viewModelScope.launch {
+            combine(baseThreadsFlow, spaceThreadsFlow) { baseThreads, spaceThreads ->
+                (baseThreads + spaceThreads).sortedByDescending { it.timestampMillis }
+            }.flowOn(Dispatchers.Default).collect { mergedAll ->
+                _uiState.update { state -> state.copy(threads = mergedAll) }
+            }
+        }
         viewModelScope.launch {
             localDataRepository.scheduledMessages.collect { items ->
                 _uiState.update { it.copy(scheduledMessages = items) }
@@ -236,7 +292,8 @@ class MessagesViewModel @Inject constructor(
                         firstName = entity.firstName,
                         lastName = entity.lastName,
                         displayName = entity.displayName,
-                        numbers = listOf(LabeledPhoneNumber(entity.phoneNumber, "SMSIP")),
+                        numbers = entity.allNumberPairs(defaultLabel = "SMSIP")
+                            .map { (num, lbl) -> LabeledPhoneNumber(num, lbl) },
                         email = entity.email,
                         note = entity.note,
                         storageTarget = ContactStorageTarget.VoipVirtual
@@ -292,6 +349,7 @@ class MessagesViewModel @Inject constructor(
 
                 Quadruple(mergedMap.values.toList(), status, contactIndex, callableContacts)
             }.flowOn(Dispatchers.Default).collect { (threads, status, contactIndex, callableContacts) ->
+                baseThreadsFlow.value = threads
                 _uiState.update { state ->
                     val activeMatched = if (state.activePeerAddress.isNotBlank()) {
                         contactIndex.find(state.activePeerAddress)
@@ -299,7 +357,6 @@ class MessagesViewModel @Inject constructor(
                         null
                     }
                     state.copy(
-                        threads = threads,
                         contacts = callableContacts,
                         signalingStatus = status,
                         activePeerName = if (state.activePeerAddress.isNotBlank()) {
@@ -604,13 +661,22 @@ class MessagesViewModel @Inject constructor(
     fun attachImage(uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(isCompressingMedia = true) }
+            val current = _uiState.value
+            val isEphemeral = !current.isSelfChat &&
+                current.composerChannel == CallChannel.VOIP &&
+                current.photoTimerMode != PhotoTimerMode.ALWAYS
             val result = MediaCompressionHelper.compressAndSave(
                 context = context,
                 sourceUri = uri,
                 maxDimension = 1280,
-                maxBytes = 350_000
+                maxBytes = 350_000,
+                isEphemeral = isEphemeral
             )
             result.onSuccess { compressed ->
+                val previous = _uiState.value.pendingAttachment?.localUri
+                if (previous != null && previous != compressed.localUriString) {
+                    MediaCompressionHelper.deleteLocalFileIfOwned(context, previous)
+                }
                 _uiState.update {
                     it.copy(
                         isCompressingMedia = false,
@@ -635,7 +701,11 @@ class MessagesViewModel @Inject constructor(
     }
 
     fun clearAttachment() {
+        val previous = _uiState.value.pendingAttachment?.localUri
         _uiState.update { it.copy(pendingAttachment = null) }
+        if (previous != null) {
+            MediaCompressionHelper.deleteLocalFileIfOwned(context, previous)
+        }
     }
 
     fun sendMessage(body: String) {
@@ -648,7 +718,12 @@ class MessagesViewModel @Inject constructor(
             return
         }
 
-        val selectedTimerMode = if (attachment != null) _uiState.value.photoTimerMode else PhotoTimerMode.ALWAYS
+        val isSelf = _uiState.value.isSelfChat
+        val selectedTimerMode = if (!isSelf && attachment != null) {
+            _uiState.value.photoTimerMode
+        } else {
+            PhotoTimerMode.ALWAYS
+        }
         _uiState.update {
             it.copy(
                 pendingAttachment = null,
@@ -656,8 +731,8 @@ class MessagesViewModel @Inject constructor(
             )
         }
 
-        if (_uiState.value.isSelfChat) {
-            sendViaSmsip(peer, trimmed, attachment, selectedTimerMode, isSelfChat = true)
+        if (isSelf) {
+            sendViaSmsip(peer, trimmed, attachment, PhotoTimerMode.ALWAYS, isSelfChat = true)
             return
         }
 
@@ -694,18 +769,28 @@ class MessagesViewModel @Inject constructor(
         isSelfChat: Boolean = false
     ) {
         viewModelScope.launch {
+            val resolvedAttachment = if (attachment != null) {
+                val relocated = if (photoTimerMode != PhotoTimerMode.ALWAYS) {
+                    MediaCompressionHelper.moveFileToTimedCache(context, attachment.localUri)
+                } else {
+                    MediaCompressionHelper.moveFileToMediaImages(context, attachment.localUri)
+                }
+                if (relocated != null) attachment.copy(localUri = relocated) else attachment
+            } else {
+                null
+            }
             val base64 = if (isSelfChat) {
                 null
             } else {
-                attachment?.let { MediaCompressionHelper.encodeFileToBase64(it.localUri) }
+                resolvedAttachment?.let { MediaCompressionHelper.encodeFileToBase64(it.localUri) }
             }
             val result = webRtcCoordinator.sendVoipMessage(
                 peerNumber = peer,
                 body = body,
-                mediaUri = attachment?.localUri,
+                mediaUri = resolvedAttachment?.localUri,
                 mediaBase64 = base64,
-                mediaMimeType = attachment?.mimeType,
-                mediaSizeBytes = attachment?.sizeBytes ?: 0,
+                mediaMimeType = resolvedAttachment?.mimeType,
+                mediaSizeBytes = resolvedAttachment?.sizeBytes ?: 0,
                 photoTimerMode = photoTimerMode
             )
             if (isSelfChat) return@launch

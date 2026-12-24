@@ -7,7 +7,8 @@ import java.io.File
 /**
  * WhatsApp-style folder hierarchy split across Android/data and Android/media
  * without requiring broad storage permissions:
- * - Android/data/<package>/files/Phone/ (Databases, Preferences, LinkPreviews, TimedMedia)
+ * - Android/data/<package>/files/Phone/ (Databases, Preferences, LinkPreviews)
+ * - App private internal cache/TimedMedia (ephemeral view-once & timed photos, auto-deleted)
  * - Android/data/<package>/cache/Phone/ (CameraCaptures, MmsOutbox, SharedVCards, CallAudioCues)
  * - Android/media/<package>/Phone/Media/ (Phone Images, Phone Voice Notes, Phone Call Recordings)
  * - Android/media/<package>/Phone/Databases/ (Periodic SQLite backup snapshot)
@@ -68,7 +69,7 @@ object AppStorageDirs {
         }
 
     fun timedMediaDir(context: Context): File =
-        File(externalDataRoot(context), "TimedMedia").apply {
+        File(context.cacheDir, "TimedMedia").apply {
             runCatching { mkdirs() }
             ensureNoMedia(this)
         }
@@ -122,6 +123,19 @@ object AppStorageDirs {
         runCatching { mediaVoiceNotesDir(context) }
         runCatching { mediaCallRecordingsDir(context) }
         runCatching { mediaDatabasesBackupDir(context) }
+        clearLegacyExternalTimedMedia(context)
+    }
+
+    fun clearLegacyExternalTimedMedia(context: Context) {
+        runCatching {
+            val legacy = File(externalDataRoot(context), "TimedMedia")
+            if (legacy.exists() && legacy.isDirectory) {
+                legacy.listFiles()?.forEach { child ->
+                    runCatching { child.deleteRecursively() }
+                }
+                legacy.delete()
+            }
+        }
     }
 
     @Suppress("DEPRECATION")

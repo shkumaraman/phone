@@ -95,7 +95,8 @@ class WebRtcCoordinator @Inject constructor(
     private val callAudioCuePlayer: CallAudioCuePlayer,
     private val voicemailAudioManager: VoicemailAudioManager,
     private val simIdentityProvider: SimIdentityProvider,
-    private val database: PhoneDatabase
+    private val database: PhoneDatabase,
+    private val spaceRepository: SpaceRepository
 ) {
     private val scopeExceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
@@ -388,6 +389,7 @@ class WebRtcCoordinator @Inject constructor(
         syncPendingReceipts(syncedPrefs)
         flushQueuedMessages(syncedPrefs)
         syncVoicemailInbox(syncedPrefs)
+        runCatching { spaceRepository.syncPendingEventsAndSpaces() }
         runCatching { localDataRepository.purgeExpiredDisappearingMessages() }
     }
 
@@ -1478,7 +1480,7 @@ class WebRtcCoordinator @Inject constructor(
                             statusNote = if (envelope.video) "Incoming Video Call" else "Incoming VoIP Call",
                             receivedViaLine = lineLabel
                         )
-                        playAudioCue("incoming_ring", loop = true, asRingtone = true)
+                        callAudioCuePlayer.playSystemRingtone()
                         startRingTimeout(isOutgoing = false, peerNumber = callerNumber)
                     }
                     "answer" -> {
@@ -1607,6 +1609,9 @@ class WebRtcCoordinator @Inject constructor(
                         if (envelope.id.isNotBlank()) {
                             localDataRepository.markWebRtcMessageDeletedForEveryone(envelope.id)
                         }
+                    }
+                    "space_event", "space_message", "space_message_deleted" -> {
+                        runCatching { spaceRepository.handleIncomingEnvelope(envelope) }
                     }
                     "delivery_ack" -> {
                         if (envelope.id.isNotBlank()) {

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
@@ -77,6 +78,7 @@ fun NewChatScreen(
     contacts: List<DeviceContact>,
     onBack: () -> Unit,
     onSelectRecipient: (String) -> Unit,
+    onCreateSpace: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -172,8 +174,19 @@ fun NewChatScreen(
             Text(
                 text = "New chat",
                 style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
             )
+            IconButton(
+                onClick = onCreateSpace,
+                modifier = Modifier.testTag("new_chat_create_space_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.GroupAdd,
+                    contentDescription = "New Space",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
         }
 
         Surface(

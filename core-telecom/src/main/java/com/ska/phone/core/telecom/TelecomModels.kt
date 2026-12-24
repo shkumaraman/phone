@@ -140,6 +140,7 @@ data class ContactSaveRequest(
     val primaryLabel: String = "Mobile",
     val secondaryNumber: String = "",
     val secondaryLabel: String = "Work",
+    val phoneNumbers: List<LabeledPhoneNumber> = emptyList(),
     val email: String = "",
     val note: String = "",
     val photoBytes: ByteArray? = null,
@@ -148,6 +149,22 @@ data class ContactSaveRequest(
 ) {
     val fullName: String
         get() = listOf(firstName.trim(), lastName.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+
+    val resolvedPhoneNumbers: List<LabeledPhoneNumber>
+        get() {
+            val fromList = phoneNumbers
+                .map { it.copy(number = it.number.trim(), label = it.label.ifBlank { "Mobile" }) }
+                .filter { it.number.isNotBlank() }
+            if (fromList.isNotEmpty()) return fromList
+            return buildList {
+                if (primaryNumber.isNotBlank()) {
+                    add(LabeledPhoneNumber(primaryNumber.trim(), primaryLabel.ifBlank { "Mobile" }))
+                }
+                if (secondaryNumber.isNotBlank()) {
+                    add(LabeledPhoneNumber(secondaryNumber.trim(), secondaryLabel.ifBlank { "Work" }))
+                }
+            }
+        }
 }
 
 data class SmsMessageRecord(

@@ -59,6 +59,8 @@ class LocalDataRepository @Inject constructor(
         firstName: String,
         lastName: String,
         phoneNumber: String,
+        primaryLabel: String = "VoIP",
+        extraNumbers: List<Pair<String, String>> = emptyList(),
         email: String,
         note: String
     ): String {
@@ -66,6 +68,11 @@ class LocalDataRepository @Inject constructor(
         val display = listOf(firstName.trim(), lastName.trim()).filter { it.isNotEmpty() }.joinToString(" ")
             .ifBlank { phoneNumber.trim() }
         val formattedNumber = IndianVirtualNumberGenerator.formatDisplay(phoneNumber)
+        val formattedExtras = extraNumbers
+            .filter { it.first.isNotBlank() }
+            .map { (num, label) ->
+                IndianVirtualNumberGenerator.formatDisplay(num.trim()) to label.ifBlank { "Mobile" }
+            }
         virtualContactDao.upsert(
             VirtualContactEntity(
                 id = finalId,
@@ -73,6 +80,8 @@ class LocalDataRepository @Inject constructor(
                 lastName = lastName.trim(),
                 displayName = display,
                 phoneNumber = formattedNumber,
+                primaryLabel = primaryLabel.ifBlank { "VoIP" },
+                extraNumbersJson = encodeVirtualExtraNumbers(formattedExtras),
                 email = email.trim(),
                 note = note.trim(),
                 updatedAtMillis = System.currentTimeMillis()

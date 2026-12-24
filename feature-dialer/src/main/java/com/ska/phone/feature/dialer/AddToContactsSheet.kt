@@ -23,20 +23,23 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.SimCard
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.WifiCalling3
-import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -67,6 +70,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ska.phone.core.telecom.ContactSaveRequest
 import com.ska.phone.core.telecom.ContactStorageTarget
+import com.ska.phone.core.telecom.DeviceContact
+import com.ska.phone.core.telecom.LabeledPhoneNumber
+import com.ska.phone.core.telecom.phoneNumbersMatch
 
 data class ContactDraft(
     val firstName: String = "",
@@ -74,7 +80,8 @@ data class ContactDraft(
     val primaryNumber: String = "",
     val primaryLabel: String = "Mobile",
     val isFavorite: Boolean = false,
-    val selectedTarget: ContactStorageTarget? = null
+    val selectedTarget: ContactStorageTarget? = null,
+    val existingContact: DeviceContact? = null
 )
 
 internal data class CountryCodeOption(
@@ -140,48 +147,23 @@ internal fun storageSavingLabel(target: ContactStorageTarget): String {
 }
 
 @Composable
-internal fun StorageAccountMonogramBadge(
+internal fun StorageAccountAvatarBadge(
     target: ContactStorageTarget,
     modifier: Modifier = Modifier
 ) {
-    val badgeText = when (target) {
-        is ContactStorageTarget.GoogleAccount -> {
-            target.accountName
-                .substringBefore('@')
-                .filter { it.isLetterOrDigit() }
-                .take(3)
-                .uppercase()
-                .ifBlank { "G" }
-        }
-        else -> null
-    }
-
     Box(
         modifier = modifier
-            .size(26.dp)
+            .size(28.dp)
             .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.inverseSurface),
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
         contentAlignment = Alignment.Center
     ) {
-        if (badgeText != null) {
-            Text(
-                text = badgeText,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 8.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.2.sp
-                ),
-                color = MaterialTheme.colorScheme.inverseOnSurface,
-                maxLines = 1
-            )
-        } else {
-            Icon(
-                imageVector = storageTargetIcon(target),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.inverseOnSurface,
-                modifier = Modifier.size(15.dp)
-            )
-        }
+        Icon(
+            imageVector = storageTargetIcon(target),
+            contentDescription = target.displayName,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp)
+        )
     }
 }
 
@@ -239,6 +221,7 @@ fun AddToContactsBottomSheet(
     prefillNumber: String,
     storageTargets: List<ContactStorageTarget>,
     hasWriteContacts: Boolean,
+    existingContacts: List<DeviceContact> = emptyList(),
     onRequestWritePermission: () -> Unit,
     onSave: (ContactSaveRequest) -> Unit,
     onMoreDetails: (ContactDraft) -> Unit,
@@ -250,7 +233,7 @@ fun AddToContactsBottomSheet(
     var firstName by remember { mutableStateOf("") }
     var lastName by remember { mutableStateOf("") }
     var primaryNumber by remember(prefillNumber) { mutableStateOf(prefillNumber) }
-    var isFavorite by remember { mutableStateOf(false) }
+    var selectedExistingContact by remember { mutableStateOf<DeviceContact?>(null) }
     var selectedTarget by remember(storageTargets) {
         mutableStateOf(
             storageTargets.firstOrNull { it is ContactStorageTarget.GoogleAccount }
@@ -264,6 +247,25 @@ fun AddToContactsBottomSheet(
         firstName.trim() to lastName.trim()
     } else {
         splitFullName(fullName)
+    }
+    val activeQuery = remember(nameExpanded, fullName, firstName, lastName) {
+        if (nameExpanded) joinFullName(firstName, lastName).trim() else fullName.trim()
+    }
+    val suggestedContacts = remember(activeQuery, existingContacts, selectedExistingContact) {
+        if (activeQuery.isBlank() || selectedExistingContact != null) {
+            emptyList()
+        } else {
+            val needle = activeQuery.lowercase()
+            existingContacts
+                .filter { contact ->
+                    contact.isSaved && contact.numbers.isNotEmpty() && (
+                        contact.displayName.lowercase().contains(needle) ||
+                            contact.firstName.lowercase().contains(needle) ||
+                            contact.lastName.lowercase().contains(needle)
+                        )
+                }
+                .take(5)
+        }
     }
 
     ModalBottomSheet(
@@ -284,6 +286,7 @@ fun AddToContactsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .imePadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
@@ -303,50 +306,75 @@ fun AddToContactsBottomSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                IconButton(
-                    onClick = { isFavorite = !isFavorite },
-                    modifier = Modifier.testTag("quick_add_favorite_button")
-                ) {
-                    Icon(
-                        imageVector = if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarOutline,
-                        contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
-                        tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Button(
                     onClick = {
-                        val needsWritePerm = selectedTarget !is ContactStorageTarget.VoipVirtual
+                        val effectiveTarget = selectedExistingContact?.storageTarget ?: selectedTarget
+                        val needsWritePerm = effectiveTarget !is ContactStorageTarget.VoipVirtual
                         if (needsWritePerm && !hasWriteContacts) {
                             onRequestWritePermission()
                             return@Button
                         }
-                        onSave(
-                            ContactSaveRequest(
-                                firstName = resolvedNames.first,
-                                lastName = resolvedNames.second,
-                                primaryNumber = primaryNumber.trim(),
-                                primaryLabel = "Mobile",
-                                target = selectedTarget,
-                                isFavorite = isFavorite
+                        val trimmedNumber = primaryNumber.trim()
+                        val existing = selectedExistingContact
+                        if (existing != null) {
+                            val alreadyPresent = existing.numbers.any {
+                                phoneNumbersMatch(it.number, trimmedNumber)
+                            }
+                            val mergedNumbers = if (alreadyPresent) {
+                                existing.numbers
+                            } else {
+                                existing.numbers + LabeledPhoneNumber(trimmedNumber, nextSuggestedPhoneLabel(existing.numbers))
+                            }
+                            val primary = mergedNumbers.firstOrNull()
+                                ?: LabeledPhoneNumber(trimmedNumber, "Mobile")
+                            val secondary = mergedNumbers.getOrNull(1)
+                            onSave(
+                                ContactSaveRequest(
+                                    existingContactId = existing.id,
+                                    existingRawContactId = existing.rawContactId,
+                                    firstName = existing.firstName.ifBlank { resolvedNames.first },
+                                    lastName = existing.lastName.ifBlank { resolvedNames.second },
+                                    primaryNumber = primary.number,
+                                    primaryLabel = primary.label,
+                                    secondaryNumber = secondary?.number.orEmpty(),
+                                    secondaryLabel = secondary?.label ?: "Work",
+                                    phoneNumbers = mergedNumbers,
+                                    email = existing.email,
+                                    note = existing.note,
+                                    target = existing.storageTarget,
+                                    isFavorite = existing.isFavorite
+                                )
                             )
-                        )
+                        } else {
+                            onSave(
+                                ContactSaveRequest(
+                                    firstName = resolvedNames.first,
+                                    lastName = resolvedNames.second,
+                                    primaryNumber = trimmedNumber,
+                                    primaryLabel = "Mobile",
+                                    phoneNumbers = listOf(LabeledPhoneNumber(trimmedNumber, "Mobile")),
+                                    target = selectedTarget,
+                                    isFavorite = false
+                                )
+                            )
+                        }
                     },
                     enabled = primaryNumber.isNotBlank(),
                     shape = RoundedCornerShape(50),
                     contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp),
                     modifier = Modifier
-                        .heightIn(min = 44.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("quick_add_save_button")
                 ) {
-                    Text("Save")
+                    Text(if (selectedExistingContact != null) "Add" else "Save")
                 }
             }
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp),
+                    .padding(start = 4.dp),
                 verticalAlignment = Alignment.Top
             ) {
                 Column(modifier = Modifier.weight(1f)) {
@@ -357,7 +385,14 @@ fun AddToContactsBottomSheet(
                     ) {
                         OutlinedTextField(
                             value = fullName,
-                            onValueChange = { fullName = it },
+                            onValueChange = { typed ->
+                                fullName = typed
+                                if (selectedExistingContact != null &&
+                                    !typed.trim().equals(selectedExistingContact?.displayName, ignoreCase = true)
+                                ) {
+                                    selectedExistingContact = null
+                                }
+                            },
                             placeholder = { Text("Name") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
@@ -375,7 +410,10 @@ fun AddToContactsBottomSheet(
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedTextField(
                                 value = firstName,
-                                onValueChange = { firstName = it },
+                                onValueChange = { typed ->
+                                    firstName = typed
+                                    selectedExistingContact = null
+                                },
                                 label = { Text("First name") },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
@@ -386,7 +424,10 @@ fun AddToContactsBottomSheet(
                             )
                             OutlinedTextField(
                                 value = lastName,
-                                onValueChange = { lastName = it },
+                                onValueChange = { typed ->
+                                    lastName = typed
+                                    selectedExistingContact = null
+                                },
                                 label = { Text("Last name") },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
@@ -422,12 +463,158 @@ fun AddToContactsBottomSheet(
                 }
             }
 
+            AnimatedVisibility(
+                visible = selectedExistingContact != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                val linked = selectedExistingContact
+                if (linked != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 4.dp, end = 4.dp, top = 10.dp)
+                            .testTag("quick_add_linked_contact_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Person,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Adding to ${linked.displayName}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = linked.numbers.firstOrNull()?.number.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = { selectedExistingContact = null },
+                                modifier = Modifier.testTag("quick_add_clear_linked_contact")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Create new contact instead",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = suggestedContacts.isNotEmpty(),
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp, end = 4.dp, top = 8.dp)
+                        .testTag("quick_add_suggestions_card")
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Add to existing contact",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 14.dp, top = 10.dp, bottom = 4.dp)
+                        )
+                        suggestedContacts.forEachIndexed { index, contact ->
+                            if (index > 0) {
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                                    modifier = Modifier.padding(horizontal = 14.dp)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .clickable {
+                                        selectedExistingContact = contact
+                                        fullName = contact.displayName
+                                        firstName = contact.firstName.ifBlank { splitFullName(contact.displayName).first }
+                                        lastName = contact.lastName.ifBlank { splitFullName(contact.displayName).second }
+                                        selectedTarget = contact.storageTarget
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                                    .testTag("quick_add_suggestion_${contact.id}"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = contact.displayName.trim().take(1).uppercase().ifBlank { "?" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = contact.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${contact.numbers.firstOrNull()?.number.orEmpty()} · ${contact.storageTarget.displayName}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Icon(
+                                    imageVector = Icons.Filled.Add,
+                                    contentDescription = "Add number to ${contact.displayName}",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(14.dp))
 
             OutlinedTextField(
                 value = primaryNumber,
                 onValueChange = { primaryNumber = it },
-                label = { Text("Phone (Mobile)") },
+                label = { Text("Phone") },
                 leadingIcon = {
                     CountryCodeLeadingPicker(
                         phoneNumber = primaryNumber,
@@ -441,7 +628,7 @@ fun AddToContactsBottomSheet(
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp)
+                    .padding(horizontal = 4.dp)
                     .testTag("quick_add_phone_input")
             )
 
@@ -451,30 +638,33 @@ fun AddToContactsBottomSheet(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.Center
             ) {
+                val activeTarget = selectedExistingContact?.storageTarget ?: selectedTarget
                 Row(
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(50))
-                        .clickable { showTargetSheet = true }
+                        .clickable(enabled = selectedExistingContact == null) { showTargetSheet = true }
                         .padding(horizontal = 14.dp, vertical = 8.dp)
                         .testTag("quick_add_storage_picker"),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = storageSavingLabel(selectedTarget),
+                        text = storageSavingLabel(activeTarget),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    StorageAccountMonogramBadge(target = selectedTarget)
-                    Icon(
-                        imageVector = if (showTargetSheet) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                        contentDescription = "Choose storage location",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    StorageAccountAvatarBadge(target = activeTarget)
+                    if (selectedExistingContact == null) {
+                        Icon(
+                            imageVector = if (showTargetSheet) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                            contentDescription = "Choose storage location",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
 
@@ -484,12 +674,15 @@ fun AddToContactsBottomSheet(
                 onClick = {
                     onMoreDetails(
                         ContactDraft(
-                            firstName = resolvedNames.first,
-                            lastName = resolvedNames.second,
+                            firstName = selectedExistingContact?.firstName?.ifBlank { resolvedNames.first }
+                                ?: resolvedNames.first,
+                            lastName = selectedExistingContact?.lastName?.ifBlank { resolvedNames.second }
+                                ?: resolvedNames.second,
                             primaryNumber = primaryNumber.trim(),
                             primaryLabel = "Mobile",
-                            isFavorite = isFavorite,
-                            selectedTarget = selectedTarget
+                            isFavorite = selectedExistingContact?.isFavorite ?: false,
+                            selectedTarget = selectedExistingContact?.storageTarget ?: selectedTarget,
+                            existingContact = selectedExistingContact
                         )
                     )
                 },
@@ -527,6 +720,12 @@ fun AddToContactsBottomSheet(
             onDismiss = { showTargetSheet = false }
         )
     }
+}
+
+internal fun nextSuggestedPhoneLabel(existing: List<LabeledPhoneNumber>): String {
+    val used = existing.map { it.label.lowercase() }.toSet()
+    val candidates = listOf("Mobile", "Work", "Home", "Other")
+    return candidates.firstOrNull { it.lowercase() !in used } ?: "Mobile"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

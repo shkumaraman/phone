@@ -71,7 +71,7 @@ object PhoneStorageHelper {
         }
 
     fun timedMediaDir(context: Context): File =
-        File(externalDataRoot(context), "TimedMedia").apply {
+        File(context.cacheDir, "TimedMedia").apply {
             runCatching { mkdirs() }
             ensureNoMedia(this)
         }
@@ -110,6 +110,15 @@ object PhoneStorageHelper {
         runCatching { voicemailDir(context) }
         runCatching { callRecordingsDir(context) }
         runCatching { mediaDatabasesBackupDir(context) }
+        runCatching {
+            val legacy = File(externalDataRoot(context), "TimedMedia")
+            if (legacy.exists() && legacy.isDirectory) {
+                legacy.listFiles()?.forEach { child ->
+                    runCatching { child.deleteRecursively() }
+                }
+                legacy.delete()
+            }
+        }
     }
 
     fun saveLinkPreviewThumbnail(context: Context, imageUrl: String, bitmap: Bitmap): String? {
@@ -176,29 +185,18 @@ object PhoneStorageHelper {
         }
     }
 
+    const val DATABASE_NAME = "database.db"
+
     /**
-     * Live Room SQLite database stays on fast internal flash (`databases/phone_local.db`)
+     * Live Room SQLite database stays on fast internal flash (`databases/database.db`)
      * so WAL `-shm` mmap never hits Android 11+ FUSE `SQLITE_IOERR_SHMMAP` crashes.
-     * Any legacy external DB from an older build is safely migrated back once if internal DB is absent.
      */
     fun ensureInternalDatabaseReady(context: Context): String {
-        val dbName = "phone_local.db"
         runCatching {
-            val internalMain = context.getDatabasePath(dbName)
-            if (!internalMain.exists() || internalMain.length() <= 0L) {
-                val externalMain = File(dataDatabasesDir(context), dbName)
-                if (externalMain.exists() && externalMain.length() > 0L) {
-                    internalMain.parentFile?.mkdirs()
-                    val tmpMain = File(internalMain.parentFile, "$dbName.recover")
-                    externalMain.copyTo(tmpMain, overwrite = true)
-                    listOf("-wal", "-shm").forEach { suffix ->
-                        File(internalMain.path + suffix).delete()
-                    }
-                    tmpMain.renameTo(internalMain)
-                }
-            }
+            val internalMain = context.getDatabasePath(DATABASE_NAME)
+            internalMain.parentFile?.mkdirs()
         }
-        return dbName
+        return DATABASE_NAME
     }
 
     /**
@@ -209,8 +207,8 @@ object PhoneStorageHelper {
         runCatching {
             val dataBackupDir = dataDatabasesDir(context)
             val mediaBackupDir = mediaDatabasesBackupDir(context)
-            val dataBackupFile = File(dataBackupDir, "phone_local.db")
-            val mediaBackupFile = File(mediaBackupDir, "phone_local.db")
+            val dataBackupFile = File(dataBackupDir, DATABASE_NAME)
+            val mediaBackupFile = File(mediaBackupDir, DATABASE_NAME)
 
             val ageMs = System.currentTimeMillis() - mediaBackupFile.lastModified()
             if (
@@ -222,7 +220,7 @@ object PhoneStorageHelper {
             }
 
             val stageDir = context.cacheDir ?: dataBackupDir
-            val stageTmp = File(stageDir, "phone_local_snapshot.db.tmp")
+            val stageTmp = File(stageDir, "database_snapshot.db.tmp")
             if (stageTmp.exists()) stageTmp.delete()
 
             val db = database.openHelper.writableDatabase
@@ -236,7 +234,7 @@ object PhoneStorageHelper {
             }.getOrDefault(false)
 
             if (!vacuumOk || !stageTmp.exists() || stageTmp.length() <= 0L) {
-                val liveDb = context.getDatabasePath("phone_local.db")
+                val liveDb = context.getDatabasePath(DATABASE_NAME)
                 if (liveDb.exists() && liveDb.length() > 0L) {
                     liveDb.copyTo(stageTmp, overwrite = true)
                 }

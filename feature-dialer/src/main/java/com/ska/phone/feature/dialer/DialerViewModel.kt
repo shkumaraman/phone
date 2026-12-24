@@ -33,6 +33,7 @@ import com.ska.phone.core.webrtc.CallRecordingManager
 import com.ska.phone.core.webrtc.CallRecordingPlaybackState
 import com.ska.phone.core.webrtc.LocalDataRepository
 import com.ska.phone.core.webrtc.WebRtcCoordinator
+import com.ska.phone.core.webrtc.allNumberPairs
 import com.ska.phone.core.webrtc.network.SignalingConnectionStatus
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -237,7 +238,8 @@ class DialerViewModel @Inject constructor(
                         firstName = entity.firstName,
                         lastName = entity.lastName,
                         displayName = entity.displayName,
-                        numbers = listOf(LabeledPhoneNumber(entity.phoneNumber, "VoIP")),
+                        numbers = entity.allNumberPairs(defaultLabel = entity.primaryLabel.ifBlank { "VoIP" })
+                            .map { (num, lbl) -> LabeledPhoneNumber(num, lbl) },
                         email = entity.email,
                         note = entity.note,
                         storageTarget = ContactStorageTarget.VoipVirtual
@@ -736,43 +738,57 @@ class DialerViewModel @Inject constructor(
 
     fun saveContact(request: ContactSaveRequest, onDone: (Boolean, String) -> Unit) {
         viewModelScope.launch {
-            if (request.primaryNumber.isBlank()) {
+            val numbers = request.resolvedPhoneNumbers
+            if (numbers.isEmpty()) {
                 onDone(false, "Enter a phone number.")
                 return@launch
             }
+            val primary = numbers.first()
+            val extras = numbers.drop(1)
             if (request.target is ContactStorageTarget.VoipVirtual) {
                 localDataRepository.saveVirtualContact(
                     id = request.existingContactId,
                     firstName = request.firstName,
                     lastName = request.lastName,
-                    phoneNumber = request.primaryNumber,
+                    phoneNumber = primary.number,
+                    primaryLabel = primary.label.ifBlank { "VoIP" },
+                    extraNumbers = extras.map { it.number to it.label },
                     email = request.email,
                     note = request.note
                 )
-                val norm = normalizePhoneNumber(request.primaryNumber)
-                if (norm.isNotBlank()) {
-                    preferencesDataStore.setFavoriteNumbers(listOf(norm), request.isFavorite)
+                val norms = numbers.map { normalizePhoneNumber(it.number) }.filter { it.isNotBlank() }
+                if (norms.isNotEmpty() && request.existingContactId == null) {
+                    preferencesDataStore.setFavoriteNumbers(norms, request.isFavorite)
                 }
                 refreshAll()
-                val msg = "Saved to VoIP Virtual"
+                val msg = if (request.existingContactId != null) {
+                    "Updated VoIP Virtual contact"
+                } else {
+                    "Saved to VoIP Virtual"
+                }
                 _uiState.update { it.copy(statusMessage = msg) }
                 onDone(true, msg)
                 return@launch
             }
             val result = contactsRepository.saveDeviceContact(request)
-            result.onSuccess {
+            result.onSuccess { savedToken ->
                 if (request.photoBytes != null) {
                     ContactPhotoCache.invalidate()
                 }
                 refreshAll()
-                val msg = when (val target = request.target) {
-                    is ContactStorageTarget.DevicePhone -> "Saved to Phone"
-                    is ContactStorageTarget.GoogleAccount -> "Saved to ${target.accountName}"
-                    is ContactStorageTarget.SimCard -> "Saved to ${target.displayName}"
+                val simExtraFailed = savedToken.contains("|sim_extra_failed:")
+                val baseMsg = when (val target = request.target) {
+                    is ContactStorageTarget.DevicePhone -> if (request.existingRawContactId != null) "Updated contact" else "Saved to Phone"
+                    is ContactStorageTarget.GoogleAccount -> if (request.existingRawContactId != null) "Updated contact" else "Saved to ${target.accountName}"
+                    is ContactStorageTarget.SimCard -> if (simExtraFailed) {
+                        "Saved primary number to ${target.displayName} (SIM rejected extra numbers)"
+                    } else {
+                        "Saved to ${target.displayName}"
+                    }
                     is ContactStorageTarget.VoipVirtual -> "Saved to VoIP Virtual"
                 }
-                _uiState.update { it.copy(statusMessage = msg) }
-                onDone(true, msg)
+                _uiState.update { it.copy(statusMessage = baseMsg) }
+                onDone(true, baseMsg)
             }.onFailure { err ->
                 val msg = err.message ?: "Unable to save contact."
                 _uiState.update { it.copy(statusMessage = msg) }
@@ -838,6 +854,8 @@ class DialerViewModel @Inject constructor(
                         firstName = parsed.firstName,
                         lastName = parsed.lastName,
                         phoneNumber = primary.number,
+                        primaryLabel = primary.label.ifBlank { "VoIP" },
+                        extraNumbers = parsed.numbers.drop(1).map { it.number to it.label },
                         email = parsed.email,
                         note = parsed.note
                     )
@@ -851,6 +869,7 @@ class DialerViewModel @Inject constructor(
                             primaryLabel = primary.label,
                             secondaryNumber = secondary?.number.orEmpty(),
                             secondaryLabel = secondary?.label ?: "Home",
+                            phoneNumbers = parsed.numbers,
                             email = parsed.email,
                             note = parsed.note,
                             target = target
@@ -1040,6 +1059,8 @@ class DialerViewModel @Inject constructor(
                 firstName = contact.firstName.ifBlank { contact.displayName },
                 lastName = contact.lastName,
                 phoneNumber = primary.number,
+                primaryLabel = primary.label.ifBlank { "VoIP" },
+                extraNumbers = contact.numbers.drop(1).map { it.number to it.label },
                 email = contact.email,
                 note = contact.note
             )
@@ -1053,6 +1074,7 @@ class DialerViewModel @Inject constructor(
                     primaryLabel = primary.label,
                     secondaryNumber = secondary?.number.orEmpty(),
                     secondaryLabel = secondary?.label ?: "Home",
+                    phoneNumbers = contact.numbers,
                     email = contact.email,
                     note = contact.note,
                     target = destination

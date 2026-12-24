@@ -24,10 +24,46 @@ data class VirtualContactEntity(
     val lastName: String,
     val displayName: String,
     val phoneNumber: String,
+    val primaryLabel: String = "VoIP",
+    val extraNumbersJson: String = "",
     val email: String = "",
     val note: String = "",
     val updatedAtMillis: Long = System.currentTimeMillis()
 )
+
+fun encodeVirtualExtraNumbers(extras: List<Pair<String, String>>): String {
+    val clean = extras.mapNotNull { (rawNum, rawLabel) ->
+        val num = rawNum.trim()
+        if (num.isBlank()) null else num to rawLabel.ifBlank { "Mobile" }
+    }
+    if (clean.isEmpty()) return ""
+    val array = org.json.JSONArray()
+    clean.forEach { (num, label) ->
+        val obj = org.json.JSONObject()
+        obj.put("number", num)
+        obj.put("label", label)
+        array.put(obj)
+    }
+    return array.toString()
+}
+
+fun VirtualContactEntity.allNumberPairs(defaultLabel: String = primaryLabel): List<Pair<String, String>> {
+    val result = mutableListOf(phoneNumber to defaultLabel.ifBlank { "VoIP" })
+    if (extraNumbersJson.isNotBlank()) {
+        runCatching {
+            val array = org.json.JSONArray(extraNumbersJson)
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val num = obj.optString("number").trim()
+                if (num.isNotBlank()) {
+                    val label = obj.optString("label").ifBlank { "Mobile" }
+                    result.add(num to label)
+                }
+            }
+        }
+    }
+    return result
+}
 
 enum class WebRtcMessageStatus {
     QUEUED,
@@ -379,9 +415,12 @@ interface CallRecordingDao {
         VoicemailEntity::class,
         CallRecordingEntity::class,
         ChatDisappearingSettingEntity::class,
-        CachedLinkPreviewEntity::class
+        CachedLinkPreviewEntity::class,
+        SpaceEntity::class,
+        SpaceMemberEntity::class,
+        SpaceMessageEntity::class
     ],
-    version = 6,
+    version = 1,
     exportSchema = false
 )
 abstract class PhoneDatabase : RoomDatabase() {
@@ -396,4 +435,7 @@ abstract class PhoneDatabase : RoomDatabase() {
     abstract fun callRecordingDao(): CallRecordingDao
     abstract fun chatDisappearingSettingDao(): ChatDisappearingSettingDao
     abstract fun cachedLinkPreviewDao(): CachedLinkPreviewDao
+    abstract fun spaceDao(): SpaceDao
+    abstract fun spaceMemberDao(): SpaceMemberDao
+    abstract fun spaceMessageDao(): SpaceMessageDao
 }

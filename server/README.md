@@ -44,7 +44,6 @@ Upload your `.mp3` audio files directly to [`server/assets/`](https://github.com
 | Sound Key | Exact Filename | When It Plays |
 |---|---|---|
 | `ringing` | `ringing.mp3` | Outgoing VoIP ringback tone (looped) |
-| `incoming_ring` | `incoming_ring.mp3` | Incoming VoIP ringtone (looped) |
 | `busy` | `busy.mp3` | Peer rejected call or is busy |
 | `not_connecting` | `not_connecting.mp3` | Connection, network, or timeout failure |
 | `switched_off` | `switched_off.mp3` | Peer is offline / unreachable |
@@ -52,7 +51,7 @@ Upload your `.mp3` audio files directly to [`server/assets/`](https://github.com
 | `call_ended` | `call_ended.mp3` | Short call disconnect tone |
 
 Audio API endpoints:
-- `GET /api/v1/audio` — returns all 7 cues with `filename`, `available` (`true`/`false`), and `url`
+- `GET /api/v1/audio` — returns all 6 cues with `filename`, `available` (`true`/`false`), and `url`
 - `GET /api/v1/audio/{sound_key}` — streams the `.mp3` file (returns `404` gracefully until uploaded; the Android app silently skips missing files)
 
 ## Connect the Android App

@@ -516,51 +516,53 @@ fun MessageThreadScreen(
                         )
                     }
                 }
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(bottom = 6.dp)
-                ) {
-                    if (state.simSlots.isEmpty()) {
-                        item(key = "composer_sim_default") {
+                if (!state.isSelfChat) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    ) {
+                        if (state.simSlots.isEmpty()) {
+                            item(key = "composer_sim_default") {
+                                FilterChip(
+                                    selected = state.composerChannel == CallChannel.SIM,
+                                    onClick = { onSelectChannel(CallChannel.SIM) },
+                                    label = { Text(if (hasAttachment) "MMS" else "SMS") },
+                                    leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
+                                    modifier = Modifier.testTag("composer_mode_sim")
+                                )
+                            }
+                        } else {
+                            items(state.simSlots, key = { "sim_${it.subscriptionId}" }) { slot ->
+                                val isSelected = state.composerChannel == CallChannel.SIM &&
+                                    state.selectedSimId == slot.subscriptionId
+                                val label = if (hasAttachment) "${slot.shortLabel} MMS" else slot.shortLabel
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = {
+                                        onSelectChannel(CallChannel.SIM)
+                                        onSelectSim(slot.subscriptionId)
+                                    },
+                                    label = { Text(label) },
+                                    leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
+                                    modifier = Modifier.testTag("composer_mode_sim_${slot.slotIndex + 1}")
+                                )
+                            }
+                        }
+                        item(key = "composer_smsip") {
+                            val smsipLabel = when (state.activePeerAvailability) {
+                                PeerAvailability.UNREGISTERED -> "Not on SMSIP"
+                                PeerAvailability.INACTIVE -> "Inactive"
+                                else -> "SMSIP"
+                            }
                             FilterChip(
-                                selected = state.composerChannel == CallChannel.SIM,
-                                onClick = { onSelectChannel(CallChannel.SIM) },
-                                label = { Text(if (hasAttachment) "MMS" else "SMS") },
-                                leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
-                                modifier = Modifier.testTag("composer_mode_sim")
+                                selected = !smsipDisabled && state.composerChannel == CallChannel.VOIP,
+                                enabled = !smsipDisabled,
+                                onClick = { onSelectChannel(CallChannel.VOIP) },
+                                label = { Text(smsipLabel) },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Chat, null, Modifier.size(16.dp)) },
+                                modifier = Modifier.testTag("composer_mode_voip")
                             )
                         }
-                    } else {
-                        items(state.simSlots, key = { "sim_${it.subscriptionId}" }) { slot ->
-                            val isSelected = state.composerChannel == CallChannel.SIM &&
-                                state.selectedSimId == slot.subscriptionId
-                            val label = if (hasAttachment) "${slot.shortLabel} MMS" else slot.shortLabel
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = {
-                                    onSelectChannel(CallChannel.SIM)
-                                    onSelectSim(slot.subscriptionId)
-                                },
-                                label = { Text(label) },
-                                leadingIcon = { Icon(Icons.Filled.SimCard, null, Modifier.size(16.dp)) },
-                                modifier = Modifier.testTag("composer_mode_sim_${slot.slotIndex + 1}")
-                            )
-                        }
-                    }
-                    item(key = "composer_smsip") {
-                        val smsipLabel = when (state.activePeerAvailability) {
-                            PeerAvailability.UNREGISTERED -> "Not on SMSIP"
-                            PeerAvailability.INACTIVE -> "Inactive"
-                            else -> "SMSIP"
-                        }
-                        FilterChip(
-                            selected = !smsipDisabled && state.composerChannel == CallChannel.VOIP,
-                            enabled = !smsipDisabled,
-                            onClick = { onSelectChannel(CallChannel.VOIP) },
-                            label = { Text(smsipLabel) },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Chat, null, Modifier.size(16.dp)) },
-                            modifier = Modifier.testTag("composer_mode_voip")
-                        )
                     }
                 }
 
@@ -568,8 +570,14 @@ fun MessageThreadScreen(
                     AttachmentPreviewStrip(
                         attachment = state.pendingAttachment,
                         isCompressing = state.isCompressingMedia,
-                        modeLabel = if (state.composerChannel == CallChannel.VOIP) "SMSIP" else "MMS",
-                        photoTimerBadge = if (state.composerChannel == CallChannel.VOIP && state.photoTimerMode != PhotoTimerMode.ALWAYS) {
+                        modeLabel = if (state.isSelfChat) {
+                            "Photo"
+                        } else if (state.composerChannel == CallChannel.VOIP) {
+                            "SMSIP"
+                        } else {
+                            "MMS"
+                        },
+                        photoTimerBadge = if (!state.isSelfChat && state.composerChannel == CallChannel.VOIP && state.photoTimerMode != PhotoTimerMode.ALWAYS) {
                             state.photoTimerMode.displayLabel
                         } else {
                             null
@@ -609,6 +617,7 @@ fun MessageThreadScreen(
                                     Text(
                                         when {
                                             hasAttachment -> "Add caption (optional)"
+                                            state.isSelfChat -> "Message"
                                             state.composerChannel == CallChannel.VOIP -> "SMSIP message"
                                             else -> "Text message"
                                         }
@@ -625,7 +634,7 @@ fun MessageThreadScreen(
                                     .weight(1f)
                                     .testTag("message_composer_input")
                             )
-                            if (state.composerChannel == CallChannel.VOIP && !smsipDisabled) {
+                            if (!state.isSelfChat && state.composerChannel == CallChannel.VOIP && !smsipDisabled) {
                                 DottedPhotoTimerBadge(
                                     mode = state.photoTimerMode,
                                     onTapCycle = onCyclePhotoTimerMode,
@@ -742,7 +751,7 @@ fun MessageThreadScreen(
                 uriString = uri,
                 mimeType = item.mediaMimeType ?: "image/jpeg",
                 photoTimerMode = item.photoTimerMode,
-                consumeOnFinish = !item.isOutgoing && item.photoTimerMode != PhotoTimerMode.ALWAYS,
+                consumeOnFinish = item.photoTimerMode != PhotoTimerMode.ALWAYS,
                 onDismiss = { viewerItem = null },
                 onExpirePhoto = { onConsumeTimedPhoto(item.id) },
                 onShareError = onCopyMessage

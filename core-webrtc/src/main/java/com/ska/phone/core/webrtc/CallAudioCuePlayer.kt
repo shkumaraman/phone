@@ -2,9 +2,15 @@ package com.ska.phone.core.webrtc
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,8 +34,109 @@ class CallAudioCuePlayer @Inject constructor(
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val generation = AtomicLong(0L)
     private var mediaPlayer: MediaPlayer? = null
+    private var activeRingtone: Ringtone? = null
     private var activeCueKey: String? = null
     private var pendingFallbackRunnable: Runnable? = null
+
+    init {
+        ioScope.launch {
+            runCatching {
+                val cacheDir = PhoneStorageHelper.callAudioCuesDir(context)
+                File(cacheDir, "incoming_ring.mp3").takeIf { it.exists() }?.delete()
+                File(cacheDir, "incoming_ring.mp3.tmp").takeIf { it.exists() }?.delete()
+            }
+        }
+    }
+
+    fun playSystemRingtone() {
+        val token = generation.incrementAndGet()
+        mainHandler.post {
+            if (generation.get() != token) return@post
+            if (activeCueKey == SYSTEM_RINGTONE_KEY && (activeRingtone?.isPlaying == true || mediaPlayer != null)) {
+                return@post
+            }
+            releaseInternal()
+
+            val audioManager = context.getSystemService(AudioManager::class.java)
+            if (audioManager != null && audioManager.ringerMode != AudioManager.RINGER_MODE_NORMAL) {
+                return@post
+            }
+
+            val ringtoneUri = resolveSystemRingtoneUri() ?: return@post
+            activeCueKey = SYSTEM_RINGTONE_KEY
+
+            val ringtoneAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+
+            // Prefer Ringtone on API 28+ where native looping is supported cleanly.
+            val startedViaRingtone = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    val ringtone = RingtoneManager.getRingtone(context, ringtoneUri) ?: return@runCatching false
+                    ringtone.audioAttributes = ringtoneAttributes
+                    ringtone.isLooping = true
+                    ringtone.play()
+                    activeRingtone = ringtone
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+
+            if (startedViaRingtone) return@post
+
+            val startedViaMediaPlayer = runCatching {
+                val player = MediaPlayer().apply {
+                    setAudioAttributes(ringtoneAttributes)
+                    isLooping = true
+                    setOnPreparedListener { mp ->
+                        if (generation.get() == token) {
+                            runCatching { mp.start() }
+                        } else {
+                            runCatching { mp.release() }
+                        }
+                    }
+                    setOnCompletionListener { mp ->
+                        if (generation.get() != token) {
+                            runCatching { mp.release() }
+                            return@setOnCompletionListener
+                        }
+                        runCatching {
+                            mp.seekTo(0)
+                            mp.start()
+                        }
+                    }
+                    setOnErrorListener { mp, _, _ ->
+                        runCatching { mp.release() }
+                        if (mediaPlayer === mp) {
+                            mediaPlayer = null
+                            activeCueKey = null
+                        }
+                        true
+                    }
+                    setDataSource(context, ringtoneUri)
+                    prepareAsync()
+                }
+                mediaPlayer = player
+            }.isSuccess
+
+            if (!startedViaMediaPlayer && generation.get() == token) {
+                activeCueKey = null
+                mediaPlayer = null
+            }
+        }
+    }
+
+    private fun resolveSystemRingtoneUri(): Uri? {
+        return runCatching {
+            RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_RINGTONE)
+        }.getOrNull()
+            ?: runCatching {
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            }.getOrNull()
+            ?: Settings.System.DEFAULT_RINGTONE_URI
+    }
 
     fun playCue(
         restBaseUrl: String,
@@ -223,6 +330,11 @@ class CallAudioCuePlayer @Inject constructor(
 
     private fun releaseInternal() {
         cancelFallbackTimer()
+        val ringtone = activeRingtone
+        activeRingtone = null
+        if (ringtone != null) {
+            runCatching { ringtone.stop() }
+        }
         val existing = mediaPlayer
         mediaPlayer = null
         activeCueKey = null
@@ -234,7 +346,7 @@ class CallAudioCuePlayer @Inject constructor(
     }
 
     companion object {
-        private const val AUDIO_CACHE_DIR = "call_audio"
+        private const val SYSTEM_RINGTONE_KEY = "__system_ringtone__"
         const val DEFAULT_ONE_SHOT_TIMEOUT_MS = 12_000L
     }
 }
