@@ -495,6 +495,30 @@ class SpacesViewModel @Inject constructor(
         }
     }
 
+    fun deleteMessages(messages: List<SpaceMessageEntity>, deleteForEveryone: Boolean) {
+        if (messages.isEmpty()) return
+        val spaceId = _uiState.value.activeSpaceId
+        viewModelScope.launch(Dispatchers.IO) {
+            var errorMsg: String? = null
+            messages.forEach { message ->
+                if (deleteForEveryone && spaceId.isNotBlank() && !message.deletedForEveryone) {
+                    spaceRepository.deleteMessageForEveryone(spaceId, message)
+                        .onFailure { err -> errorMsg = err.message ?: "Couldn't delete" }
+                } else {
+                    spaceRepository.deleteMessageForMe(message.id)
+                }
+            }
+            val msg = when {
+                errorMsg != null -> errorMsg
+                messages.size == 1 && deleteForEveryone -> "Message deleted for everyone"
+                messages.size == 1 -> "Message deleted"
+                deleteForEveryone -> "${messages.size} messages deleted for everyone"
+                else -> "${messages.size} messages deleted"
+            }
+            _uiState.update { it.copy(toastMessage = msg) }
+        }
+    }
+
     fun pinMessage(message: SpaceMessageEntity) {
         val spaceId = _uiState.value.activeSpaceId
         if (spaceId.isBlank()) return

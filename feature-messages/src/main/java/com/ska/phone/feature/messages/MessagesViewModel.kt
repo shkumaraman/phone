@@ -1322,6 +1322,138 @@ class MessagesViewModel @Inject constructor(
         }
     }
 
+    fun deleteMessages(items: List<UnifiedMessageItem>, deleteForEveryone: Boolean = false) {
+        if (items.isEmpty()) return
+        val peer = _uiState.value.activePeerAddress
+        viewModelScope.launch {
+            val isSelf = _uiState.value.isSelfChat || webRtcCoordinator.isOwnNumber(peer)
+            var deletedSms = false
+            var deletedAny = false
+            items.forEach { item ->
+                if (item.id.startsWith("local_sms_")) {
+                    pendingLocalSmsFlow.update { list -> list.filterNot { it.item.id == item.id } }
+                    deletedAny = true
+                } else if (item.channel == CallChannel.VOIP) {
+                    if (deleteForEveryone && item.isOutgoing && !item.deletedForEveryone && peer.isNotBlank()) {
+                        webRtcCoordinator.deleteMessageForEveryone(item.id, peer)
+                    } else {
+                        localDataRepository.deleteWebRtcMessage(item.id)
+                    }
+                    deletedAny = true
+                } else {
+                    val rawId = item.id.removePrefix("sms_")
+                    smsRepository.deleteMessage(rawId)
+                    deletedSms = true
+                    deletedAny = true
+                }
+            }
+            if (deletedSms && peer.isNotBlank()) {
+                loadSmsThread(peer)
+            }
+            if (deletedAny) {
+                refreshInbox()
+                val label = when {
+                    items.size == 1 && deleteForEveryone && !isSelf -> "Message deleted for everyone"
+                    items.size == 1 -> "Message deleted"
+                    deleteForEveryone && !isSelf -> "${items.size} messages deleted for everyone"
+                    else -> "${items.size} messages deleted"
+                }
+                _uiState.update { it.copy(statusMessage = label) }
+            }
+        }
+    }
+
+    fun forwardMessages(payloads: List<ForwardMessagePayload>, target: UnifiedThreadItem) {
+        if (payloads.isEmpty()) return
+        val targetName = target.displayName.ifBlank { target.peerAddress }
+        viewModelScope.launch(Dispatchers.IO) {
+            var sentCount = 0
+            var skippedMediaCount = 0
+            var lastError: String? = null
+
+            if (target.isSpace && !target.spaceId.isNullOrBlank()) {
+                val spaceId = target.spaceId
+                payloads.forEach { payload ->
+                    if (payload.body.isBlank() && payload.mediaUri.isNullOrBlank()) return@forEach
+                    val result = spaceRepository.sendMessage(
+                        spaceId = spaceId,
+                        body = payload.body,
+                        mediaUri = payload.mediaUri,
+                        mediaMimeType = payload.mediaMimeType,
+                        mediaSizeBytes = payload.mediaSizeBytes
+                    )
+                    result.onSuccess {
+                        sentCount += 1
+                    }.onFailure { err ->
+                        lastError = err.message ?: "Failed to forward message"
+                    }
+                }
+            } else if (target.channel == CallChannel.VOIP) {
+                val isSelfTarget = webRtcCoordinator.isOwnNumber(target.peerAddress)
+                payloads.forEach { payload ->
+                    if (payload.body.isBlank() && payload.mediaUri.isNullOrBlank()) return@forEach
+                    val base64 = if (isSelfTarget || payload.mediaUri.isNullOrBlank()) {
+                        null
+                    } else {
+                        MediaCompressionHelper.encodeFileToBase64(payload.mediaUri)
+                    }
+                    if (!payload.mediaUri.isNullOrBlank() && !isSelfTarget && base64.isNullOrBlank() && payload.body.isBlank()) {
+                        lastError = "Attachment unavailable to forward"
+                        return@forEach
+                    }
+                    val result = webRtcCoordinator.sendVoipMessage(
+                        peerNumber = target.peerAddress,
+                        body = payload.body,
+                        mediaUri = payload.mediaUri?.takeIf { isSelfTarget || !base64.isNullOrBlank() },
+                        mediaBase64 = base64,
+                        mediaMimeType = payload.mediaMimeType?.takeIf { isSelfTarget || !base64.isNullOrBlank() },
+                        mediaSizeBytes = if (isSelfTarget || !base64.isNullOrBlank()) payload.mediaSizeBytes else 0,
+                        photoTimerMode = PhotoTimerMode.ALWAYS
+                    )
+                    if (result.status == WebRtcMessageStatus.FAILED) {
+                        lastError = "Failed to forward message"
+                    } else {
+                        sentCount += 1
+                    }
+                }
+            } else {
+                val simId = _uiState.value.selectedSimId
+                payloads.forEach { payload ->
+                    if (!payload.mediaUri.isNullOrBlank() && payload.body.isBlank()) {
+                        skippedMediaCount += 1
+                        return@forEach
+                    }
+                    if (!payload.mediaUri.isNullOrBlank()) {
+                        skippedMediaCount += 1
+                    }
+                    if (payload.body.isNotBlank()) {
+                        smsRepository.sendSms(target.peerAddress, payload.body, simId)
+                            .onSuccess { sentCount += 1 }
+                            .onFailure { err -> lastError = err.message ?: "Unable to send SMS" }
+                    }
+                }
+                if (phoneNumbersMatch(activePeerFlow.value, target.peerAddress)) {
+                    loadSmsThread(target.peerAddress)
+                }
+            }
+
+            refreshInbox()
+            val message = when {
+                sentCount == 0 && skippedMediaCount > 0 ->
+                    "Plain SMS supports text only. Choose an SMSIP chat or Space for media."
+                sentCount == 0 ->
+                    lastError ?: "Couldn't forward message"
+                skippedMediaCount > 0 ->
+                    "Forwarded $sentCount text message(s) to $targetName · skipped $skippedMediaCount attachment(s)"
+                sentCount < payloads.size ->
+                    "Forwarded $sentCount of ${payloads.size} to $targetName"
+                else ->
+                    "Forwarded to $targetName"
+            }
+            _uiState.update { it.copy(statusMessage = message) }
+        }
+    }
+
     fun deleteThread(thread: UnifiedThreadItem) {
         viewModelScope.launch {
             if (thread.channel == CallChannel.VOIP) {

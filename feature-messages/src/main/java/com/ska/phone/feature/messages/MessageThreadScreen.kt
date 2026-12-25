@@ -93,8 +93,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -128,6 +133,10 @@ fun MessageThreadScreen(
     onRemoveAttachment: () -> Unit,
     onSend: (String) -> Unit,
     onDeleteMessage: (UnifiedMessageItem, Boolean) -> Unit,
+    onDeleteMessages: (List<UnifiedMessageItem>, Boolean) -> Unit = { list, everyone ->
+        list.forEach { onDeleteMessage(it, everyone) }
+    },
+    onForwardMessages: (List<ForwardMessagePayload>, UnifiedThreadItem) -> Unit = { _, _ -> },
     onCyclePhotoTimerMode: () -> Unit = {},
     onSelectPhotoTimerMode: (PhotoTimerMode) -> Unit = {},
     onConsumeTimedPhoto: (String) -> Unit = {},
@@ -160,8 +169,21 @@ fun MessageThreadScreen(
     var draft by remember { mutableStateOf("") }
     var isAttachmentDrawerOpen by remember { mutableStateOf(false) }
     var showContactPickerSheet by remember { mutableStateOf(false) }
+    var heldMessage by remember { mutableStateOf<UnifiedMessageItem?>(null) }
+    var heldAnchor by remember { mutableStateOf<HeldMessageAnchor?>(null) }
+    var selectedMessageIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingForwardPayloads by remember { mutableStateOf<List<ForwardMessagePayload>?>(null) }
+    var deleteConfirmTargets by remember { mutableStateOf<List<UnifiedMessageItem>?>(null) }
+    val isSelectionMode = selectedMessageIds.isNotEmpty()
+    val isHoldOverlayVisible = heldMessage != null && heldAnchor != null
     BackHandler {
         when {
+            isHoldOverlayVisible -> {
+                heldMessage = null
+                heldAnchor = null
+            }
+            pendingForwardPayloads != null -> pendingForwardPayloads = null
+            isSelectionMode -> selectedMessageIds = emptySet()
             state.isRecordingVoice -> onCancelVoiceRecording()
             isAttachmentDrawerOpen -> isAttachmentDrawerOpen = false
             else -> onBack()
@@ -169,7 +191,7 @@ fun MessageThreadScreen(
     }
     val context = LocalContext.current
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
-    var deleteConfirmTarget by remember { mutableStateOf<UnifiedMessageItem?>(null) }
+    val haptics = LocalHapticFeedback.current
     var showMediaPickerSheet by remember { mutableStateOf(false) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var viewerItem by remember { mutableStateOf<UnifiedMessageItem?>(null) }
@@ -182,6 +204,15 @@ fun MessageThreadScreen(
         if (!isPinching) {
             localZoomScale = state.messageTextZoomScale.coerceIn(1.0f, 2.0f)
         }
+    }
+    LaunchedEffect(state.activeMessages) {
+        val presentIds = state.activeMessages.map { it.id }.toSet()
+        if (selectedMessageIds.any { it !in presentIds }) {
+            selectedMessageIds = selectedMessageIds.filter { it in presentIds }.toSet()
+        }
+    }
+    val selectedMessages = remember(state.activeMessages, selectedMessageIds) {
+        state.activeMessages.filter { it.id in selectedMessageIds }
     }
     val listState = rememberLazyListState()
     val pendingForThread = remember(state.scheduledMessages, state.activePeerAddress) {
@@ -328,85 +359,134 @@ fun MessageThreadScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .widthIn(max = 680.dp)
     ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            tonalElevation = 1.dp
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .threadBlurWhenActive(isHoldOverlayVisible)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onBack, modifier = Modifier.testTag("thread_back_button")) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+            if (isSelectionMode) {
+                val canCopySelected = selectedMessages.any { !it.deletedForEveryone && it.body.isNotBlank() }
+                val canForwardSelected = selectedMessages.any {
+                    !it.deletedForEveryone && !it.photoExpired && (it.body.isNotBlank() || !it.mediaUri.isNullOrBlank())
                 }
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(
-                            enabled = state.activePeerAddress.isNotBlank(),
-                            onClick = onOpenContact
+                MessageSelectionTopBar(
+                    selectedCount = selectedMessages.size,
+                    canCopy = canCopySelected,
+                    canForward = canForwardSelected,
+                    onClose = { selectedMessageIds = emptySet() },
+                    onCopy = {
+                        val combined = buildCopiedMessagesText(
+                            selectedMessages
+                                .filter { !it.deletedForEveryone && it.body.isNotBlank() }
+                                .map { it.body }
                         )
-                        .padding(horizontal = 4.dp, vertical = 6.dp)
-                        .testTag("thread_header_contact_info"),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RecipientAvatar(
-                        name = state.activePeerName.ifBlank { state.activePeerAddress },
-                        photoUri = state.activePeerPhotoUri,
-                        size = 38.dp
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = state.activePeerName.ifBlank { state.activePeerAddress },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = state.activePeerAddress,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                if (state.isCallableThread) {
-                    if (!state.isReadOnlyThread) {
-                        IconButton(
-                            onClick = { onVideoCall(state.activePeerAddress) },
-                            modifier = Modifier.testTag("thread_video_call_button")
-                        ) {
-                            Icon(Icons.Filled.Videocam, contentDescription = "Video call", tint = MaterialTheme.colorScheme.primary)
+                        if (combined.isNotBlank()) {
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("messages", combined))
+                            onCopyMessage(if (selectedMessages.size == 1) "Message copied" else "Messages copied")
+                        }
+                        selectedMessageIds = emptySet()
+                    },
+                    onForward = {
+                        val payloads = selectedMessages
+                            .filter { !it.deletedForEveryone && !it.photoExpired && (it.body.isNotBlank() || !it.mediaUri.isNullOrBlank()) }
+                            .map { msg ->
+                                ForwardMessagePayload(
+                                    body = msg.body,
+                                    mediaUri = msg.mediaUri,
+                                    mediaMimeType = msg.mediaMimeType
+                                )
+                            }
+                        if (payloads.isNotEmpty()) {
+                            pendingForwardPayloads = payloads
+                        }
+                    },
+                    onDelete = {
+                        if (selectedMessages.isNotEmpty()) {
+                            deleteConfirmTargets = selectedMessages
                         }
                     }
-                    IconButton(
-                        onClick = { onSimCall(state.activePeerAddress, state.selectedSimId) },
-                        modifier = Modifier.testTag("thread_sim_call_button")
+                )
+            } else {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 1.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Filled.Call, contentDescription = "Call", tint = MaterialTheme.colorScheme.secondary)
-                    }
-                    if (!state.isReadOnlyThread) {
-                        IconButton(
-                            onClick = { onVoipCall(state.activePeerAddress) },
-                            modifier = Modifier.testTag("thread_voip_call_button")
+                        IconButton(onClick = onBack, modifier = Modifier.testTag("thread_back_button")) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(
+                                    enabled = state.activePeerAddress.isNotBlank(),
+                                    onClick = onOpenContact
+                                )
+                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                .testTag("thread_header_contact_info"),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Filled.WifiCalling3, contentDescription = "VoIP Call", tint = MaterialTheme.colorScheme.primary)
+                            RecipientAvatar(
+                                name = state.activePeerName.ifBlank { state.activePeerAddress },
+                                photoUri = state.activePeerPhotoUri,
+                                size = 38.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = state.activePeerName.ifBlank { state.activePeerAddress },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = state.activePeerAddress,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (state.isCallableThread) {
+                            if (!state.isReadOnlyThread) {
+                                IconButton(
+                                    onClick = { onVideoCall(state.activePeerAddress) },
+                                    modifier = Modifier.testTag("thread_video_call_button")
+                                ) {
+                                    Icon(Icons.Filled.Videocam, contentDescription = "Video call", tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                            IconButton(
+                                onClick = { onSimCall(state.activePeerAddress, state.selectedSimId) },
+                                modifier = Modifier.testTag("thread_sim_call_button")
+                            ) {
+                                Icon(Icons.Filled.Call, contentDescription = "Call", tint = MaterialTheme.colorScheme.secondary)
+                            }
+                            if (!state.isReadOnlyThread) {
+                                IconButton(
+                                    onClick = { onVoipCall(state.activePeerAddress) },
+                                    modifier = Modifier.testTag("thread_voip_call_button")
+                                ) {
+                                    Icon(Icons.Filled.WifiCalling3, contentDescription = "VoIP Call", tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
 
         if (state.composerChannel == CallChannel.VOIP && state.activeDisappearingSeconds > 0L) {
             Surface(
@@ -511,11 +591,31 @@ fun MessageThreadScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(state.activeMessages, key = { it.id }, contentType = { "message" }) { msg ->
+                    val isSelected = msg.id in selectedMessageIds
+                    val toggleSelection = {
+                        selectedMessageIds = if (isSelected) {
+                            selectedMessageIds - msg.id
+                        } else {
+                            selectedMessageIds + msg.id
+                        }
+                    }
                     MessageBubble(
                         item = msg,
                         textScale = localZoomScale,
                         linkPreviews = state.linkPreviews,
                         loadPreviewBitmap = loadPreviewBitmap,
+                        isSelectionMode = isSelectionMode,
+                        isSelected = isSelected,
+                        onToggleSelect = toggleSelection,
+                        onLongPress = { anchor ->
+                            if (isSelectionMode) {
+                                toggleSelection()
+                            } else {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                heldMessage = msg
+                                heldAnchor = anchor
+                            }
+                        },
                         onImageClick = {
                             val mime = msg.mediaMimeType?.lowercase().orEmpty()
                             val isImage = mime.isBlank() || mime.startsWith("image/")
@@ -536,13 +636,6 @@ fun MessageThreadScreen(
                                 onCopyMessage("Unable to open link")
                             }
                         },
-                        onCopy = {
-                            if (msg.body.isNotBlank() && !msg.deletedForEveryone) {
-                                clipboard?.setPrimaryClip(ClipData.newPlainText("message", msg.body))
-                                onCopyMessage("Message copied")
-                            }
-                        },
-                        onRequestDelete = { deleteConfirmTarget = msg },
                         voicePlaybackState = state.voicePlaybackState,
                         onToggleVoicePlayback = onToggleVoicePlayback,
                         onOpenFile = { uriString, mimeType ->
@@ -566,7 +659,7 @@ fun MessageThreadScreen(
             }
         }
 
-        if (pendingForThread > 0) {
+        if (pendingForThread > 0 && !isSelectionMode) {
             ScheduledMessagesBanner(
                 count = pendingForThread,
                 label = if (pendingForThread == 1) "1 scheduled message in this chat" else "$pendingForThread scheduled messages in this chat",
@@ -575,7 +668,9 @@ fun MessageThreadScreen(
             )
         }
 
-        if (state.isReadOnlyThread) {
+        if (isSelectionMode) {
+            Spacer(modifier = Modifier.navigationBarsPadding())
+        } else if (state.isReadOnlyThread) {
             ReadOnlySenderBanner(senderAddress = state.activePeerAddress)
         } else {
         Surface(
@@ -779,6 +874,71 @@ fun MessageThreadScreen(
             }
         }
         }
+        }
+
+        val currentHeld = heldMessage
+        val currentAnchor = heldAnchor
+        if (currentHeld != null && currentAnchor != null) {
+            MessageHoldOverlay(
+                anchor = currentAnchor,
+                canForward = !currentHeld.deletedForEveryone &&
+                    !currentHeld.photoExpired &&
+                    (currentHeld.body.isNotBlank() || !currentHeld.mediaUri.isNullOrBlank()),
+                canCopy = !currentHeld.deletedForEveryone && currentHeld.body.isNotBlank(),
+                canSelectMore = !currentHeld.deletedForEveryone,
+                onForward = {
+                    heldMessage = null
+                    heldAnchor = null
+                    pendingForwardPayloads = listOf(
+                        ForwardMessagePayload(
+                            body = currentHeld.body,
+                            mediaUri = currentHeld.mediaUri,
+                            mediaMimeType = currentHeld.mediaMimeType
+                        )
+                    )
+                },
+                onCopy = {
+                    val body = currentHeld.body
+                    heldMessage = null
+                    heldAnchor = null
+                    if (body.isNotBlank()) {
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("message", body))
+                        onCopyMessage("Message copied")
+                    }
+                },
+                onDelete = {
+                    heldMessage = null
+                    heldAnchor = null
+                    deleteConfirmTargets = listOf(currentHeld)
+                },
+                onSelectMore = {
+                    val targetId = currentHeld.id
+                    heldMessage = null
+                    heldAnchor = null
+                    selectedMessageIds = setOf(targetId)
+                },
+                onDismiss = {
+                    heldMessage = null
+                    heldAnchor = null
+                },
+                focusedBubble = {
+                    MessageBubble(
+                        item = currentHeld,
+                        textScale = localZoomScale,
+                        linkPreviews = state.linkPreviews,
+                        loadPreviewBitmap = loadPreviewBitmap,
+                        isOverlayPreview = true,
+                        onImageClick = {},
+                        onOtpCopy = {},
+                        onPhoneClick = {},
+                        onUrlClick = {},
+                        voicePlaybackState = state.voicePlaybackState,
+                        onToggleVoicePlayback = {},
+                        onOpenFile = { _, _ -> }
+                    )
+                }
+            )
+        }
     }
 
     if (showContactPickerSheet) {
@@ -859,22 +1019,43 @@ fun MessageThreadScreen(
         }
     }
 
-    deleteConfirmTarget?.let { target ->
-        val canDeleteForEveryone = target.channel == CallChannel.VOIP &&
-            target.isOutgoing &&
-            !target.deletedForEveryone
+    pendingForwardPayloads?.let { payloads ->
+        ForwardDestinationSheet(
+            threads = state.threads,
+            messageCount = payloads.size,
+            onSelectDestination = { target ->
+                pendingForwardPayloads = null
+                selectedMessageIds = emptySet()
+                onForwardMessages(payloads, target)
+            },
+            onDismiss = { pendingForwardPayloads = null }
+        )
+    }
+
+    deleteConfirmTargets?.let { targets ->
+        val canDeleteForEveryone = targets.isNotEmpty() && targets.all {
+            it.channel == CallChannel.VOIP && it.isOutgoing && !it.deletedForEveryone
+        }
+        val titleText = if (targets.size == 1) "Delete message?" else "Delete ${targets.size} messages?"
         if (canDeleteForEveryone) {
             AlertDialog(
-                onDismissRequest = { deleteConfirmTarget = null },
-                title = { Text("Delete message?") },
+                onDismissRequest = { deleteConfirmTargets = null },
+                title = { Text(titleText) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Choose whether to remove this SMSIP message for everyone or only on this device.")
+                        Text(
+                            if (targets.size == 1) {
+                                "Choose whether to remove this SMSIP message for everyone or only on this device."
+                            } else {
+                                "Choose whether to remove these SMSIP messages for everyone or only on this device."
+                            }
+                        )
                         Button(
                             onClick = {
-                                val toDelete = target
-                                deleteConfirmTarget = null
-                                onDeleteMessage(toDelete, true)
+                                val toDelete = targets
+                                deleteConfirmTargets = null
+                                selectedMessageIds = emptySet()
+                                onDeleteMessages(toDelete, true)
                             },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.error,
@@ -888,9 +1069,10 @@ fun MessageThreadScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                val toDelete = target
-                                deleteConfirmTarget = null
-                                onDeleteMessage(toDelete, false)
+                                val toDelete = targets
+                                deleteConfirmTargets = null
+                                selectedMessageIds = emptySet()
+                                onDeleteMessages(toDelete, false)
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -902,22 +1084,31 @@ fun MessageThreadScreen(
                 },
                 confirmButton = {},
                 dismissButton = {
-                    TextButton(onClick = { deleteConfirmTarget = null }) {
+                    TextButton(onClick = { deleteConfirmTargets = null }) {
                         Text("Cancel")
                     }
                 }
             )
         } else {
             AlertDialog(
-                onDismissRequest = { deleteConfirmTarget = null },
-                title = { Text("Delete message?") },
-                text = { Text("Remove this message from the conversation?") },
+                onDismissRequest = { deleteConfirmTargets = null },
+                title = { Text(titleText) },
+                text = {
+                    Text(
+                        if (targets.size == 1) {
+                            "Remove this message from the conversation?"
+                        } else {
+                            "Remove ${targets.size} selected messages from the conversation?"
+                        }
+                    )
+                },
                 confirmButton = {
                     Button(
                         onClick = {
-                            val toDelete = target
-                            deleteConfirmTarget = null
-                            onDeleteMessage(toDelete, false)
+                            val toDelete = targets
+                            deleteConfirmTargets = null
+                            selectedMessageIds = emptySet()
+                            onDeleteMessages(toDelete, false)
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,
@@ -929,7 +1120,7 @@ fun MessageThreadScreen(
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { deleteConfirmTarget = null }) {
+                    TextButton(onClick = { deleteConfirmTargets = null }) {
                         Text("Cancel")
                     }
                 }
@@ -1261,13 +1452,28 @@ private fun MessageBubble(
     onOtpCopy: (String) -> Unit,
     onPhoneClick: (String) -> Unit,
     onUrlClick: (String) -> Unit,
-    onCopy: () -> Unit,
-    onRequestDelete: () -> Unit,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    isOverlayPreview: Boolean = false,
+    onToggleSelect: () -> Unit = {},
+    onLongPress: (HeldMessageAnchor) -> Unit = {},
     voicePlaybackState: com.ska.phone.core.webrtc.VoicemailPlaybackState = com.ska.phone.core.webrtc.VoicemailPlaybackState(),
     onToggleVoicePlayback: (String) -> Unit = {},
     onOpenFile: (String, String?) -> Unit = { _, _ -> }
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
+    var bubbleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val triggerHold: () -> Unit = {
+        val coords = bubbleCoords
+        if (coords != null && coords.isAttached) {
+            onLongPress(
+                HeldMessageAnchor(
+                    id = item.id,
+                    isOutgoing = item.isOutgoing,
+                    boundsInRoot = coords.boundsInRoot()
+                )
+            )
+        }
+    }
     val detectedOtp = remember(item.id, item.body, item.isOutgoing, item.deletedForEveryone) {
         if (!item.isOutgoing && !item.deletedForEveryone) SmartMessageParser.extractOtp(item.body) else null
     }
@@ -1305,24 +1511,68 @@ private fun MessageBubble(
         !item.mediaUri.isNullOrBlank() &&
         item.photoTimerMode != PhotoTimerMode.ALWAYS
 
+    val rowBackground = if (!isOverlayPreview && isSelected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+    } else {
+        Color.Transparent
+    }
+    val rowModifier = if (isOverlayPreview) {
+        Modifier
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(rowBackground)
+            .then(
+                if (isSelectionMode) {
+                    Modifier.clickable(onClick = onToggleSelect)
+                } else {
+                    Modifier
+                }
+            )
+    }
+
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = rowModifier,
         horizontalAlignment = alignment
     ) {
-        Box {
+        Row(
+            modifier = if (isOverlayPreview) Modifier else Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = if (item.isOutgoing) Arrangement.End else Arrangement.Start
+        ) {
+            if (!isOverlayPreview && isSelectionMode && !item.isOutgoing) {
+                MessageSelectionBadge(
+                    selected = isSelected,
+                    modifier = Modifier.padding(start = 2.dp, end = 8.dp)
+                )
+            }
             Surface(
                 color = containerColor,
                 shape = shape,
+                shadowElevation = if (isOverlayPreview) 8.dp else 0.dp,
                 modifier = Modifier
                     .widthIn(max = 300.dp)
-                    .clip(shape)
-                    .combinedClickable(
-                        onClick = {
-                            if (!item.deletedForEveryone && !item.photoExpired && !item.mediaUri.isNullOrBlank()) {
-                                onImageClick()
-                            }
-                        },
-                        onLongClick = { menuExpanded = true }
+                    .then(
+                        if (isOverlayPreview) {
+                            Modifier
+                        } else {
+                            Modifier
+                                .onGloballyPositioned { bubbleCoords = it }
+                                .clip(shape)
+                                .combinedClickable(
+                                    onClick = {
+                                        if (isSelectionMode) {
+                                            onToggleSelect()
+                                        } else if (!item.deletedForEveryone && !item.photoExpired && !item.mediaUri.isNullOrBlank()) {
+                                            onImageClick()
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (isSelectionMode) onToggleSelect() else triggerHold()
+                                    }
+                                )
+                        }
                     )
             ) {
                 Column(modifier = Modifier.padding(horizontal = if (item.mediaUri != null && !hasTimedPhoto && !item.deletedForEveryone && !item.photoExpired) 8.dp else 14.dp, vertical = 8.dp)) {
@@ -1377,10 +1627,14 @@ private fun MessageBubble(
                                     contentColor = contentColor,
                                     isOutgoing = item.isOutgoing,
                                     textScale = textScale,
-                                    onOtpClick = onOtpCopy,
-                                    onPhoneClick = onPhoneClick,
-                                    onUrlClick = onUrlClick,
-                                    onLongPress = { menuExpanded = true }
+                                    onOtpClick = { if (isSelectionMode) onToggleSelect() else onOtpCopy(it) },
+                                    onPhoneClick = { if (isSelectionMode) onToggleSelect() else onPhoneClick(it) },
+                                    onUrlClick = { if (isSelectionMode) onToggleSelect() else onUrlClick(it) },
+                                    onLongPress = {
+                                        if (!isOverlayPreview) {
+                                            if (isSelectionMode) onToggleSelect() else triggerHold()
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -1436,10 +1690,14 @@ private fun MessageBubble(
                                     contentColor = contentColor,
                                     isOutgoing = item.isOutgoing,
                                     textScale = textScale,
-                                    onOtpClick = onOtpCopy,
-                                    onPhoneClick = onPhoneClick,
-                                    onUrlClick = onUrlClick,
-                                    onLongPress = { menuExpanded = true },
+                                    onOtpClick = { if (isSelectionMode) onToggleSelect() else onOtpCopy(it) },
+                                    onPhoneClick = { if (isSelectionMode) onToggleSelect() else onPhoneClick(it) },
+                                    onUrlClick = { if (isSelectionMode) onToggleSelect() else onUrlClick(it) },
+                                    onLongPress = {
+                                        if (!isOverlayPreview) {
+                                            if (isSelectionMode) onToggleSelect() else triggerHold()
+                                        }
+                                    },
                                     modifier = Modifier.padding(
                                         horizontal = if (item.mediaUri != null && !isAudio && !isFile && item.photoTimerMode == PhotoTimerMode.ALWAYS) 6.dp else 0.dp
                                     )
@@ -1449,41 +1707,14 @@ private fun MessageBubble(
                     }
                 }
             }
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false }
-            ) {
-                if (!item.deletedForEveryone && !detectedOtp.isNullOrBlank()) {
-                    DropdownMenuItem(
-                        text = { Text("Copy OTP ($detectedOtp)") },
-                        leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
-                        onClick = {
-                            menuExpanded = false
-                            onOtpCopy(detectedOtp)
-                        }
-                    )
-                }
-                if (!item.deletedForEveryone && item.body.isNotBlank()) {
-                    DropdownMenuItem(
-                        text = { Text("Copy text") },
-                        leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
-                        onClick = {
-                            menuExpanded = false
-                            onCopy()
-                        }
-                    )
-                }
-                DropdownMenuItem(
-                    text = { Text("Delete message") },
-                    leadingIcon = { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.error) },
-                    onClick = {
-                        menuExpanded = false
-                        onRequestDelete()
-                    }
+            if (!isOverlayPreview && isSelectionMode && item.isOutgoing) {
+                MessageSelectionBadge(
+                    selected = isSelected,
+                    modifier = Modifier.padding(start = 8.dp, end = 2.dp)
                 )
             }
         }
-        if (previewData != null && !item.deletedForEveryone) {
+        if (!isOverlayPreview && previewData != null && !item.deletedForEveryone) {
             OpenGraphLinkPreviewCard(
                 preview = previewData,
                 loadBitmap = loadPreviewBitmap,
@@ -1491,12 +1722,13 @@ private fun MessageBubble(
                 textScale = textScale
             )
         }
-        if (!detectedOtp.isNullOrBlank() && !item.deletedForEveryone) {
+        if (!isOverlayPreview && !detectedOtp.isNullOrBlank() && !item.deletedForEveryone) {
             OtpQuickCopyChip(
                 otp = detectedOtp,
                 onCopy = { onOtpCopy(detectedOtp) }
             )
         }
+        if (!isOverlayPreview) {
         Spacer(modifier = Modifier.height(3.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1549,6 +1781,7 @@ private fun MessageBubble(
                     modifier = Modifier.size(14.dp)
                 )
             }
+        }
         }
     }
 }

@@ -794,6 +794,9 @@ fun PhoneAppScaffold(
                                 onUnpinMessage = spacesViewModel::unpinMessage,
                                 onDeleteForMe = spacesViewModel::deleteMessageForMe,
                                 onDeleteForEveryone = spacesViewModel::deleteMessageForEveryone,
+                                onDeleteMessages = spacesViewModel::deleteMessages,
+                                availableThreads = messagesState.threads,
+                                onForwardMessages = messagesViewModel::forwardMessages,
                                 onToast = toastMessage,
                                 onOpenSenderContact = { addr ->
                                     val saved = dialerState.contacts.findByPhoneNumber(addr)
@@ -904,6 +907,8 @@ fun PhoneAppScaffold(
                                 onRemoveAttachment = messagesViewModel::clearAttachment,
                                 onSend = messagesViewModel::sendMessage,
                                 onDeleteMessage = messagesViewModel::deleteMessage,
+                                onDeleteMessages = messagesViewModel::deleteMessages,
+                                onForwardMessages = messagesViewModel::forwardMessages,
                                 onCyclePhotoTimerMode = messagesViewModel::cyclePhotoTimerMode,
                                 onSelectPhotoTimerMode = messagesViewModel::setPhotoTimerMode,
                                 onConsumeTimedPhoto = messagesViewModel::consumeTimedPhoto,

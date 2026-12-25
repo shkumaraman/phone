@@ -72,8 +72,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -109,6 +114,11 @@ fun SpaceThreadScreen(
     onUnpinMessage: () -> Unit,
     onDeleteForMe: (String) -> Unit,
     onDeleteForEveryone: (SpaceMessageEntity) -> Unit,
+    onDeleteMessages: (List<SpaceMessageEntity>, Boolean) -> Unit = { list, everyone ->
+        list.forEach { if (everyone) onDeleteForEveryone(it) else onDeleteForMe(it.id) }
+    },
+    availableThreads: List<UnifiedThreadItem> = emptyList(),
+    onForwardMessages: (List<ForwardMessagePayload>, UnifiedThreadItem) -> Unit = { _, _ -> },
     onToast: (String) -> Unit,
     modifier: Modifier = Modifier,
     contacts: List<DeviceContact> = emptyList(),
@@ -121,6 +131,7 @@ fun SpaceThreadScreen(
 ) {
     val context = LocalContext.current
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
+    val haptics = LocalHapticFeedback.current
     val space = state.activeSpace
     val perms = state.permissions
     val contactIndex = remember(contacts) { ContactPhoneIndex(contacts) }
@@ -130,10 +141,32 @@ fun SpaceThreadScreen(
     var isAttachmentDrawerOpen by remember { mutableStateOf(false) }
     var showContactPickerSheet by remember { mutableStateOf(false) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
-    var deleteConfirmTarget by remember { mutableStateOf<SpaceMessageEntity?>(null) }
+    var heldMessage by remember { mutableStateOf<SpaceMessageEntity?>(null) }
+    var heldAnchor by remember { mutableStateOf<HeldMessageAnchor?>(null) }
+    var selectedMessageIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingForwardPayloads by remember { mutableStateOf<List<ForwardMessagePayload>?>(null) }
+    var deleteConfirmTargets by remember { mutableStateOf<List<SpaceMessageEntity>?>(null) }
+    val isSelectionMode = selectedMessageIds.isNotEmpty()
+    val isHoldOverlayVisible = heldMessage != null && heldAnchor != null
+
+    LaunchedEffect(state.messages) {
+        val presentIds = state.messages.filterNot { it.isSystemEvent }.map { it.id }.toSet()
+        if (selectedMessageIds.any { it !in presentIds }) {
+            selectedMessageIds = selectedMessageIds.filter { it in presentIds }.toSet()
+        }
+    }
+    val selectedMessages = remember(state.messages, selectedMessageIds) {
+        state.messages.filter { it.id in selectedMessageIds }
+    }
 
     BackHandler {
         when {
+            isHoldOverlayVisible -> {
+                heldMessage = null
+                heldAnchor = null
+            }
+            pendingForwardPayloads != null -> pendingForwardPayloads = null
+            isSelectionMode -> selectedMessageIds = emptySet()
             state.isRecordingVoice -> onCancelVoiceRecording()
             isAttachmentDrawerOpen -> isAttachmentDrawerOpen = false
             else -> onBack()
@@ -277,77 +310,127 @@ fun SpaceThreadScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .widthIn(max = 720.dp)
     ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            tonalElevation = 1.dp
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .threadBlurWhenActive(isHoldOverlayVisible)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.testTag("space_thread_back_button")
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+            if (isSelectionMode) {
+                val canCopySelected = selectedMessages.any { !it.deletedForEveryone && it.body.isNotBlank() }
+                val canForwardSelected = selectedMessages.any {
+                    !it.deletedForEveryone && (it.body.isNotBlank() || !it.mediaUri.isNullOrBlank())
                 }
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable(onClick = onOpenInfo)
-                        .padding(horizontal = 6.dp, vertical = 4.dp)
-                        .testTag("space_thread_header_info"),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SpaceAvatar(
-                        name = space?.name.orEmpty(),
-                        tintIndex = space?.avatarTintIndex ?: 0,
-                        avatarLocalUri = space?.avatarLocalUri,
-                        versionKey = space?.avatarUpdatedAtMillis ?: 0L,
-                        size = 40.dp
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = space?.name ?: "Space",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                MessageSelectionTopBar(
+                    selectedCount = selectedMessages.size,
+                    canCopy = canCopySelected,
+                    canForward = canForwardSelected,
+                    onClose = { selectedMessageIds = emptySet() },
+                    onCopy = {
+                        val combined = buildCopiedMessagesText(
+                            selectedMessages
+                                .filter { !it.deletedForEveryone && it.body.isNotBlank() }
+                                .map { it.body }
                         )
-                        val subtitle = buildString {
-                            append("${state.members.size} participants")
-                            if ((space?.slowModeSeconds ?: 0) > 0) {
-                                append(" · Slow ${formatSlowModeLabel(space?.slowModeSeconds ?: 0)}")
-                            } else if (space?.canSendMessages == false) {
-                                append(" · Broadcast")
+                        if (combined.isNotBlank()) {
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("messages", combined))
+                            onToast(if (selectedMessages.size == 1) "Message copied" else "Messages copied")
+                        }
+                        selectedMessageIds = emptySet()
+                    },
+                    onForward = {
+                        val payloads = selectedMessages
+                            .filter { !it.deletedForEveryone && (it.body.isNotBlank() || !it.mediaUri.isNullOrBlank()) }
+                            .map { msg ->
+                                ForwardMessagePayload(
+                                    body = msg.body,
+                                    mediaUri = msg.mediaUri,
+                                    mediaMimeType = msg.mediaMimeType,
+                                    mediaSizeBytes = msg.mediaSizeBytes
+                                )
+                            }
+                        if (payloads.isNotEmpty()) {
+                            pendingForwardPayloads = payloads
+                        }
+                    },
+                    onDelete = {
+                        if (selectedMessages.isNotEmpty()) {
+                            deleteConfirmTargets = selectedMessages
+                        }
+                    }
+                )
+            } else {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 1.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.testTag("space_thread_back_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(onClick = onOpenInfo)
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                .testTag("space_thread_header_info"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SpaceAvatar(
+                                name = space?.name.orEmpty(),
+                                tintIndex = space?.avatarTintIndex ?: 0,
+                                avatarLocalUri = space?.avatarLocalUri,
+                                versionKey = space?.avatarUpdatedAtMillis ?: 0L,
+                                size = 40.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = space?.name ?: "Space",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val subtitle = buildString {
+                                    append("${state.members.size} participants")
+                                    if ((space?.slowModeSeconds ?: 0) > 0) {
+                                        append(" · Slow ${formatSlowModeLabel(space?.slowModeSeconds ?: 0)}")
+                                    } else if (space?.canSendMessages == false) {
+                                        append(" · Broadcast")
+                                    }
+                                }
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        IconButton(
+                            onClick = onOpenInfo,
+                            modifier = Modifier.testTag("space_thread_info_button")
+                        ) {
+                            Icon(Icons.Filled.Info, contentDescription = "Space info")
+                        }
                     }
                 }
-                IconButton(
-                    onClick = onOpenInfo,
-                    modifier = Modifier.testTag("space_thread_info_button")
-                ) {
-                    Icon(Icons.Filled.Info, contentDescription = "Space info")
-                }
             }
-        }
 
         AnimatedVisibility(visible = !space?.pinnedMessageId.isNullOrBlank()) {
             Surface(
@@ -488,6 +571,14 @@ fun SpaceThreadScreen(
                     val showSubtleNumber = matchedContact != null &&
                         formattedPhone.isNotBlank() &&
                         !phoneNumbersMatch(resolvedName, formattedPhone)
+                    val isSelected = msg.id in selectedMessageIds
+                    val toggleSelection = {
+                        selectedMessageIds = if (isSelected) {
+                            selectedMessageIds - msg.id
+                        } else {
+                            selectedMessageIds + msg.id
+                        }
+                    }
                     SpaceMessageBubble(
                         message = msg,
                         showSenderHeader = !msg.isOutgoing && isFirstInGroup && !msg.deletedForEveryone,
@@ -495,14 +586,25 @@ fun SpaceThreadScreen(
                         senderDisplayName = resolvedName,
                         senderSubtitleNumber = if (showSubtleNumber) formattedPhone else null,
                         senderPhotoUri = matchedContact?.photoUri,
-                        canPin = perms?.canPinMessages == true && !msg.deletedForEveryone,
-                        canDeleteEveryone = !msg.deletedForEveryone &&
-                            (msg.isOutgoing || perms?.canDeleteAnyMessage == true),
                         isPinned = space?.pinnedMessageId == msg.id,
                         voicePlaybackState = state.voicePlaybackState,
+                        isSelectionMode = isSelectionMode,
+                        isSelected = isSelected,
+                        onToggleSelect = toggleSelection,
+                        onLongPress = { anchor ->
+                            if (isSelectionMode) {
+                                toggleSelection()
+                            } else {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                heldMessage = msg
+                                heldAnchor = anchor
+                            }
+                        },
                         modifier = Modifier.padding(top = topGap),
                         onSenderClick = {
-                            if (msg.senderNumber.isNotBlank()) {
+                            if (isSelectionMode) {
+                                toggleSelection()
+                            } else if (msg.senderNumber.isNotBlank()) {
                                 onOpenSenderContact(msg.senderNumber)
                             }
                         },
@@ -528,17 +630,7 @@ fun SpaceThreadScreen(
                             }.onFailure {
                                 onToast("No app available to open this file")
                             }
-                        },
-                        onCopy = {
-                            if (msg.body.isNotBlank()) {
-                                clipboard?.setPrimaryClip(ClipData.newPlainText("Message", msg.body))
-                                onToast("Copied")
-                            }
-                        },
-                        onPin = {
-                            if (space?.pinnedMessageId == msg.id) onUnpinMessage() else onPinMessage(msg)
-                        },
-                        onRequestDelete = { deleteConfirmTarget = msg }
+                        }
                     )
                 }
             }
@@ -549,7 +641,9 @@ fun SpaceThreadScreen(
         val canLinks = perms?.canSendLinks ?: true
         val slowRemaining = state.slowModeRemainingSeconds
 
-        if (!canSend) {
+        if (isSelectionMode) {
+            Spacer(modifier = Modifier.height(8.dp))
+        } else if (!canSend) {
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -757,23 +851,124 @@ fun SpaceThreadScreen(
             },
             onDismiss = { showContactPickerSheet = false }
         )
+        }
+
+        val currentHeld = heldMessage
+        val currentAnchor = heldAnchor
+        if (currentHeld != null && currentAnchor != null) {
+            val matchedHeldContact = if (!currentHeld.isOutgoing && currentHeld.senderNumber.isNotBlank()) {
+                contactIndex.find(currentHeld.senderNumber)
+            } else {
+                null
+            }
+            val heldResolvedName = matchedHeldContact?.displayName?.takeIf { it.isNotBlank() }
+                ?: currentHeld.senderName.takeIf { it.isNotBlank() }
+                ?: IndianVirtualNumberGenerator.formatDisplay(currentHeld.senderNumber).ifBlank { currentHeld.senderNumber }
+            val canForward = !currentHeld.deletedForEveryone &&
+                (currentHeld.body.isNotBlank() || !currentHeld.mediaUri.isNullOrBlank())
+            val canCopy = !currentHeld.deletedForEveryone && currentHeld.body.isNotBlank()
+            val canSelectMore = !currentHeld.deletedForEveryone
+
+            MessageHoldOverlay(
+                anchor = currentAnchor,
+                canForward = canForward,
+                canCopy = canCopy,
+                canSelectMore = canSelectMore,
+                onForward = {
+                    val target = currentHeld
+                    heldMessage = null
+                    heldAnchor = null
+                    pendingForwardPayloads = listOf(
+                        ForwardMessagePayload(
+                            body = target.body,
+                            mediaUri = target.mediaUri,
+                            mediaMimeType = target.mediaMimeType,
+                            mediaSizeBytes = target.mediaSizeBytes
+                        )
+                    )
+                },
+                onCopy = {
+                    val text = currentHeld.body
+                    heldMessage = null
+                    heldAnchor = null
+                    if (text.isNotBlank()) {
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("Message", text))
+                        onToast("Copied")
+                    }
+                },
+                onDelete = {
+                    val target = currentHeld
+                    heldMessage = null
+                    heldAnchor = null
+                    deleteConfirmTargets = listOf(target)
+                },
+                onSelectMore = {
+                    val id = currentHeld.id
+                    heldMessage = null
+                    heldAnchor = null
+                    selectedMessageIds = setOf(id)
+                },
+                onDismiss = {
+                    heldMessage = null
+                    heldAnchor = null
+                },
+                focusedBubble = {
+                    SpaceMessageBubble(
+                        message = currentHeld,
+                        showSenderHeader = false,
+                        showSenderAvatar = false,
+                        senderDisplayName = heldResolvedName,
+                        senderSubtitleNumber = null,
+                        senderPhotoUri = null,
+                        isPinned = space?.pinnedMessageId == currentHeld.id,
+                        voicePlaybackState = state.voicePlaybackState,
+                        isOverlayPreview = true,
+                        onSenderClick = {},
+                        onToggleVoicePlayback = {},
+                        onOpenFile = { _, _ -> }
+                    )
+                }
+            )
+        }
     }
 
-    deleteConfirmTarget?.let { target ->
-        val canDeleteForEveryone = !target.deletedForEveryone &&
-            (target.isOutgoing || perms?.canDeleteAnyMessage == true)
+    pendingForwardPayloads?.let { payloads ->
+        ForwardDestinationSheet(
+            threads = availableThreads,
+            messageCount = payloads.size,
+            onSelectDestination = { target ->
+                pendingForwardPayloads = null
+                selectedMessageIds = emptySet()
+                onForwardMessages(payloads, target)
+            },
+            onDismiss = { pendingForwardPayloads = null }
+        )
+    }
+
+    deleteConfirmTargets?.let { targets ->
+        val canDeleteForEveryone = targets.isNotEmpty() && targets.all {
+            !it.deletedForEveryone && (it.isOutgoing || perms?.canDeleteAnyMessage == true)
+        }
+        val titleText = if (targets.size == 1) "Delete message?" else "Delete ${targets.size} messages?"
         if (canDeleteForEveryone) {
             AlertDialog(
-                onDismissRequest = { deleteConfirmTarget = null },
-                title = { Text("Delete message?") },
+                onDismissRequest = { deleteConfirmTargets = null },
+                title = { Text(titleText) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Choose whether to remove this message for everyone in this Space or only on this device.")
+                        Text(
+                            if (targets.size == 1) {
+                                "Choose whether to remove this message for everyone in this Space or only on this device."
+                            } else {
+                                "Choose whether to remove these messages for everyone in this Space or only on this device."
+                            }
+                        )
                         Button(
                             onClick = {
-                                val toDelete = target
-                                deleteConfirmTarget = null
-                                onDeleteForEveryone(toDelete)
+                                val toDelete = targets
+                                deleteConfirmTargets = null
+                                selectedMessageIds = emptySet()
+                                onDeleteMessages(toDelete, true)
                             },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.error,
@@ -787,9 +982,10 @@ fun SpaceThreadScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                val toDelete = target
-                                deleteConfirmTarget = null
-                                onDeleteForMe(toDelete.id)
+                                val toDelete = targets
+                                deleteConfirmTargets = null
+                                selectedMessageIds = emptySet()
+                                onDeleteMessages(toDelete, false)
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -801,22 +997,31 @@ fun SpaceThreadScreen(
                 },
                 confirmButton = {},
                 dismissButton = {
-                    TextButton(onClick = { deleteConfirmTarget = null }) {
+                    TextButton(onClick = { deleteConfirmTargets = null }) {
                         Text("Cancel")
                     }
                 }
             )
         } else {
             AlertDialog(
-                onDismissRequest = { deleteConfirmTarget = null },
-                title = { Text("Delete message?") },
-                text = { Text("Remove this message from this device?") },
+                onDismissRequest = { deleteConfirmTargets = null },
+                title = { Text(titleText) },
+                text = {
+                    Text(
+                        if (targets.size == 1) {
+                            "Remove this message from this device?"
+                        } else {
+                            "Remove ${targets.size} selected messages from this device?"
+                        }
+                    )
+                },
                 confirmButton = {
                     Button(
                         onClick = {
-                            val toDelete = target
-                            deleteConfirmTarget = null
-                            onDeleteForMe(toDelete.id)
+                            val toDelete = targets
+                            deleteConfirmTargets = null
+                            selectedMessageIds = emptySet()
+                            onDeleteMessages(toDelete, false)
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,
@@ -828,7 +1033,7 @@ fun SpaceThreadScreen(
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { deleteConfirmTarget = null }) {
+                    TextButton(onClick = { deleteConfirmTargets = null }) {
                         Text("Cancel")
                     }
                 }
@@ -846,19 +1051,19 @@ private fun SpaceMessageBubble(
     senderDisplayName: String,
     senderSubtitleNumber: String?,
     senderPhotoUri: String?,
-    canPin: Boolean,
-    canDeleteEveryone: Boolean,
     isPinned: Boolean,
     voicePlaybackState: VoicemailPlaybackState,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    isOverlayPreview: Boolean = false,
+    onToggleSelect: () -> Unit = {},
+    onLongPress: (HeldMessageAnchor) -> Unit = {},
     modifier: Modifier = Modifier,
     onSenderClick: () -> Unit,
     onToggleVoicePlayback: (String) -> Unit,
-    onOpenFile: (String, String?) -> Unit,
-    onCopy: () -> Unit,
-    onPin: () -> Unit,
-    onRequestDelete: () -> Unit
+    onOpenFile: (String, String?) -> Unit
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
+    var bubbleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val context = LocalContext.current
     val timeLabel = remember(message.timestampMillis) {
         DateUtils.formatDateTime(
@@ -891,13 +1096,41 @@ private fun SpaceMessageBubble(
             RoundedCornerShape(18.dp)
         }
     }
+    val rowBg = if (!isOverlayPreview && isSelected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+    } else {
+        Color.Transparent
+    }
 
-    Box(modifier = modifier.fillMaxWidth(), contentAlignment = align) {
+    Box(
+        modifier = if (isOverlayPreview) {
+            modifier
+        } else {
+            modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(rowBg)
+                .then(
+                    if (isSelectionMode) {
+                        Modifier.clickable(onClick = onToggleSelect)
+                    } else {
+                        Modifier
+                    }
+                )
+        },
+        contentAlignment = if (isOverlayPreview) Alignment.TopStart else align
+    ) {
         Row(
-            verticalAlignment = Alignment.Top,
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = if (message.isOutgoing) Arrangement.End else Arrangement.Start
         ) {
-            if (!message.isOutgoing) {
+            if (!isOverlayPreview && isSelectionMode && !message.isOutgoing) {
+                MessageSelectionBadge(
+                    selected = isSelected,
+                    modifier = Modifier.padding(start = 4.dp, end = 4.dp)
+                )
+            }
+            if (!isOverlayPreview && !message.isOutgoing) {
                 if (showSenderAvatar) {
                     Box(
                         modifier = Modifier
@@ -921,18 +1154,43 @@ private fun SpaceMessageBubble(
                 }
             }
 
-            Box {
-                Surface(
-                    modifier = Modifier
-                        .widthIn(max = if (message.isOutgoing) 290.dp else 264.dp)
-                        .clip(bubbleShape)
-                        .combinedClickable(
-                            onClick = {},
-                            onLongClick = { menuExpanded = true }
-                        ),
-                    color = bgColor,
-                    shape = bubbleShape
-                ) {
+            Surface(
+                modifier = Modifier
+                    .widthIn(max = if (message.isOutgoing) 290.dp else 264.dp)
+                    .then(
+                        if (isOverlayPreview) {
+                            Modifier
+                        } else {
+                            Modifier
+                                .onGloballyPositioned { bubbleCoords = it }
+                                .clip(bubbleShape)
+                                .combinedClickable(
+                                    onClick = {
+                                        if (isSelectionMode) onToggleSelect()
+                                    },
+                                    onLongClick = {
+                                        if (isSelectionMode) {
+                                            onToggleSelect()
+                                        } else {
+                                            val coords = bubbleCoords
+                                            if (coords != null && coords.isAttached) {
+                                                onLongPress(
+                                                    HeldMessageAnchor(
+                                                        id = message.id,
+                                                        isOutgoing = message.isOutgoing,
+                                                        boundsInRoot = coords.boundsInRoot()
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                )
+                        }
+                    ),
+                color = bgColor,
+                shadowElevation = if (isOverlayPreview) 8.dp else 0.dp,
+                shape = bubbleShape
+            ) {
                     Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)) {
                         if (showSenderHeader) {
                             Row(
@@ -1053,35 +1311,12 @@ private fun SpaceMessageBubble(
                         }
                     }
                 }
-
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false }
-            ) {
-                if (!message.deletedForEveryone && message.body.isNotBlank()) {
-                    DropdownMenuItem(
-                        text = { Text("Copy") },
-                        leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
-                        onClick = { menuExpanded = false; onCopy() }
-                    )
-                }
-                if (canPin) {
-                    DropdownMenuItem(
-                        text = { Text(if (isPinned) "Unpin" else "Pin message") },
-                        leadingIcon = { Icon(Icons.Filled.PushPin, null) },
-                        onClick = { menuExpanded = false; onPin() }
-                    )
-                }
-                DropdownMenuItem(
-                    text = { Text("Delete message") },
-                    leadingIcon = { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.error) },
-                    onClick = {
-                        menuExpanded = false
-                        onRequestDelete()
-                    }
+            if (!isOverlayPreview && isSelectionMode && message.isOutgoing) {
+                MessageSelectionBadge(
+                    selected = isSelected,
+                    modifier = Modifier.padding(start = 8.dp, end = 4.dp)
                 )
             }
-        }
         }
     }
 }
